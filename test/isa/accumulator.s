@@ -65,3 +65,11 @@ fixture_end:
 
 .section .text.add-only,"ax"
   A0 += A1;
+
+.section .text.signbits,"ax"
+  R2.L = SIGNBITS R0;
+  R3.L = SIGNBITS R1.L;
+  R4.L = SIGNBITS R1.H;
+  R5.L = SIGNBITS A0;
+  R6.L = SIGNBITS A1;
+  R0.L = SIGNBITS R1 || R1 = [P0] || NOP;
