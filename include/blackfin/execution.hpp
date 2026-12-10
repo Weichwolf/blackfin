@@ -14,7 +14,7 @@
 namespace blackfin {
 
 struct State {
-  std::array<std::uint32_t, static_cast<std::size_t>(Register::lc1) + 1> registers{};
+  std::array<std::uint32_t, static_cast<std::size_t>(Register::rets) + 1> registers{};
   std::uint32_t pc{};
 };
 
@@ -25,7 +25,13 @@ struct Bus {
   bool (*access)(void *, BusOperation, std::uint32_t address, std::uint32_t value) noexcept {};
 };
 
-enum class Stop : std::uint8_t { completed, wrong_entry, misaligned_store, bus_fault };
+enum class Stop : std::uint8_t {
+  completed,
+  wrong_entry,
+  misaligned_store,
+  bus_fault,
+  misaligned_target,
+};
 
 struct PreparationError {
   std::uint32_t address;
@@ -38,12 +44,13 @@ public:
   PreparedBlock &operator=(PreparedBlock &&) noexcept;
   ~PreparedBlock();
 
-  // Prepare and link exactly one linear region. The caller supplies the guest
-  // context with no active loop endpoint inside the region.
+  // Prepare and link the instructions in a contiguous guest address range.
+  // A transfer outside the prepared instructions returns completed with PC set
+  // to the destination. An exit at the end of the range has the same contract.
   [[nodiscard]] static std::expected<PreparedBlock, PreparationError>
   prepare(std::uint32_t address, std::span<const std::byte> bytes);
 
-  // On a rejected access, PC identifies the instruction and the caller may
+  // On a fault, PC identifies the instruction and the caller may
   // inspect the architectural effects of the preceding instructions.
   [[nodiscard]] Stop run(State &state, const Bus &bus = {}) const noexcept;
 

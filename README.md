@@ -2,8 +2,8 @@
 
 Independent Blackfin core, initially targeting the Analog Devices ADSP-BF531.
 The project follows the standalone library layout of `sharc` and `dsp56300`.
-The library decodes an initial scalar instruction subset and prepares linear guest
-blocks as host-native code. [Architecture](doc/architecture.md) · [ISA coverage](doc/isa-coverage.md) ·
+The library decodes an initial scalar instruction subset and prepares guest
+instruction ranges as host-native code. [Architecture](doc/architecture.md) · [ISA coverage](doc/isa-coverage.md) ·
 [Objective](OBJECTIVE.md) · [License](LICENSE)
 
 Build and run the tests with Clang 19, the LLVM 19.1 development package, CMake 3.25 and Ninja.
