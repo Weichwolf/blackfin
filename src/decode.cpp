@@ -405,7 +405,8 @@ std::expected<Instruction, DecodeError> decode_bit_count(std::uint16_t suffix,
                                               .operation = UnaryOperation::ones}};
   }
   if (mode > (accumulator_form ? 1 : 2)) { return std::unexpected(DecodeError::unsupported); }
-  const auto source = accumulator_form ? (mode == 0 ? Register::a0w : Register::a1w) : data_source;
+  const auto accumulator_source = mode == 0 ? Register::a0w : Register::a1w;
+  const auto source = accumulator_form ? accumulator_source : data_source;
   const auto input =
       accumulator_form ? SignBitsInput::accumulator : static_cast<SignBitsInput>(mode);
   return Instruction{.size_bytes = word_bytes,

@@ -357,13 +357,18 @@ bool redundant_sign_bits(const blackfin::NativeImage &image) {
   const auto result = core.run(7);
   state.pc += signbits.size();
   // The packet counts the old R1 (16 leading ones) before replacing it from memory.
-  reg(state, Register::r0) = 0xffff000fU;
+  constexpr auto packet_word_count = 0xffff000fU;
+  constexpr auto maximum_word_count = 0x1234001fU;
+  constexpr auto low_half_count = 0x1234000eU;
+  constexpr auto high_half_count = 0x1234000fU;
+  constexpr auto negative_accumulator_count = 0x1234fff8U;
+  reg(state, Register::r0) = packet_word_count;
   reg(state, Register::r1) = memory_word;
-  reg(state, Register::r2) = 0x1234001fU;
-  reg(state, Register::r3) = 0x1234000eU;
-  reg(state, Register::r4) = 0x1234000fU;
-  reg(state, Register::r5) = 0x1234fff8U;
-  reg(state, Register::r6) = 0x1234001fU;
+  reg(state, Register::r2) = maximum_word_count;
+  reg(state, Register::r3) = low_half_count;
+  reg(state, Register::r4) = high_half_count;
+  reg(state, Register::r5) = negative_accumulator_count;
+  reg(state, Register::r6) = maximum_word_count;
   return result.execution == ExecutionState::transfer && core.registers() == state;
 }
 }
