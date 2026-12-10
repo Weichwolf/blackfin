@@ -14,6 +14,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 add_library(blackfin_core STATIC
   src/core.cpp
+  src/core_timer.cpp
   src/decode.cpp
   src/memory.cpp
   src/runtime.cpp
@@ -49,7 +50,7 @@ install(EXPORT blackfinTargets NAMESPACE blackfin:: DESTINATION "${package_dir}"
 
 if(BLACKFIN_BUILD_TESTING)
   enable_testing()
-  foreach(suite IN ITEMS decode execution flow events memory alu core bundle dag cycles accumulator)
+  foreach(suite IN ITEMS decode execution flow events memory alu core bundle dag cycles core_timer accumulator)
     add_executable(blackfin_${suite}_test test/isa/${suite}.cpp)
     set_target_properties(blackfin_${suite}_test PROPERTIES CXX_EXTENSIONS OFF)
     target_include_directories(blackfin_${suite}_test PRIVATE src)
@@ -57,6 +58,6 @@ if(BLACKFIN_BUILD_TESTING)
     target_compile_options(blackfin_${suite}_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror)
     add_test(NAME isa.${suite} COMMAND blackfin_${suite}_test)
   endforeach()
-  set_tests_properties(isa.flow isa.events isa.memory isa.alu isa.core isa.bundle isa.dag isa.cycles isa.accumulator
+  set_tests_properties(isa.flow isa.events isa.memory isa.alu isa.core isa.bundle isa.dag isa.cycles isa.core_timer isa.accumulator
                        PROPERTIES TIMEOUT 10)
 endif()

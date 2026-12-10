@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -119,12 +120,25 @@ struct Progress {
   bool operator==(const Progress &) const = default;
 };
 
+struct CoreTimer {
+  static constexpr auto stopped = std::numeric_limits<std::uint64_t>::max();
+
+  std::uint64_t deadline{stopped};
+  std::uint32_t control{};
+  std::uint32_t period{};
+  std::uint32_t count{};
+  std::uint8_t scale{};
+  bool initialized{};
+  bool operator==(const CoreTimer &) const = default;
+};
+
 struct State {
   Registers registers{};
   CoreEvents events{};
   Progress progress{};
   ExecutionState execution{ExecutionState::ready};
   Fault fault{};
+  CoreTimer timer{};
   bool operator==(const State &) const = default;
 };
 

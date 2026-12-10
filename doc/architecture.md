@@ -42,6 +42,14 @@ cycle counts include branch prediction and modeled instruction latency.
 Cache and bus stalls, peripheral clock ratios and time spent waiting for an
 event require additional timing models. [Blackfin hardware reference, system configuration](https://www.analog.com/media/en/dsp-documentation/processor-manuals/ADSP-BF533_hwr_rev3.6.pdf#page=158)
 
+The core timer exposes supervisor word registers at `0xffe03000`–`0xffe0300c`.
+It counts nominal core cycles divided by `TSCALE + 1` independently of
+`CYCLES`, and delivers IVTMR through event vector 6 at an instruction boundary.
+Snapshots preserve the running deadline and prescaler settings. Registers with
+undefined reset values start at zero in the model. A programmed zero count
+expires on the next prescaled tick.
+[Blackfin hardware reference, core timer](https://www.analog.com/media/en/dsp-documentation/processor-manuals/ADSP-BF533_hwr_rev3.6.pdf#page=663)
+
 `Memory` describes borrowed byte-addressed RAM. The core checks alignment and
 window permissions before accessing RAM, and dispatches unmapped addresses to
 `Io`. Each callback transfers one guest value of the requested width. A rejected

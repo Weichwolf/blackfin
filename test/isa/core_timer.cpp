@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include "blackfin/core.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <span>
+
+namespace {
+
+using blackfin::ExecutionState;
+using blackfin::FaultReason;
+using blackfin::Register;
+using blackfin::Registers;
+
+constexpr auto countdown_entry = 0x1000U;
+constexpr auto interrupt_entry = 0x1100U;
+constexpr auto handler_entry = 0x1180U;
+constexpr auto user_read_entry = 0x1200U;
+
+// GNU as 2.42, -mcpu=bf531, from core_timer.s. The gap before the handler is unused.
+constexpr auto countdown = std::to_array<std::uint8_t>(
+    {0x08, 0xe1, 0x00, 0x30, 0x48, 0xe1, 0xe0, 0xff, 0xc0, 0xa0, 0x79, 0x60, 0xc1, 0xb0,
+     0x42, 0xa0, 0x41, 0x60, 0x41, 0xb0, 0x19, 0x60, 0xc1, 0xb0, 0x81, 0xe1, 0x01, 0x01,
+     0x81, 0xb0, 0x39, 0x60, 0x01, 0x93, 0xc3, 0xa0, 0x81, 0xe1, 0x63, 0x00, 0x41, 0xb0,
+     0xc1, 0xb0, 0x44, 0xa0, 0x05, 0x91, 0xc6, 0xa0, 0x29, 0x60, 0x01, 0x93, 0x07, 0x91});
+constexpr auto interrupt = std::to_array<std::uint8_t>(
+    {0x08, 0xe1, 0x00, 0x30, 0x48, 0xe1, 0xe0, 0xff, 0x09, 0xe1, 0x18, 0x20, 0x49, 0xe1, 0xe0, 0xff,
+     0x80, 0xe1, 0x80, 0x11, 0x08, 0x93, 0x81, 0xe1, 0x40, 0x00, 0x41, 0x00, 0x51, 0x60, 0xc1, 0xb0,
+     0x0a, 0xe1, 0x30, 0x11, 0x4a, 0xe1, 0x00, 0x00, 0x5a, 0x3e, 0x19, 0x60, 0x01, 0x93, 0x11, 0x00,
+     0x0e, 0x64, 0x0e, 0x64, 0x0e, 0x64, 0x0e, 0x64, 0x0e, 0x64, 0x0e, 0x64, 0x27, 0x20});
+constexpr auto handler =
+    std::to_array<std::uint8_t>({0x3e, 0x30, 0xc2, 0xa0, 0x03, 0x91, 0xe3, 0x31, 0x11, 0x00, 0, 0});
+constexpr auto user_read = std::to_array<std::uint8_t>({0xc0, 0xa0});
+
+std::uint32_t reg(const Registers &registers, Register name) noexcept {
+  return registers.values[static_cast<std::size_t>(name)];
+}
+
+bool countdown_and_reload(const blackfin::NativeImage &image) {
+  blackfin::Core core;
+  static_cast<void>(core.install(image, 0));
+  core.reset(countdown_entry);
+  constexpr auto first_read = 15U;
+  constexpr auto first_count = 3U;
+  const auto partial = core.run(first_read);
+  if (partial.execution != ExecutionState::yielded ||
+      reg(core.registers(), Register::r3) != first_count || core.state().events.latched != 0) {
+    return false;
+  }
+  const auto snapshot = core.save();
+  constexpr auto finish_budget = 16U;
+  const auto finished = core.run(finish_budget);
+  const auto end = core.state();
+  // Before setup, count reads as zero. First TCOUNT write initializes TPERIOD.
+  // The running timer ignores the two attempted writes of 99 and reloads to 8.
+  constexpr std::array expected{0U, 5U, 15U, 3U, 8U, 15U, 8U, 5U};
+  constexpr auto timer_interrupt = 1U << 6U;
+  constexpr auto stopped_count = 7U;
+  if (finished.execution != ExecutionState::transfer ||
+      !std::ranges::equal(expected, std::span(end.registers.values).first(expected.size())) ||
+      end.events.latched != timer_interrupt || end.timer.count != stopped_count ||
+      end.timer.scale != 1U || end.timer.deadline != blackfin::CoreTimer::stopped) {
+    return false;
+  }
+  core.restore(snapshot);
+  static_cast<void>(core.run(finish_budget));
+  return core.state() == end;
+}
+
+bool interrupt_on_arithmetic(const blackfin::NativeImage &image) {
+  blackfin::Core core;
+  static_cast<void>(core.install(image, 0));
+  core.reset(interrupt_entry);
+  constexpr auto budget = 40U;
+  const auto done = core.run(budget);
+  auto registers = core.registers();
+  constexpr auto resume_address = 0x1138U;
+  constexpr auto expired_control = 0x0bU;
+  if (done.execution != ExecutionState::transfer || reg(registers, Register::r2) != 0 ||
+      reg(registers, Register::r3) != expired_control ||
+      reg(registers, Register::r4) != resume_address || reg(registers, Register::r6) != 6 ||
+      reg(registers, Register::r7) != 4 || core.state().events.latched != 0) {
+    return false;
+  }
+
+  registers.pc = user_read_entry;
+  core.set_registers(registers);
+  const auto forbidden = core.run(1);
+  return forbidden.execution == ExecutionState::fault && forbidden.progress.instructions == 0 &&
+         forbidden.fault.reason == FaultReason::illegal_supervisor_resource;
+}
+
+}
+
+int main() {
+  const std::array spans{
+      blackfin::CodeSpan{.address = countdown_entry, .bytes = std::as_bytes(std::span(countdown))},
+      blackfin::CodeSpan{.address = interrupt_entry, .bytes = std::as_bytes(std::span(interrupt))},
+      blackfin::CodeSpan{.address = handler_entry, .bytes = std::as_bytes(std::span(handler))},
+      blackfin::CodeSpan{.address = user_read_entry, .bytes = std::as_bytes(std::span(user_read))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image = blackfin::Core::compile({.identity = "core-timer", .variants = variants});
+  if (!image || !countdown_and_reload(*image) || !interrupt_on_arithmetic(*image)) {
+    std::cerr << "Blackfin core timer test failed\n";
+    return EXIT_FAILURE;
+  }
+  return EXIT_SUCCESS;
+}

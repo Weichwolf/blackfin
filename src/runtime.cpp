@@ -3,6 +3,7 @@
 
 #include "blackfin/core.hpp"
 #include "blackfin/memory.hpp"
+#include "core_timer.hpp"
 
 #include <bit>
 #include <cstddef>
@@ -17,7 +18,6 @@ constexpr auto implemented_interrupts = 0xffc0U;
 constexpr auto override_bits = 0xff80U;
 constexpr auto active_event_bits = 0xffffU & ~interrupt_disable;
 constexpr auto reset_event = 1;
-constexpr auto timer_event = 6;
 constexpr auto self_nesting = 1U << 2U;
 constexpr auto evt_base = 0xffe02000U;
 constexpr auto evt_override = 0xffe02100U;
@@ -70,6 +70,13 @@ Stop bus_write(Runtime &runtime,
                std::uint32_t address,
                std::uint32_t value) noexcept {
   auto &events = runtime.state.events;
+  if (timer_address(address)) {
+    if (!supervisor(runtime.state)) { return Stop::illegal_supervisor_resource; }
+    return operation == BusOperation::write_word &&
+                   write_timer(runtime.state, static_cast<TimerRegister>(address), value)
+               ? Stop::completed
+               : Stop::bus_fault;
+  }
   if (event_address(address)) {
     if (!supervisor(runtime.state)) { return Stop::illegal_supervisor_resource; }
     if (operation != BusOperation::write_word) { return Stop::bus_fault; }
@@ -97,6 +104,14 @@ Stop bus_read(Runtime &runtime,
               MemoryWidth width,
               std::uint32_t address,
               std::uint32_t &value) noexcept {
+  if (timer_address(address)) {
+    if (!supervisor(runtime.state)) { return Stop::illegal_supervisor_resource; }
+    if (width != MemoryWidth::word) { return Stop::bus_fault; }
+    const auto result = read_timer(runtime.state, address);
+    if (!result) { return Stop::bus_fault; }
+    value = *result;
+    return Stop::completed;
+  }
   if (event_address(address)) {
     if (!supervisor(runtime.state)) { return Stop::illegal_supervisor_resource; }
     if (width != MemoryWidth::word) { return Stop::bus_fault; }
@@ -164,6 +179,7 @@ Stop apply(Runtime &runtime,
 }
 
 Stop service_interrupts(State &state) noexcept {
+  advance_timer(state);
   auto &events = state.events;
   const auto candidates = events.latched & events.mask & implemented_interrupts;
   if (candidates == 0 || (events.active & interrupt_disable) != 0) { return Stop::completed; }
