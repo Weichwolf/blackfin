@@ -42,9 +42,11 @@ enum class Register : std::uint8_t {
   l1,
   l2,
   l3,
+  lc0,
+  lc1,
 };
 
-enum class Control : std::uint8_t { nop, return_subroutine };
+enum class Control : std::uint8_t { nop, return_subroutine, core_sync };
 
 enum class ImmediateWrite : std::uint8_t {
   low_half = 0,
@@ -61,9 +63,30 @@ struct ImmediateLoad {
   bool operator==(const ImmediateLoad &) const = default;
 };
 
+struct RegisterMove {
+  Register destination;
+  Register source;
+  bool operator==(const RegisterMove &) const = default;
+};
+
+struct PointerAdd {
+  Register destination;
+  std::int32_t displacement;
+  bool operator==(const PointerAdd &) const = default;
+};
+
+enum class StorePart : std::uint8_t { word, low_half, high_half };
+
+struct Store {
+  Register address;
+  Register source;
+  StorePart part;
+  bool operator==(const Store &) const = default;
+};
+
 struct Instruction {
   std::size_t size_bytes;
-  std::variant<Control, ImmediateLoad> operation;
+  std::variant<Control, ImmediateLoad, RegisterMove, PointerAdd, Store> operation;
 
   bool operator==(const Instruction &) const = default;
 };
