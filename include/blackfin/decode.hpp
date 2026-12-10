@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <span>
+#include <variant>
+
+namespace blackfin {
+
+enum class Register : std::uint8_t {
+  r0,
+  r1,
+  r2,
+  r3,
+  r4,
+  r5,
+  r6,
+  r7,
+  p0,
+  p1,
+  p2,
+  p3,
+  p4,
+  p5,
+  sp,
+  fp,
+  i0,
+  i1,
+  i2,
+  i3,
+  m0,
+  m1,
+  m2,
+  m3,
+  b0,
+  b1,
+  b2,
+  b3,
+  l0,
+  l1,
+  l2,
+  l3,
+};
+
+enum class Control : std::uint8_t { nop, return_subroutine };
+
+enum class ImmediateWrite : std::uint8_t {
+  low_half = 0,
+  sign_extended = 1,
+  high_half = 2,
+  zero_extended = 4,
+};
+
+struct ImmediateLoad {
+  Register destination;
+  std::uint16_t immediate;
+  ImmediateWrite write;
+
+  bool operator==(const ImmediateLoad &) const = default;
+};
+
+struct Instruction {
+  std::size_t size_bytes;
+  std::variant<Control, ImmediateLoad> operation;
+
+  bool operator==(const Instruction &) const = default;
+};
+
+enum class DecodeError : std::uint8_t { truncated, invalid_encoding, unsupported };
+
+// Decode a single instruction at the start of a byte stream. The immediate in
+// a seven-bit load is sign-extended to 16 bits, so both signed load sizes use
+// the same operand representation.
+[[nodiscard]] std::expected<Instruction, DecodeError>
+decode(std::span<const std::byte> bytes) noexcept;
+
+}

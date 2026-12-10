@@ -1,0 +1,5 @@
+Project source: GPL-3.0-only (LICENSE).
+
+Analog Devices manuals document the processor. The GNU Blackfin assembler and
+disassembler are independent development references. No toolchain code,
+manufacturer binaries or manuals are bundled with the library.
