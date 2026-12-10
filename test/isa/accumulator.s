@@ -51,3 +51,14 @@ fixture_end:
 
 .section .text.bundle,"ax",@progbits
   R0 = (A0 += R2.L * R3.L) (FU) || [P0] = R0 || NOP;
+
+.section .text.mixed,"ax",@progbits
+  A1 = R0.H * R0.L (M), A0 = R0.H * R0.H;
+  A1 += R0.H * R0.L (M);
+  A1 = A1 >>> 15;
+  R1 = (A0 += A1);
+  A1 = A1 >> 16;
+  A0 = A0 << 30;
+  R2 = (A0 += A1);
+  R0 = (A0 = R1.L * R2.L);
+  R2.L = A0;

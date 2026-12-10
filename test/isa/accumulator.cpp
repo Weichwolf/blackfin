@@ -21,6 +21,7 @@ constexpr auto round_entry = 0x1200U;
 constexpr auto parts_entry = 0x1300U;
 constexpr auto saturate_entry = 0x1400U;
 constexpr auto bundle_entry = 0x1500U;
+constexpr auto mixed_entry = 0x1600U;
 constexpr auto memory_address = 0x3f0400U;
 constexpr auto memory_word = 0x12345678U;
 constexpr std::array memory_bytes{
@@ -45,6 +46,11 @@ constexpr auto parts = std::to_array<std::uint8_t>(
 constexpr auto saturate = std::to_array<std::uint8_t>({0x81, 0xc0, 0x01, 0xd0});
 constexpr auto bundle =
     std::to_array<std::uint8_t>({0x8b, 0xc8, 0x13, 0x28, 0x00, 0x93, 0x00, 0x00});
+
+constexpr auto mixed = std::to_array<std::uint8_t>(
+    {0x10, 0xc0, 0x00, 0x86, 0x11, 0xc0, 0x00, 0x98, 0x83, 0xc6, 0x88, 0x11,
+     0x0b, 0xc4, 0x3f, 0x02, 0x83, 0xc6, 0x80, 0x51, 0x83, 0xc6, 0xf0, 0x00,
+     0x0b, 0xc4, 0x3f, 0x04, 0x0b, 0xc0, 0x0a, 0x20, 0x03, 0xc0, 0x80, 0x38});
 
 std::uint32_t &reg(Registers &registers, Register name) noexcept {
   return registers.values[static_cast<std::size_t>(name)];
@@ -189,6 +195,118 @@ bool parts_and_rounding(const blackfin::NativeImage &image) {
   return true;
 }
 
+bool mixed_arithmetic(const blackfin::NativeImage &image) {
+  blackfin::Core core;
+  static_cast<void>(core.install(image, 0));
+  constexpr auto initial_flags = 0x030f302fU;
+  auto expected = Registers{.pc = mixed_entry};
+  constexpr auto source = 0x80008000U;
+  constexpr auto positive_product = 0x80000000U;
+  constexpr auto mixed_negative = 0xc0000000U;
+  reg(expected, Register::r0) = source;
+  reg(expected, Register::astat) = initial_flags;
+  core.set_registers(expected);
+
+  const auto verify = [&] {
+    constexpr auto instruction_bytes = 4U;
+    const auto result = core.run(1);
+    expected.pc += instruction_bytes;
+    return result.execution == ExecutionState::yielded && core.registers() == expected;
+  };
+  constexpr auto after_products_flags = 0x030a302fU;
+  constexpr auto after_shift_flags = 0x030a302eU;
+  constexpr auto after_sum_flags = 0x020a3024U;
+  constexpr auto shifted_negative = 0xffff0000U;
+  reg(expected, Register::a0w) = positive_product;
+  reg(expected, Register::a1w) = mixed_negative;
+  reg(expected, Register::a1x) = max_extension;
+  reg(expected, Register::astat) = after_products_flags;
+  if (!verify()) { return false; }
+
+  reg(expected, Register::a1w) = positive_product;
+  if (!verify()) { return false; }
+
+  reg(expected, Register::a1w) = shifted_negative;
+  reg(expected, Register::astat) = after_shift_flags;
+  if (!verify()) { return false; }
+
+  constexpr auto sum = 0x7fff0000U;
+  reg(expected, Register::a0w) = sum;
+  reg(expected, Register::r1) = sum;
+  reg(expected, Register::astat) = after_sum_flags;
+  return verify();
+}
+
+bool signed_accumulator_limits(const blackfin::NativeImage &image) {
+  blackfin::Core core;
+  static_cast<void>(core.install(image, 0));
+  constexpr auto initial_flags = 0x030f302fU;
+  constexpr auto add_entry = mixed_entry + 0x18;
+  constexpr auto multiply_entry = mixed_entry + 0x1c;
+  constexpr auto shift_entry = mixed_entry + 0x10;
+  constexpr auto signed_word_max = 0x7fffffffU;
+  constexpr auto signed_half_min = 0x8000U;
+  constexpr auto signed_extension_max = 0x7fU;
+  constexpr auto saturated_sum_flags = 0x030f2028U;
+  constexpr auto saturated_product_flags = 0x030e302fU;
+  constexpr auto rounded_zero_flags = 0x020f3025U;
+  constexpr auto shifted_word = 0xc0000000U;
+  constexpr auto shifted_flags = 0x030a302cU;
+  auto state = Registers{.pc = add_entry};
+  reg(state, Register::a0w) = max_word;
+  reg(state, Register::a0x) = signed_extension_max;
+  reg(state, Register::a1w) = 1;
+  reg(state, Register::astat) = initial_flags;
+  core.set_registers(state);
+  static_cast<void>(core.run(1));
+  state = core.registers();
+  if (state.pc != multiply_entry || reg(state, Register::r2) != signed_word_max ||
+      reg(state, Register::a0w) != max_word || reg(state, Register::a0x) != signed_extension_max ||
+      reg(state, Register::a1w) != 1 || reg(state, Register::astat) != saturated_sum_flags) {
+    return false;
+  }
+
+  reg(state, Register::r1) = signed_half_min;
+  reg(state, Register::r2) = signed_half_min;
+  reg(state, Register::astat) = initial_flags;
+  core.set_registers(state);
+  static_cast<void>(core.run(1));
+  state = core.registers();
+  if (reg(state, Register::r0) != signed_word_max || reg(state, Register::a0w) != 0x80000000 ||
+      reg(state, Register::a0x) != 0 || reg(state, Register::astat) != saturated_product_flags) {
+    return false;
+  }
+
+  constexpr auto negative_tie = 0xffff8000U;
+  constexpr auto untouched_high_half = 0x12340000U;
+  reg(state, Register::a0w) = negative_tie;
+  reg(state, Register::a0x) = max_extension;
+  reg(state, Register::r2) = untouched_high_half;
+  reg(state, Register::astat) = initial_flags;
+  core.set_registers(state);
+  const auto rounded = core.run(2);
+  state = core.registers();
+  if (rounded.execution != ExecutionState::transfer ||
+      reg(state, Register::r2) != untouched_high_half ||
+      reg(state, Register::a0w) != negative_tie || reg(state, Register::a0x) != max_extension ||
+      reg(state, Register::astat) != rounded_zero_flags) {
+    return false;
+  }
+
+  state.pc = shift_entry;
+  reg(state, Register::a0w) = 3;
+  reg(state, Register::a1w) = 3;
+  reg(state, Register::a0x) = 0x80;
+  reg(state, Register::a1x) = 0x80;
+  reg(state, Register::astat) = initial_flags;
+  core.set_registers(state);
+  const auto shifted = core.run(2);
+  state = core.registers();
+  return shifted.execution == ExecutionState::yielded && state.pc == add_entry &&
+         reg(state, Register::a0w) == shifted_word && reg(state, Register::a0x) == 0 &&
+         reg(state, Register::a1w) == 0x00800000 && reg(state, Register::a1x) == 0 &&
+         reg(state, Register::astat) == shifted_flags;
+}
 }
 
 int main() {
@@ -198,11 +316,13 @@ int main() {
       blackfin::CodeSpan{.address = round_entry, .bytes = std::as_bytes(std::span(round))},
       blackfin::CodeSpan{.address = parts_entry, .bytes = std::as_bytes(std::span(parts))},
       blackfin::CodeSpan{.address = saturate_entry, .bytes = std::as_bytes(std::span(saturate))},
-      blackfin::CodeSpan{.address = bundle_entry, .bytes = std::as_bytes(std::span(bundle))}};
+      blackfin::CodeSpan{.address = bundle_entry, .bytes = std::as_bytes(std::span(bundle))},
+      blackfin::CodeSpan{.address = mixed_entry, .bytes = std::as_bytes(std::span(mixed))}};
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
   const auto image = blackfin::Core::compile({.identity = "accumulator", .variants = variants});
   if (!image || !fullword_writeback(*image) || !bundle_execution(*image) ||
-      !dual_and_limits(*image) || !parts_and_rounding(*image)) {
+      !dual_and_limits(*image) || !parts_and_rounding(*image) || !mixed_arithmetic(*image) ||
+      !signed_accumulator_limits(*image)) {
     std::cerr << "Blackfin accumulator test failed\n";
     return EXIT_FAILURE;
   }

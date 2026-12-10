@@ -166,10 +166,25 @@ struct AccumulatorLoad {
   bool operator==(const AccumulatorLoad &) const = default;
 };
 
+struct AccumulatorShift {
+  unsigned index;
+  int amount;
+  bool signed_right;
+  bool operator==(const AccumulatorShift &) const = default;
+};
+
+struct AccumulatorAdd {
+  Register destination;
+  bool operator==(const AccumulatorAdd &) const = default;
+};
+
 enum class MacOperation : std::uint8_t { assign, add, subtract, read };
+
+enum class MacOperands : std::uint8_t { unsigned_fractional, signed_fractional, mixed };
 
 struct MacLane {
   MacOperation operation;
+  MacOperands operands;
   bool left_high;
   bool right_high;
   bool writeback;
@@ -197,12 +212,19 @@ struct HalfwordProductLane {
   bool operator==(const HalfwordProductLane &) const = default;
 };
 
-struct TruncatedMultiply {
+struct FractionalMultiply {
   Register destination;
   Register left;
   Register right;
   std::array<HalfwordProductLane, 2> lanes;
-  bool operator==(const TruncatedMultiply &) const = default;
+  bool fullword;
+  bool truncate;
+
+  [[nodiscard]] Register result_register(unsigned index) const noexcept {
+    return static_cast<Register>(static_cast<unsigned>(destination) + (fullword ? index : 0));
+  }
+
+  bool operator==(const FractionalMultiply &) const = default;
 };
 
 struct Rotate {
@@ -390,8 +412,10 @@ struct Instruction {
                PackedArithmetic,
                AccumulatorClear,
                AccumulatorLoad,
+               AccumulatorShift,
+               AccumulatorAdd,
                FractionalMac,
-               TruncatedMultiply,
+               FractionalMultiply,
                Rotate,
                StatusBit,
                ConditionTransfer,

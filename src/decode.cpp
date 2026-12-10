@@ -128,6 +128,11 @@ decode_accumulator_alu(unsigned opcode, bool high, std::uint16_t suffix) noexcep
   const auto mode = static_cast<unsigned>(suffix >> 14U);
   const bool saturate = (suffix & saturate_bit) != 0;
   if ((suffix & cross_bit) != 0) { return std::unexpected(DecodeError::unsupported); }
+  if (opcode == 11U) {
+    if (mode != 0 || high || saturate) { return std::unexpected(DecodeError::unsupported); }
+    return Instruction{.size_bytes = word_bytes,
+                       .operation = AccumulatorAdd{.destination = data_register(suffix >> 9U)}};
+  }
   if (opcode == clear_opcode) {
     if (high || saturate || mode == 3) { return std::unexpected(DecodeError::unsupported); }
     const auto mask = static_cast<std::uint8_t>(mode == 2 ? 3U : 1U << mode);
@@ -200,7 +205,9 @@ decode_dsp_arithmetic(unsigned opcode, bool high, std::uint16_t suffix) noexcept
                                                                 : BinaryOperation::maximum}};
     }
   }
-  if (opcode == 8U || opcode == 9U) { return decode_accumulator_alu(opcode, high, suffix); }
+  if (opcode == 8U || opcode == 9U || opcode == 11U) {
+    return decode_accumulator_alu(opcode, high, suffix);
+  }
   if (opcode == 10U && mode <= 1 && !high && !cross && !saturate) {
     return Instruction{.size_bytes = word_bytes,
                        .operation = DataUnary{.destination = destination,
@@ -212,14 +219,24 @@ decode_dsp_arithmetic(unsigned opcode, bool high, std::uint16_t suffix) noexcept
 
 std::expected<Instruction, DecodeError> decode_fractional_mac(std::uint16_t prefix,
                                                               std::uint16_t suffix) noexcept {
+  constexpr auto operand_mode_bit = 0x0080U;
+  constexpr auto mixed_bit = 0x0010U;
+  const auto operands = (prefix & operand_mode_bit) != 0 ? MacOperands::unsigned_fractional
+                                                         : MacOperands::signed_fractional;
+  const bool mixed = (prefix & mixed_bit) != 0;
+  if (mixed && operands == MacOperands::unsigned_fractional) {
+    return std::unexpected(DecodeError::unsupported);
+  }
   const bool fullword = (prefix & 8U) != 0;
   const auto destination = (suffix >> 6U) & data_register_mask;
   const std::array lanes{
       MacLane{.operation = static_cast<MacOperation>((suffix >> 11U) & 3U),
+              .operands = operands,
               .left_high = (suffix & (1U << 10U)) != 0,
               .right_high = (suffix & (1U << 9U)) != 0,
               .writeback = (suffix & (1U << 13U)) != 0},
       MacLane{.operation = static_cast<MacOperation>(prefix & 3U),
+              .operands = mixed ? MacOperands::mixed : operands,
               .left_high = (suffix & (1U << 15U)) != 0,
               .right_high = (suffix & (1U << 14U)) != 0,
               .writeback = (prefix & 4U) != 0},
@@ -237,11 +254,16 @@ std::expected<Instruction, DecodeError> decode_fractional_mac(std::uint16_t pref
                                                 .fullword = fullword}};
 }
 
-std::expected<Instruction, DecodeError> decode_truncated_multiply(std::uint16_t prefix,
-                                                                  std::uint16_t suffix) noexcept {
-  constexpr auto fullword_or_high_operation = 0x000bU;
+std::expected<Instruction, DecodeError> decode_fractional_multiply(std::uint16_t prefix,
+                                                                   std::uint16_t suffix) noexcept {
+  constexpr auto high_operation = 3U;
+  constexpr auto truncate_bit = 0x0040U;
+  const bool truncate = (prefix & truncate_bit) != 0;
+  const bool fullword = (prefix & 8U) != 0;
+  const auto destination = (suffix >> 6U) & data_register_mask;
   constexpr auto low_operation = 0x1800U;
-  if ((prefix & fullword_or_high_operation) != 0 || (suffix & low_operation) != 0) {
+  if ((prefix & high_operation) != 0 || (suffix & low_operation) != 0 ||
+      (fullword && (truncate || (destination & 1U) != 0))) {
     return std::unexpected(DecodeError::invalid_encoding);
   }
   const std::array lanes{
@@ -256,10 +278,27 @@ std::expected<Instruction, DecodeError> decode_truncated_multiply(std::uint16_t 
     return std::unexpected(DecodeError::invalid_encoding);
   }
   return Instruction{.size_bytes = word_bytes,
-                     .operation = TruncatedMultiply{.destination = data_register(suffix >> 6U),
-                                                    .left = data_register(suffix >> 3U),
-                                                    .right = data_register(suffix),
-                                                    .lanes = lanes}};
+                     .operation = FractionalMultiply{.destination = data_register(destination),
+                                                     .left = data_register(suffix >> 3U),
+                                                     .right = data_register(suffix),
+                                                     .lanes = lanes,
+                                                     .fullword = fullword,
+                                                     .truncate = truncate}};
+}
+
+std::expected<Instruction, DecodeError> decode_accumulator_shift(std::uint16_t suffix) noexcept {
+  const auto mode = suffix >> 14U;
+  const auto index = (suffix >> 12U) & 3U;
+  if (mode > 1 || index > 1U) { return std::unexpected(DecodeError::unsupported); }
+  constexpr auto right_bit = 0x0100U;
+  constexpr auto amount_mask = 0x1fU;
+  const auto amount = static_cast<int>((suffix >> 3U) & amount_mask);
+  const bool right = mode == 1 || (suffix & right_bit) != 0;
+  const auto right_amount = (-amount) & static_cast<int>(amount_mask);
+  return Instruction{.size_bytes = word_bytes,
+                     .operation = AccumulatorShift{.index = index,
+                                                   .amount = right ? -right_amount : amount,
+                                                   .signed_right = right && mode == 0}};
 }
 
 std::expected<Instruction, DecodeError> decode_dsp_shift(std::uint16_t suffix) noexcept {
@@ -321,19 +360,24 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
   constexpr auto arithmetic_form = 0xc400U;
   constexpr auto immediate_shift_mask = 0xff9fU;
   constexpr auto immediate_word_shift = 0xc682U;
+  constexpr auto immediate_accumulator_shift = 0xc683U;
   constexpr auto immediate_half_shift = 0xc680U;
   constexpr auto signbits_ones = 0xc606U;
   constexpr auto fractional_mode_mask = 0xfff0U;
-  constexpr auto unsigned_fractional_mac_form = 0xc080U;
+  constexpr auto fractional_mac_mask = 0xff60U;
+  constexpr auto fractional_mac_form = 0xc000U;
+  constexpr auto signed_multiply_form = 0xc200U;
   constexpr auto truncated_multiply_form = 0xc240U;
   constexpr auto multi_nop = 0xc003U;
   const bool arithmetic = (prefix & arithmetic_mask) == arithmetic_form;
   const auto fractional_form = prefix & fractional_mode_mask;
-  const bool fractional_mac = fractional_form == unsigned_fractional_mac_form;
-  const bool truncated_multiply = fractional_form == truncated_multiply_form;
+  const bool fractional_mac = (prefix & fractional_mac_mask) == fractional_mac_form;
+  const bool fractional_multiply =
+      fractional_form == signed_multiply_form || fractional_form == truncated_multiply_form;
   const auto shift_form = prefix & immediate_shift_mask;
-  if (!arithmetic && !fractional_mac && !truncated_multiply && shift_form != immediate_word_shift &&
-      shift_form != immediate_half_shift && prefix != signbits_ones && prefix != multi_nop) {
+  if (!arithmetic && !fractional_mac && !fractional_multiply &&
+      shift_form != immediate_word_shift && shift_form != immediate_half_shift &&
+      shift_form != immediate_accumulator_shift && prefix != signbits_ones) {
     return std::unexpected(DecodeError::unsupported);
   }
   if (bytes.size() < word_bytes) { return std::unexpected(DecodeError::truncated); }
@@ -344,15 +388,17 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
     return decode_dsp_arithmetic(
         prefix & arithmetic_opcode_mask, (prefix & arithmetic_high_bit) != 0, suffix);
   }
-  if (fractional_mac) { return decode_fractional_mac(prefix, suffix); }
-  if (truncated_multiply) { return decode_truncated_multiply(prefix, suffix); }
-  if (shift_form == immediate_word_shift) { return decode_dsp_shift(suffix); }
-  if (shift_form == immediate_half_shift) { return decode_dsp_half_shift(suffix); }
-  if (prefix == signbits_ones) { return decode_ones(suffix); }
   constexpr auto nop_mask = 0xfe00U;
   constexpr auto nop_form = 0x1800U;
-  if ((suffix & nop_mask) != nop_form) { return std::unexpected(DecodeError::unsupported); }
-  return Instruction{.size_bytes = word_bytes, .operation = Control::nop};
+  if (prefix == multi_nop && (suffix & nop_mask) == nop_form) {
+    return Instruction{.size_bytes = word_bytes, .operation = Control::nop};
+  }
+  if (fractional_mac) { return decode_fractional_mac(prefix, suffix); }
+  if (fractional_multiply) { return decode_fractional_multiply(prefix, suffix); }
+  if (shift_form == immediate_word_shift) { return decode_dsp_shift(suffix); }
+  if (shift_form == immediate_half_shift) { return decode_dsp_half_shift(suffix); }
+  if (shift_form == immediate_accumulator_shift) { return decode_accumulator_shift(suffix); }
+  return decode_ones(suffix);
 }
 
 constexpr auto multi_issue_bit = 0x0800U;
@@ -397,10 +443,12 @@ std::uint64_t dsp_data_writes(const Instruction &dsp, std::uint16_t suffix) noex
     return (mac->lanes[0].writeback ? register_bit(mac->result_register(0)) : 0) |
            (mac->lanes[1].writeback ? register_bit(mac->result_register(1)) : 0);
   }
-  if (const auto *multiply = std::get_if<TruncatedMultiply>(&dsp.operation)) {
-    return register_bit(multiply->destination);
+  if (const auto *multiply = std::get_if<FractionalMultiply>(&dsp.operation)) {
+    return (multiply->lanes[0].enabled ? register_bit(multiply->result_register(0)) : 0) |
+           (multiply->lanes[1].enabled ? register_bit(multiply->result_register(1)) : 0);
   }
   if (std::holds_alternative<Control>(dsp.operation) ||
+      std::holds_alternative<AccumulatorShift>(dsp.operation) ||
       std::holds_alternative<AccumulatorClear>(dsp.operation) ||
       std::holds_alternative<AccumulatorLoad>(dsp.operation)) {
     return 0;

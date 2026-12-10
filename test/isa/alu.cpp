@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <optional>
 #include <span>
 
 namespace {
@@ -31,7 +32,8 @@ constexpr auto code = std::to_array<std::uint8_t>(
      0x80, 0xc6, 0x19, 0xa0, 0x80, 0xc6, 0xe1, 0x91, 0x80, 0xc6, 0xe9, 0x21, 0x80, 0xc6, 0x11, 0x50,
      0x80, 0xc6, 0x09, 0x60, 0x08, 0x41, 0x48, 0x41, 0x08, 0x40, 0x48, 0x40, 0x88, 0x40, 0x80, 0x40,
      0x07, 0xc4, 0x08, 0x80, 0x06, 0xc6, 0x01, 0xc0, 0x07, 0xc4, 0x01, 0x40, 0x07, 0xc4, 0x01, 0x00,
-     0x40, 0xc2, 0x01, 0x20, 0x44, 0xc2, 0x01, 0x80, 0x44, 0xc2, 0x01, 0x64});
+     0x40, 0xc2, 0x01, 0x20, 0x44, 0xc2, 0x01, 0x80, 0x44, 0xc2, 0x01, 0x64, 0x08, 0xc2, 0x01, 0x20,
+     0x0c, 0xc2, 0x01, 0xa2, 0x00, 0xc2, 0x01, 0x20});
 
 struct Test {
   std::size_t offset;
@@ -43,6 +45,7 @@ struct Test {
   std::uint32_t r2{0x40002000};
   std::uint32_t astat{0x0103302f};
   std::uint32_t initial_r0{r0};
+  std::optional<std::uint32_t> second_result = std::nullopt;
 };
 
 // Register outputs from GNU Blackfin 14.2 and the BF53x shift specifications.
@@ -269,6 +272,40 @@ constexpr std::array tests{
          .flags = 0x0303302f,
          .r1 = 0x80004000,
          .initial_r0 = 0x40008000},
+    // Default fractional products saturate at the selected result width.
+    Test{.offset = 0x8c,
+         .size = 4,
+         .result = 0x20000000,
+         .flags = 0x00033027,
+         .r1 = 0x4000,
+         .initial_r0 = 0x4000},
+    Test{.offset = 0x8c,
+         .size = 4,
+         .result = 0xc0000000,
+         .flags = 0x02033027,
+         .r1 = 0x4000,
+         .astat = 0x0303302f,
+         .initial_r0 = 0x8000},
+    Test{.offset = 0x8c,
+         .size = 4,
+         .result = 0x7fffffff,
+         .flags = 0x0303302f,
+         .r1 = 0x8000,
+         .initial_r0 = 0x8000},
+    Test{.offset = 0x90,
+         .size = 4,
+         .result = 0x7fffffff,
+         .flags = 0x0303302f,
+         .r1 = 0x80004000,
+         .initial_r0 = 0x40008000,
+         .second_result = 0x20000000},
+    Test{.offset = 0x94,
+         .size = 4,
+         .result = 0x45670000,
+         .flags = 0x02033027,
+         .r1 = 0xffff,
+         .astat = 0x0303302f,
+         .initial_r0 = 0x45670001},
 };
 
 std::uint32_t &reg(State &state, Register name) noexcept {
@@ -290,7 +327,8 @@ bool check(const Test &test) {
   const auto result = reg(state, test.pointer ? Register::p0 : Register::r0);
   const auto flags = reg(state, Register::astat);
   if (stop != Stop::completed || state.registers.pc != entry + test.size || result != test.result ||
-      flags != test.flags) {
+      flags != test.flags ||
+      (test.second_result && reg(state, Register::r1) != *test.second_result)) {
     std::cerr << std::hex << "ALU instruction at fixture offset 0x" << test.offset
               << " returned value 0x" << result << " and ASTAT 0x" << flags << " (expected 0x"
               << test.result << " and 0x" << test.flags << ")\n";

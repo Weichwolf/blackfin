@@ -53,3 +53,6 @@
   R0.L = R0.L * R1.L (T);
   R0.H = R0.H * R1.L (T);
   R0.H = R0.L * R1.H, R0.L = R0.H * R1.L (T);
+  R0 = R0.L * R1.L;
+  R1 = R0.H * R1.L, R0 = R0.L * R1.H;
+  R0.L = R0.L * R1.L;

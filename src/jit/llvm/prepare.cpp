@@ -111,6 +111,11 @@ struct ArithmeticResult {
   llvm::Value *overflow;
 };
 
+struct SaturationResult {
+  llvm::Value *value;
+  llvm::Value *overflow;
+};
+
 struct MacStatus {
   std::uint32_t mask;
   llvm::Value *bits;
@@ -162,13 +167,21 @@ private:
   void clear_accumulators(const AccumulatorClear &operation);
   void load_accumulator(const AccumulatorLoad &operation);
   llvm::Value *read_accumulator(unsigned index);
+  void write_accumulator(unsigned index, llvm::Value *value);
+  SaturationResult saturate(llvm::Value *value, unsigned bits, bool signed_result);
+  void shift_accumulator(const AccumulatorShift &operation);
+  void add_accumulators(const AccumulatorAdd &operation);
   llvm::Value *mac_accumulate(const MacLane &lane,
                               const std::array<llvm::Value *, 2> &sources,
                               unsigned index,
                               MacStatus &status);
-  llvm::Value *mac_writeback(llvm::Value *value, bool fullword, MacStatus &status);
+  llvm::Value *mac_writeback(llvm::Value *value,
+                             bool fullword,
+                             bool signed_result,
+                             MacStatus &status,
+                             bool truncate = false);
   void fractional_mac(const FractionalMac &operation);
-  void truncated_multiply(const TruncatedMultiply &operation);
+  void fractional_multiply(const FractionalMultiply &operation);
   void rotate(const Rotate &operation);
   void status_bit(const StatusBit &operation);
   void condition_transfer(const ConditionTransfer &operation);
@@ -645,62 +658,121 @@ void Lowering::load_accumulator(const AccumulatorLoad &operation) {
 }
 
 llvm::Value *Lowering::read_accumulator(unsigned index) {
-  auto *const word = builder_.CreateZExt(read(accumulator_words[index]), builder_.getInt64Ty());
-  auto *const extension = builder_.CreateAnd(read(accumulator_extensions[index]), byte_mask);
-  auto *const high = builder_.CreateZExt(extension, builder_.getInt64Ty());
+  auto *const type = builder_.getIntNTy(accumulator_bits);
+  auto *const word = builder_.CreateZExt(read(accumulator_words[index]), type);
+  auto *const upper = builder_.CreateAnd(read(accumulator_extensions[index]), byte_mask);
+  auto *const high = builder_.CreateZExt(upper, type);
   return builder_.CreateOr(builder_.CreateShl(high, word_bits), word);
+}
+
+void Lowering::write_accumulator(unsigned index, llvm::Value *value) {
+  write(accumulator_words[index], builder_.CreateTrunc(value, builder_.getInt32Ty()));
+  write(accumulator_extensions[index],
+        builder_.CreateTrunc(builder_.CreateLShr(value, word_bits), builder_.getInt32Ty()));
+}
+
+SaturationResult Lowering::saturate(llvm::Value *value, unsigned bits, bool signed_result) {
+  const auto bound = std::uint64_t{1} << (bits - static_cast<unsigned>(signed_result));
+  auto *const maximum = builder_.getInt64(bound - 1U);
+  auto *const minimum = builder_.getInt64(signed_result ? 0U - bound : 0U);
+  auto *const above = builder_.CreateICmpSGT(value, maximum);
+  auto *const below = builder_.CreateICmpSLT(value, minimum);
+  return {.value =
+              builder_.CreateSelect(below, minimum, builder_.CreateSelect(above, maximum, value)),
+          .overflow = builder_.CreateOr(below, above)};
+}
+
+void Lowering::shift_accumulator(const AccumulatorShift &operation) {
+  auto *const initial = read_accumulator(operation.index);
+  const auto magnitude =
+      static_cast<unsigned>(operation.amount < 0 ? -operation.amount : operation.amount);
+  auto *const count = builder_.getIntN(accumulator_bits, magnitude);
+  const auto right_shift =
+      operation.signed_right ? llvm::Instruction::AShr : llvm::Instruction::LShr;
+  const auto opcode = operation.amount < 0 ? right_shift : llvm::Instruction::Shl;
+  auto *const result = builder_.CreateBinOp(opcode, initial, count);
+  write_accumulator(operation.index, builder_.CreateZExt(result, builder_.getInt64Ty()));
+  const auto overflow = accumulator_0_overflow << (2U * operation.index);
+  update_status(zero_flag | negative_flag | overflow, nz(result));
+}
+
+void Lowering::add_accumulators(const AccumulatorAdd &operation) {
+  auto *const left = read_accumulator(0);
+  auto *const right = read_accumulator(1);
+  auto *const wide = builder_.getInt64Ty();
+  auto *const sum =
+      builder_.CreateAdd(builder_.CreateSExt(left, wide), builder_.CreateSExt(right, wide));
+  auto *const carry = builder_.CreateICmpULT(builder_.CreateTrunc(sum, left->getType()), left);
+  const auto accumulator = saturate(sum, accumulator_bits, true);
+  const auto output = saturate(accumulator.value, word_bits, true);
+  auto *const result = builder_.CreateTrunc(output.value, builder_.getInt32Ty());
+  write_accumulator(0, accumulator.value);
+  write(operation.destination, result);
+  auto *const acc_flags =
+      flag(accumulator.overflow, accumulator_0_overflow | (accumulator_0_overflow << 1U));
+  auto *const out_flags = flag(output.overflow, overflow_flags | overflow_sticky);
+  auto *const flags = builder_.CreateOr(nz(result), flag(carry, carry_flags));
+  update_status(zero_flag | negative_flag | carry_flags | accumulator_0_overflow | overflow_flags,
+                builder_.CreateOr(flags, builder_.CreateOr(acc_flags, out_flags)));
 }
 
 llvm::Value *Lowering::mac_accumulate(const MacLane &lane,
                                       const std::array<llvm::Value *, 2> &sources,
                                       unsigned index,
                                       MacStatus &status) {
-  if (lane.operation == MacOperation::read) { return read_accumulator(index); }
-  auto *const left = builder_.CreateZExt(half(sources[0], lane.left_high), builder_.getInt64Ty());
-  auto *const right = builder_.CreateZExt(half(sources[1], lane.right_high), builder_.getInt64Ty());
-  auto *const product = builder_.CreateMul(left, right);
+  const bool signed_result = lane.operands != MacOperands::unsigned_fractional;
+  auto *const bits = read_accumulator(index);
+  auto *const wide = builder_.getInt64Ty();
+  auto *const accumulator =
+      signed_result ? builder_.CreateSExt(bits, wide) : builder_.CreateZExt(bits, wide);
+  if (lane.operation == MacOperation::read) { return accumulator; }
+  auto *const left_half = half(sources[0], lane.left_high);
+  auto *const right_half = half(sources[1], lane.right_high);
+  auto *const left =
+      signed_result ? builder_.CreateSExt(left_half, wide) : builder_.CreateZExt(left_half, wide);
+  auto *const right = lane.operands == MacOperands::signed_fractional
+                          ? builder_.CreateSExt(right_half, wide)
+                          : builder_.CreateZExt(right_half, wide);
+  auto *product = builder_.CreateMul(left, right);
+  if (lane.operands == MacOperands::signed_fractional) {
+    // The doubled positive boundary product fits in the 40-bit accumulator.
+    product = builder_.CreateShl(product, 1U);
+  }
   auto *sum = product;
   if (lane.operation != MacOperation::assign) {
-    auto *const old = read_accumulator(index);
-    sum = lane.operation == MacOperation::add ? builder_.CreateAdd(old, product)
-                                              : builder_.CreateSub(old, product);
+    sum = lane.operation == MacOperation::add ? builder_.CreateAdd(accumulator, product)
+                                              : builder_.CreateSub(accumulator, product);
   }
-  auto *const zero = builder_.getInt64(0);
-  auto *const maximum = builder_.getInt64((std::uint64_t{1} << accumulator_bits) - 1U);
-  auto *const below = builder_.CreateICmpSLT(sum, zero);
-  auto *const above = builder_.CreateICmpUGT(sum, maximum);
-  auto *const saturated = builder_.CreateOr(below, above);
-  auto *const bounded =
-      builder_.CreateSelect(below, zero, builder_.CreateSelect(above, maximum, sum));
-  write(accumulator_words[index], builder_.CreateTrunc(bounded, builder_.getInt32Ty()));
-  write(accumulator_extensions[index],
-        builder_.CreateTrunc(builder_.CreateLShr(bounded, word_bits), builder_.getInt32Ty()));
+  const auto bounded = saturate(sum, accumulator_bits, signed_result);
+  write_accumulator(index, bounded.value);
 
   const auto overflow = accumulator_0_overflow << (2U * index);
   status.mask |= overflow;
-  status.bits = builder_.CreateOr(status.bits, flag(saturated, overflow | (overflow << 1U)));
+  status.bits = builder_.CreateOr(status.bits, flag(bounded.overflow, overflow | (overflow << 1U)));
   if (lane.writeback) {
-    status.bits = builder_.CreateOr(status.bits, flag(saturated, overflow_flags | overflow_sticky));
+    status.bits =
+        builder_.CreateOr(status.bits, flag(bounded.overflow, overflow_flags | overflow_sticky));
   }
-  return bounded;
+  return bounded.value;
 }
 
-llvm::Value *Lowering::mac_writeback(llvm::Value *value, bool fullword, MacStatus &status) {
-  if (!fullword) {
+llvm::Value *Lowering::mac_writeback(
+    llvm::Value *value, bool fullword, bool signed_result, MacStatus &status, bool truncate) {
+  if (!fullword && !truncate) {
     auto *const bias =
         builder_.CreateIsNotNull(builder_.CreateAnd(read(Register::astat), biased_rounding));
     auto *const odd = builder_.CreateAnd(builder_.CreateLShr(value, halfword_bits), 1U);
     auto *const round_up = builder_.CreateOr(odd, builder_.CreateZExt(bias, builder_.getInt64Ty()));
     constexpr auto halfway = 1U << (halfword_bits - 1U);
     auto *const adjustment = builder_.CreateAdd(round_up, builder_.getInt64(halfway - 1U));
-    auto *const rounded = builder_.CreateAdd(value, adjustment);
-    value = builder_.CreateLShr(rounded, halfword_bits);
+    value = builder_.CreateAdd(value, adjustment);
   }
-  auto *const max = builder_.getInt64(fullword ? 0xffffffffU : low_mask);
-  auto *const overflow = builder_.CreateICmpUGT(value, max);
+  if (!fullword) { value = builder_.CreateAShr(value, halfword_bits); }
+  const auto bounded = saturate(value, fullword ? word_bits : halfword_bits, signed_result);
   status.mask |= overflow_flags;
-  status.bits = builder_.CreateOr(status.bits, flag(overflow, overflow_flags | overflow_sticky));
-  return builder_.CreateTrunc(builder_.CreateSelect(overflow, max, value),
+  status.bits =
+      builder_.CreateOr(status.bits, flag(bounded.overflow, overflow_flags | overflow_sticky));
+  return builder_.CreateTrunc(bounded.value,
                               fullword ? builder_.getInt32Ty() : builder_.getInt16Ty());
 }
 
@@ -714,7 +786,8 @@ void Lowering::fractional_mac(const FractionalMac &operation) {
     if (lane.operation == MacOperation::read && !lane.writeback) { continue; }
     auto *const accumulator = mac_accumulate(lane, sources, index, status);
     if (!lane.writeback) { continue; }
-    auto *const value = mac_writeback(accumulator, operation.fullword, status);
+    const bool signed_result = lane.operands != MacOperands::unsigned_fractional;
+    auto *const value = mac_writeback(accumulator, operation.fullword, signed_result, status);
     if (lane.operation == MacOperation::read) {
       status.mask |= zero_flag | negative_flag;
       status.bits = builder_.CreateOr(status.bits, nz(value));
@@ -730,29 +803,28 @@ void Lowering::fractional_mac(const FractionalMac &operation) {
   update_status(status.mask, status.bits);
 }
 
-void Lowering::truncated_multiply(const TruncatedMultiply &operation) {
+void Lowering::fractional_multiply(const FractionalMultiply &operation) {
   auto *const left_word = read(operation.left);
   auto *const right_word = read(operation.right);
-  auto *result = read(operation.destination);
-  llvm::Value *overflow = builder_.getFalse();
-  constexpr auto signed_half_max = 0x7fffU;
-  auto *const maximum = builder_.getInt32(signed_half_max);
+  auto *result_word = operation.fullword ? nullptr : read(operation.destination);
+  MacStatus status{.mask = 0, .bits = builder_.getInt32(0)};
   for (unsigned index = 0; index < operation.lanes.size(); ++index) {
     const auto &lane = operation.lanes[index];
     if (!lane.enabled) { continue; }
-    auto *const left = builder_.CreateSExt(half(left_word, lane.left_high), builder_.getInt32Ty());
+    auto *const left = builder_.CreateSExt(half(left_word, lane.left_high), builder_.getInt64Ty());
     auto *const right =
-        builder_.CreateSExt(half(right_word, lane.right_high), builder_.getInt32Ty());
-    auto *const product = builder_.CreateMul(left, right);
-    auto *const truncated = builder_.CreateAShr(product, halfword_bits - 1U);
-    // The only out-of-range Q15 product is -32768 times -32768.
-    auto *const saturated = builder_.CreateICmpSGT(truncated, maximum);
-    overflow = builder_.CreateOr(overflow, saturated);
-    auto *const value = builder_.CreateSelect(saturated, maximum, truncated);
-    result = replace_half(result, index != 0, builder_.CreateTrunc(value, builder_.getInt16Ty()));
+        builder_.CreateSExt(half(right_word, lane.right_high), builder_.getInt64Ty());
+    auto *const product = builder_.CreateShl(builder_.CreateMul(left, right), 1U);
+    auto *const value =
+        mac_writeback(product, operation.fullword, true, status, operation.truncate);
+    if (operation.fullword) {
+      write(operation.result_register(index), value);
+    } else {
+      result_word = replace_half(result_word, index != 0, value);
+    }
   }
-  write(operation.destination, result);
-  update_status(overflow_flags, flag(overflow, overflow_flags | overflow_sticky));
+  if (!operation.fullword) { write(operation.destination, result_word); }
+  update_status(status.mask, status.bits);
 }
 
 void Lowering::rotate(const Rotate &operation) {
@@ -1172,10 +1244,14 @@ bool Lowering::dsp_effects(const Instruction &decoded) {
     clear_accumulators(*clear);
   } else if (const auto *accumulator = std::get_if<AccumulatorLoad>(&operation)) {
     load_accumulator(*accumulator);
+  } else if (const auto *shift = std::get_if<AccumulatorShift>(&operation)) {
+    shift_accumulator(*shift);
+  } else if (const auto *add = std::get_if<AccumulatorAdd>(&operation)) {
+    add_accumulators(*add);
   } else if (const auto *mac = std::get_if<FractionalMac>(&operation)) {
     fractional_mac(*mac);
-  } else if (const auto *multiply = std::get_if<TruncatedMultiply>(&operation)) {
-    truncated_multiply(*multiply);
+  } else if (const auto *multiply = std::get_if<FractionalMultiply>(&operation)) {
+    fractional_multiply(*multiply);
   } else if (const auto *rotation = std::get_if<Rotate>(&operation)) {
     rotate(*rotation);
   } else {
