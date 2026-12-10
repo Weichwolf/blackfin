@@ -66,7 +66,8 @@ using NativeEntry = std::uint32_t (*)(std::uint32_t *,
                                       std::uint64_t *,
                                       const std::uint8_t *,
                                       std::uint32_t *,
-                                      std::uint64_t *);
+                                      std::uint64_t *,
+                                      const std::uint64_t *);
 
 bool requires_supervisor(Register reg) noexcept {
   return reg >= Register::usp && reg <= Register::reti;
@@ -140,7 +141,8 @@ private:
   llvm::Value *read(Register reg);
   void write(Register reg, llvm::Value *value);
   void latch_cycle_high(Register source);
-  void advance_cycles(llvm::Value *elapsed);
+  llvm::Value *advance_cycles(llvm::Value *elapsed);
+  llvm::Value *poll_timer(llvm::Value &cycle, llvm::Value *next_pc);
   bool memory_slot(const MemorySlot &slot);
   bool parallel(std::uint32_t address,
                 const Instruction &decoded,
@@ -236,6 +238,7 @@ private:
   llvm::Value *yield_;
   llvm::Value *cycles_high_;
   llvm::Value *elapsed_cycles_;
+  llvm::Value *timer_deadline_;
   llvm::BasicBlock *resume_;
   llvm::BasicBlock *exit_;
   llvm::BasicBlock *next_;
@@ -248,7 +251,9 @@ Lowering::Lowering(llvm::Module &module) : builder_(module.getContext()) {
   dispatch_type_ =
       llvm::FunctionType::get(builder_.getInt64Ty(), {pointer, word, word, word}, false);
   auto *const entry_type = llvm::FunctionType::get(
-      word, {pointer, pointer, pointer, pointer, pointer, pointer, pointer, pointer}, false);
+      word,
+      {pointer, pointer, pointer, pointer, pointer, pointer, pointer, pointer, pointer},
+      false);
   function_ =
       llvm::Function::Create(entry_type, llvm::Function::ExternalLinkage, entry_symbol, module);
   registers_ = function_->getArg(0);
@@ -259,6 +264,7 @@ Lowering::Lowering(llvm::Module &module) : builder_(module.getContext()) {
   yield_ = function_->getArg(5);
   cycles_high_ = function_->getArg(6);
   elapsed_cycles_ = function_->getArg(7);
+  timer_deadline_ = function_->getArg(8);
   const auto new_block = [&module, this](const char *name) {
     return llvm::BasicBlock::Create(module.getContext(), name, function_);
   };
@@ -303,10 +309,11 @@ void Lowering::latch_cycle_high(Register source) {
   }
 }
 
-void Lowering::advance_cycles(llvm::Value *elapsed) {
+llvm::Value *Lowering::advance_cycles(llvm::Value *elapsed) {
   auto *const total = builder_.CreateLoad(builder_.getInt64Ty(), elapsed_cycles_);
   auto *const elapsed_wide = builder_.CreateZExt(elapsed, builder_.getInt64Ty());
-  builder_.CreateStore(builder_.CreateAdd(total, elapsed_wide), elapsed_cycles_);
+  auto *const cycle = builder_.CreateAdd(total, elapsed_wide);
+  builder_.CreateStore(cycle, elapsed_cycles_);
 
   auto *const config = read(Register::syscfg);
   auto *const enabled = builder_.CreateIsNotNull(builder_.CreateAnd(config, cycle_counter_enable));
@@ -319,6 +326,28 @@ void Lowering::advance_cycles(llvm::Value *elapsed) {
       builder_.CreateAdd(high, builder_.CreateZExt(carry, builder_.getInt32Ty()));
   write(Register::cycles, next_low);
   builder_.CreateStore(next_high, cycles_high_);
+  return cycle;
+}
+
+llvm::Value *Lowering::poll_timer(llvm::Value &cycle, llvm::Value *next_pc) {
+  auto *const initial = builder_.GetInsertBlock();
+  auto *const due = llvm::BasicBlock::Create(builder_.getContext(), "timer", function_, exit_);
+  auto *const resume =
+      llvm::BasicBlock::Create(builder_.getContext(), "after.timer", function_, exit_);
+  auto *const deadline = builder_.CreateLoad(builder_.getInt64Ty(), timer_deadline_);
+  builder_.CreateCondBr(builder_.CreateICmpUGE(&cycle, deadline), due, resume);
+
+  builder_.SetInsertPoint(due);
+  runtime_call(RuntimeOperation::service_interrupts);
+  auto *const dispatched_pc = builder_.CreateLoad(builder_.getInt32Ty(), pc_);
+  auto *const dispatched = builder_.GetInsertBlock();
+  builder_.CreateBr(resume);
+
+  builder_.SetInsertPoint(resume);
+  auto *const result = builder_.CreatePHI(builder_.getInt32Ty(), 2);
+  result->addIncoming(next_pc, initial);
+  result->addIncoming(dispatched_pc, dispatched);
+  return result;
 }
 
 void Lowering::load(const ImmediateLoad &operation) {
@@ -1555,7 +1584,7 @@ void Lowering::instruction(std::uint32_t address, const Instruction &decoded) {
     elapsed = builder_.CreateSelect(
         taken, builder_.getInt32(taken_cycles), builder_.getInt32(skipped_cycles));
   }
-  advance_cycles(elapsed);
+  auto *const cycle = advance_cycles(elapsed);
   builder_.CreateStore(next_pc, pc_);
   builder_.CreateStore(builder_.CreateSub(remaining, builder_.getInt64(1)), remaining_);
   if (control != nullptr && *control == Control::idle) {
@@ -1565,6 +1594,8 @@ void Lowering::instruction(std::uint32_t address, const Instruction &decoded) {
   if (check_interrupts) {
     runtime_call(RuntimeOperation::service_interrupts);
     next_pc = builder_.CreateLoad(builder_.getInt32Ty(), pc_);
+  } else {
+    next_pc = poll_timer(*cycle, next_pc);
   }
   if (target != nullptr) {
     builder_.CreateBr(resume_);
@@ -1687,14 +1718,25 @@ Stop PreparedBlock::run_from(State &state,
   const auto pending = service_interrupts(state);
   if (pending != Stop::completed || state.registers.pc != address) { return pending; }
   Runtime runtime{.state = state, .bus = bus};
-  return static_cast<Stop>(implementation_->entry(state.registers.values.data(),
-                                                  &state.registers.pc,
-                                                  &runtime,
-                                                  &Runtime::dispatch,
-                                                  &remaining,
-                                                  &yield,
-                                                  &state.registers.cycles_high,
-                                                  &state.progress.cycles));
+  const auto stop = static_cast<Stop>(implementation_->entry(state.registers.values.data(),
+                                                             &state.registers.pc,
+                                                             &runtime,
+                                                             &Runtime::dispatch,
+                                                             &remaining,
+                                                             &yield,
+                                                             &state.registers.cycles_high,
+                                                             &state.progress.cycles,
+                                                             &state.timer.deadline));
+  if (stop == Stop::idle && state.progress.cycles >= state.timer.deadline) {
+    const auto continuation = state.registers.pc;
+    const auto active = state.events.active;
+    const auto result = service_interrupts(state);
+    if (result != Stop::completed || state.events.active != active ||
+        state.registers.pc != continuation) {
+      return result;
+    }
+  }
+  return stop;
 }
 
 }

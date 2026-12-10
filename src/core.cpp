@@ -172,7 +172,7 @@ Core::Core(Memory memory, const Io *io) : impl_(std::make_unique<Impl>(memory, i
 Core::~Core() = default;
 
 std::string_view Core::compiler_identity() noexcept {
-  return "blackfin-llvm19-v3";
+  return "blackfin-llvm19-v4";
 }
 
 std::expected<NativeImage, PreparationError> Core::compile(const CodeImage &image,
