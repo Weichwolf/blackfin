@@ -98,6 +98,7 @@ private:
   void packed(const PackedArithmetic &operation);
   void rotate(const Rotate &operation);
   void status_bit(const StatusBit &operation);
+  void condition_transfer(const ConditionTransfer &operation);
   void shift(const DataShift &operation);
   ArithmeticResult
   compute_arithmetic(llvm::Value *left, llvm::Value *right, bool subtract, bool saturate);
@@ -463,6 +464,24 @@ void Lowering::status_bit(const StatusBit &operation) {
   update_status(mask, flag(result, mask));
 }
 
+void Lowering::condition_transfer(const ConditionTransfer &operation) {
+  switch (operation.mode) {
+    case ConditionMode::to_data: {
+      auto *const bit = builder_.CreateAnd(read(Register::astat), condition_flag);
+      write(operation.data, flag(builder_.CreateIsNotNull(bit), 1));
+      break;
+    }
+    case ConditionMode::from_data: {
+      auto *const condition = builder_.CreateIsNotNull(read(operation.data));
+      update_status(condition_flag, flag(condition, condition_flag));
+      break;
+    }
+    case ConditionMode::invert:
+      write(Register::astat, builder_.CreateXor(read(Register::astat), condition_flag));
+      break;
+  }
+}
+
 void Lowering::shift(const DataShift &operation) {
   auto *const source = read(operation.source);
   llvm::Value *result = nullptr;
@@ -752,6 +771,8 @@ bool Lowering::effects(std::uint32_t address, const Instruction &decoded) {
     rotate(*rotation);
   } else if (const auto *status = std::get_if<StatusBit>(&operation)) {
     status_bit(*status);
+  } else if (const auto *condition = std::get_if<ConditionTransfer>(&operation)) {
+    condition_transfer(*condition);
   } else if (const auto *data_shift = std::get_if<DataShift>(&operation)) {
     shift(*data_shift);
   } else if (const auto *sum = std::get_if<PointerSum>(&operation)) {

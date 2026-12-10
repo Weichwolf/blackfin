@@ -149,6 +149,14 @@ struct StatusBit {
   bool operator==(const StatusBit &) const = default;
 };
 
+enum class ConditionMode : std::uint8_t { to_data = 0, from_data = 1, invert = 3 };
+
+struct ConditionTransfer {
+  Register data;
+  ConditionMode mode;
+  bool operator==(const ConditionTransfer &) const = default;
+};
+
 struct DataShift {
   Register destination;
   Register source;
@@ -284,6 +292,7 @@ struct Instruction {
                PackedArithmetic,
                Rotate,
                StatusBit,
+               ConditionTransfer,
                DataShift,
                Store,
                Load,

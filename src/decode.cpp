@@ -271,6 +271,24 @@ std::expected<Instruction, DecodeError> decode_status(std::uint16_t prefix) noex
                                    .write_status = (prefix & 0x80U) != 0}};
 }
 
+std::expected<Instruction, DecodeError> decode_condition_transfer(std::uint16_t prefix) noexcept {
+  constexpr auto data_transfer_mask = 0xffe0U;
+  constexpr auto data_transfer = 0x0200U;
+  constexpr auto status_transfer_bit = 0x0100U;
+  if ((prefix & status_transfer_bit) != 0) { return decode_status(prefix); }
+  if ((prefix & data_transfer_mask) != data_transfer) {
+    return std::unexpected(DecodeError::unsupported);
+  }
+
+  const auto mode = static_cast<ConditionMode>((prefix >> 3U) & 3U);
+  const auto data = data_register(prefix);
+  if (mode > ConditionMode::from_data && (mode != ConditionMode::invert || data != Register::r0)) {
+    return std::unexpected(DecodeError::invalid_encoding);
+  }
+  return Instruction{.size_bytes = halfword_bytes,
+                     .operation = ConditionTransfer{.data = data, .mode = mode}};
+}
+
 std::expected<Instruction, DecodeError> decode_dsp(std::span<const std::byte> bytes,
                                                    std::uint16_t prefix) noexcept {
   if ((prefix & multi_issue_bit) != 0) { return decode_parallel(bytes, prefix); }
@@ -639,8 +657,11 @@ std::expected<Instruction, DecodeError> decode(std::span<const std::byte> bytes)
   const auto prefix = read_halfword(bytes.first<halfword_bytes>());
   constexpr auto program_control_mask = 0xff00U;
   if ((prefix & program_control_mask) == 0) { return decode_control(prefix); }
-  constexpr auto status_transfer = 0x0300U;
-  if ((prefix & program_control_mask) == status_transfer) { return decode_status(prefix); }
+  constexpr auto condition_transfer_mask = 0xfe00U;
+  constexpr auto condition_transfer = 0x0200U;
+  if ((prefix & condition_transfer_mask) == condition_transfer) {
+    return decode_condition_transfer(prefix);
+  }
 
   constexpr auto register_move_mask = 0xf000U;
   constexpr auto register_move = 0x3000U;
