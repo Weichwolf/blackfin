@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include "blackfin/core.hpp"
+
+#include "blackfin/memory.hpp"
+#include "decode.hpp"
+#include "jit/llvm/prepare.hpp"
+#include "memory_bus.hpp"
+#include "runtime.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <format>
+#include <iterator>
+#include <memory>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace blackfin {
+namespace {
+
+bool is_transfer(const Instruction &instruction) {
+  const auto *control = std::get_if<Control>(&instruction.operation);
+  return std::holds_alternative<Branch>(instruction.operation) ||
+         std::holds_alternative<ConditionalBranch>(instruction.operation) ||
+         (control != nullptr &&
+          (*control == Control::return_subroutine || *control == Control::return_interrupt ||
+           *control == Control::idle));
+}
+
+std::string_view decode_detail(DecodeError error) noexcept {
+  switch (error) {
+    case DecodeError::invalid_encoding: return "invalid instruction encoding";
+    case DecodeError::truncated: return "truncated instruction encoding";
+    case DecodeError::unsupported: return "unsupported instruction encoding";
+  }
+  std::unreachable();
+}
+
+std::string describe_decode_failure(DecodeError error, std::span<const std::byte> bytes) {
+  std::string detail(decode_detail(error));
+  detail += " (bytes";
+  constexpr auto display_bytes = 4U;
+  for (const auto byte : bytes.first(std::min<std::size_t>(display_bytes, bytes.size()))) {
+    detail += std::format(" {:02x}", std::to_integer<unsigned>(byte));
+  }
+  detail += ')';
+  return detail;
+}
+
+std::expected<CodeSpan, PreparationError> select_block(CodeSpan span,
+                                                       const CompileOptions &options) {
+  auto limit = span.bytes.size();
+  if (options.stop_before && *options.stop_before >= span.address) {
+    limit = std::min<std::size_t>(limit, *options.stop_before - span.address);
+  }
+  std::size_t size{};
+  for (std::size_t instruction = 0; instruction < options.block_instruction_limit && size < limit;
+       ++instruction) {
+    const auto tail = span.bytes.subspan(size);
+    const auto decoded = decode(tail);
+    if (!decoded) {
+      if (size != 0) { break; }
+      return std::unexpected(PreparationError{
+          .address = span.address, .detail = describe_decode_failure(decoded.error(), tail)});
+    }
+    if (decoded->size_bytes > limit - size) {
+      if (size != 0) { break; }
+      return std::unexpected(PreparationError{.address = span.address,
+                                              .detail = "requested address splits an instruction"});
+    }
+    const bool transfer = is_transfer(*decoded);
+    if (transfer && size != 0) { break; }
+    size += decoded->size_bytes;
+    if (transfer) { break; }
+  }
+  span.bytes = span.bytes.first(size);
+  return span;
+}
+
+FaultReason fault_reason(Stop stop) noexcept {
+  switch (stop) {
+    case Stop::bus_fault: return FaultReason::memory;
+    case Stop::misaligned_load: return FaultReason::misaligned_load;
+    case Stop::misaligned_store: return FaultReason::misaligned_store;
+    case Stop::misaligned_target: return FaultReason::misaligned_target;
+    case Stop::illegal_supervisor_resource: return FaultReason::illegal_supervisor_resource;
+    case Stop::wrong_entry: return FaultReason::unprepared_entry;
+    case Stop::completed:
+    case Stop::idle:
+    case Stop::yielded: return FaultReason::none;
+  }
+  std::unreachable();
+}
+
+struct NativeSpan {
+  std::uint32_t first;
+  std::uint32_t end;
+  PreparedBlock block;
+};
+
+struct NativeVariant {
+  std::uint32_t id;
+  std::vector<NativeSpan> spans;
+
+  [[nodiscard]] const NativeSpan *find(std::uint32_t address) const noexcept {
+    const auto position =
+        std::upper_bound(spans.begin(), spans.end(), address, [](auto addr, const auto &span) {
+          return addr < span.first;
+        });
+    if (position == spans.begin()) { return nullptr; }
+    const auto &span = *std::prev(position);
+    return address < span.end ? &span : nullptr;
+  }
+};
+
+std::expected<NativeVariant, PreparationError> compile_variant(const CodeVariant &specification,
+                                                               const CompileOptions &options) {
+  if (specification.spans.empty()) {
+    return std::unexpected(
+        PreparationError{.address = 0, .detail = "Blackfin code variant requires a span"});
+  }
+  auto spans = std::vector(specification.spans.begin(), specification.spans.end());
+  std::ranges::sort(spans, {}, &CodeSpan::address);
+  NativeVariant variant{.id = specification.id, .spans = {}};
+  variant.spans.reserve(spans.size());
+  for (auto span : spans) {
+    if (options.selection == CodeSelection::basic_blocks) {
+      const auto selected = select_block(span, options);
+      if (!selected) { return std::unexpected(selected.error()); }
+      span = *selected;
+    }
+    if (!variant.spans.empty() && span.address < variant.spans.back().end) {
+      return std::unexpected(
+          PreparationError{.address = span.address, .detail = "Blackfin code spans overlap"});
+    }
+    auto block = PreparedBlock::prepare(span.address, span.bytes);
+    if (!block) { return std::unexpected(block.error()); }
+    const auto end = span.address + static_cast<std::uint32_t>(span.bytes.size());
+    variant.spans.push_back({.first = span.address, .end = end, .block = std::move(*block)});
+  }
+  return variant;
+}
+
+}
+
+struct NativeImage::Impl {
+  PreparationReport report;
+  std::vector<NativeVariant> variants;
+};
+
+struct Core::Impl {
+  Impl(Memory mapped_memory, const Io *io) noexcept : memory(mapped_memory, io) {}
+
+  MemoryBus memory;
+  State state{};
+  NativeImage image;
+  const NativeVariant *installed{};
+  std::uint8_t yield{};
+};
+
+PreparationReport NativeImage::report() const {
+  return impl_ ? impl_->report : PreparationReport{};
+}
+
+Core::Core(Memory memory, const Io *io) : impl_(std::make_unique<Impl>(memory, io)) {}
+
+Core::~Core() = default;
+
+std::string_view Core::compiler_identity() noexcept {
+  return "blackfin-llvm19-v1";
+}
+
+std::expected<NativeImage, PreparationError> Core::compile(const CodeImage &image,
+                                                           const CompileOptions &options) {
+  if (image.variants.empty()) {
+    return std::unexpected(
+        PreparationError{.address = 0, .detail = "Blackfin code image requires a variant"});
+  }
+  auto compiled = std::make_shared<NativeImage::Impl>();
+  compiled->report.identity = image.identity;
+  compiled->variants.reserve(image.variants.size());
+  for (const auto &specification : image.variants) {
+    if (std::ranges::find(compiled->variants, specification.id, &NativeVariant::id) !=
+        compiled->variants.end()) {
+      return std::unexpected(
+          PreparationError{.address = 0, .detail = "Duplicate Blackfin code variant"});
+    }
+    auto variant = compile_variant(specification, options);
+    if (!variant) { return std::unexpected(variant.error()); }
+    for (const auto &span : variant->spans) {
+      compiled->report.native_bytes += span.block.native_size();
+    }
+    compiled->variants.push_back(std::move(*variant));
+  }
+  NativeImage result;
+  result.impl_ = std::move(compiled);
+  return result;
+}
+
+PreparationReport Core::install(const NativeImage &image, std::uint32_t variant) {
+  if (!image.impl_) { throw std::invalid_argument("Empty Blackfin native image"); }
+  const auto &variants = image.impl_->variants;
+  const auto selected = std::ranges::find(variants, variant, &NativeVariant::id);
+  if (selected == variants.end()) { throw std::invalid_argument("Unknown Blackfin code variant"); }
+  auto report = image.impl_->report;
+  impl_->image = image;
+  impl_->installed = &*selected;
+  return report;
+}
+
+const State &Core::state() const noexcept {
+  return impl_->state;
+}
+
+Registers Core::registers() const noexcept {
+  return impl_->state.registers;
+}
+
+Progress Core::progress() const noexcept {
+  return impl_->state.progress;
+}
+
+void Core::set_registers(const Registers &registers) noexcept {
+  impl_->state.registers = registers;
+  impl_->state.fault = {};
+  impl_->state.execution = ExecutionState::ready;
+}
+
+void Core::set_memory(Memory memory) {
+  impl_->memory.set_memory(memory);
+}
+
+Snapshot Core::save() const {
+  Snapshot snapshot;
+  snapshot.state_ = impl_->state;
+  snapshot.image_ = impl_->image;
+  if (impl_->installed != nullptr) { snapshot.variant_ = impl_->installed->id; }
+  return snapshot;
+}
+
+void Core::restore(const Snapshot &snapshot) {
+  if (snapshot.image_.impl_) {
+    static_cast<void>(install(snapshot.image_, snapshot.variant_));
+  } else {
+    impl_->installed = nullptr;
+    impl_->image = {};
+  }
+  impl_->state = snapshot.state_;
+  impl_->yield = 0;
+}
+
+void Core::reset(std::uint32_t address) noexcept {
+  impl_->state = {.registers = {.pc = address}};
+  impl_->yield = 0;
+}
+
+RunResult Core::run(std::uint64_t instruction_budget) {
+  auto &state = impl_->state;
+  if (state.execution == ExecutionState::waiting || state.execution == ExecutionState::fault) {
+    return {.execution = state.execution, .progress = {}, .fault = state.fault};
+  }
+  auto remaining = instruction_budget;
+  const auto bus = impl_->memory.bindings();
+  state.execution = ExecutionState::yielded;
+  while (remaining != 0 && impl_->yield == 0) {
+    const auto address = state.registers.pc;
+    const auto *span = impl_->installed == nullptr ? nullptr : impl_->installed->find(address);
+    if (span == nullptr) {
+      state.execution = ExecutionState::transfer;
+      break;
+    }
+    const auto stop = span->block.contains(address)
+                          ? span->block.run_from(state, bus, remaining, impl_->yield)
+                          : Stop::wrong_entry;
+    if (stop == Stop::completed) { continue; }
+    if (stop == Stop::idle) {
+      state.execution = ExecutionState::waiting;
+    } else if (stop != Stop::yielded) {
+      state.fault = {.reason = fault_reason(stop), .address = state.registers.pc};
+      state.execution = ExecutionState::fault;
+    }
+    break;
+  }
+  impl_->yield = 0;
+  const Progress completed{.instructions = instruction_budget - remaining};
+  state.progress.instructions += completed.instructions;
+  return {.execution = state.execution, .progress = completed, .fault = state.fault};
+}
+
+void Core::request_yield() noexcept {
+  impl_->yield = 1;
+}
+
+void Core::resume_from_stop() noexcept {
+  if (impl_->state.execution == ExecutionState::waiting) {
+    impl_->state.execution = ExecutionState::ready;
+  }
+}
+
+void Core::latch_interrupt(std::uint8_t source) noexcept {
+  if (source >= 6U && source < 16U) { impl_->state.events.latched |= 1U << source; }
+}
+
+}

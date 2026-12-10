@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "runtime.hpp"
 
-#include "blackfin/decode.hpp"
-#include "blackfin/execution.hpp"
+#include "blackfin/core.hpp"
+#include "blackfin/memory.hpp"
 
 #include <bit>
 #include <cstddef>
@@ -26,7 +26,7 @@ constexpr auto ipend = 0xffe02108U;
 constexpr auto ilat = 0xffe0210cU;
 
 std::uint32_t &reg(State &state, Register name) noexcept {
-  return state.registers[static_cast<std::size_t>(name)];
+  return state.registers.values[static_cast<std::size_t>(name)];
 }
 
 bool supervisor(const State &state) noexcept {
@@ -182,8 +182,8 @@ Stop service_interrupts(State &state) noexcept {
     reg(state, Register::lb0) |= 1U;
     reg(state, Register::lb1) |= 1U;
   }
-  reg(state, Register::reti) = state.pc | static_cast<std::uint32_t>(nested);
-  state.pc = target;
+  reg(state, Register::reti) = state.registers.pc | static_cast<std::uint32_t>(nested);
+  state.registers.pc = target;
   events.active |= bit | interrupt_disable;
   events.latched &= ~bit;
   return Stop::completed;

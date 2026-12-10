@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include <array>
+#include <blackfin/core.hpp>
+#include <blackfin/memory.hpp>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <span>
+#include <stdexcept>
+
+namespace {
+
+using blackfin::ExecutionState;
+using blackfin::Register;
+constexpr auto entry = 0x1000U;
+constexpr auto ram_address = 0x8000U;
+constexpr auto io_address = 0x9000U;
+
+// R0 = 1; [P0++] = R0; [P0] = R0;
+constexpr std::array first{std::uint8_t{0x08},
+                           std::uint8_t{0x60},
+                           std::uint8_t{0x00},
+                           std::uint8_t{0x92},
+                           std::uint8_t{0x00},
+                           std::uint8_t{0x93}};
+// R1 = [P1]; IDLE; R0 += 1
+constexpr std::array second{std::uint8_t{0x09},
+                            std::uint8_t{0xa0},
+                            std::uint8_t{0x20},
+                            std::uint8_t{0x00},
+                            std::uint8_t{0x08},
+                            std::uint8_t{0x64}};
+constexpr std::array infinite{std::uint8_t{0x00}, std::uint8_t{0x20}}; // JUMP.S to self.
+
+struct Peripheral {
+  blackfin::Core *core{};
+  unsigned reads{};
+
+  static bool read(void *owner,
+                   std::uint32_t address,
+                   blackfin::MemoryWidth width,
+                   std::uint32_t &value) noexcept {
+    if (address != io_address || width != blackfin::MemoryWidth::word) { return false; }
+    auto &peripheral = *static_cast<Peripheral *>(owner);
+    ++peripheral.reads;
+    value = 0x81234567;
+    peripheral.core->request_yield();
+    return true;
+  }
+};
+
+std::uint32_t &reg(blackfin::Registers &registers, Register name) noexcept {
+  return registers.values[static_cast<std::size_t>(name)];
+}
+
+bool run_image() {
+  const std::array spans{
+      blackfin::CodeSpan{entry, std::as_bytes(std::span(first))},
+      blackfin::CodeSpan{entry + first.size(), std::as_bytes(std::span(second))}};
+  const std::array loop{blackfin::CodeSpan{entry, std::as_bytes(std::span(infinite))}};
+  const std::array variants{blackfin::CodeVariant{4, spans}, blackfin::CodeVariant{9, loop}};
+  auto image = blackfin::Core::compile({.identity = "test-image", .variants = variants});
+  if (!image || image->report().identity != "test-image" || image->report().native_bytes == 0) {
+    return false;
+  }
+  std::array<std::byte, 8> ram{};
+  Peripheral peripheral;
+  const blackfin::Io io{.owner = &peripheral, .read = Peripheral::read};
+  blackfin::Core core(blackfin::Memory::window({.first = ram_address, .bytes = ram}), &io);
+  peripheral.core = &core;
+  core.reset(entry);
+  auto registers = core.registers();
+  reg(registers, Register::p0) = ram_address;
+  reg(registers, Register::p1) = io_address;
+  core.set_registers(registers);
+  static_cast<void>(core.install(*image, 4));
+
+  const auto one = core.run(1);
+  if (one.execution != ExecutionState::yielded || one.progress.instructions != 1 ||
+      core.registers().pc != entry + 2 || ram.front() != std::byte{0}) {
+    return false;
+  }
+  const auto snapshot = core.save();
+  const auto io_result = core.run(5);
+  registers = core.registers();
+  if (io_result.execution != ExecutionState::yielded || io_result.progress.instructions != 3 ||
+      peripheral.reads != 1 || ram[0] != std::byte{1} || ram[4] != std::byte{1} ||
+      reg(registers, Register::r1) != 0x81234567 || registers.pc != entry + 8) {
+    return false;
+  }
+  if (core.run(5).execution != ExecutionState::waiting || core.run(5).progress.instructions != 0) {
+    return false;
+  }
+  core.resume_from_stop();
+  if (core.run(5).execution != ExecutionState::transfer || core.progress().instructions != 6) {
+    return false;
+  }
+
+  core.reset(entry);
+  static_cast<void>(core.install(*image, 9));
+  const auto loop_result = core.run(100);
+  if (loop_result.execution != ExecutionState::yielded ||
+      loop_result.progress.instructions != 100 || core.registers().pc != entry) {
+    return false;
+  }
+  core.restore(snapshot);
+  return core.registers().pc == entry + 2 && core.progress().instructions == 1 &&
+         core.run(1).progress.instructions == 1 && core.registers().pc == entry + 4;
+}
+
+bool reject_invalid_memory() {
+  std::array<std::byte, 4> ram{};
+  const std::array regions{blackfin::Ram{.first = ram_address, .bytes = ram},
+                           blackfin::Ram{.first = ram_address + 2, .bytes = ram}};
+  try {
+    static_cast<void>(blackfin::Memory::mapped(regions));
+  } catch (const std::invalid_argument &) { return true; }
+  return false;
+}
+
+bool check_memory_fault_and_rebind() {
+  const std::array spans{blackfin::CodeSpan{entry, std::as_bytes(std::span(second)).first(2)}};
+  const std::array variants{blackfin::CodeVariant{0, spans}};
+  const auto image = blackfin::Core::compile({.identity = "read", .variants = variants});
+  if (!image) { return false; }
+  std::array<std::byte, 2> tail{};
+  Peripheral peripheral;
+  const blackfin::Io io{.owner = &peripheral, .read = Peripheral::read};
+  blackfin::Core core(blackfin::Memory::window({.first = io_address + 2, .bytes = tail}), &io);
+  peripheral.core = &core;
+  core.reset(entry);
+  auto registers = core.registers();
+  reg(registers, Register::p1) = io_address;
+  core.set_registers(registers);
+  static_cast<void>(core.install(*image, 0));
+  const auto fault = core.run(1);
+  if (fault.execution != ExecutionState::fault ||
+      fault.fault != blackfin::Fault{blackfin::FaultReason::memory, entry} ||
+      fault.progress.instructions != 0 || peripheral.reads != 0) {
+    return false;
+  }
+  core.set_memory(blackfin::Memory::external());
+  core.set_registers(registers);
+  return core.run(1).execution == ExecutionState::yielded && peripheral.reads == 1;
+}
+
+}
+
+int main() try {
+  if (!run_image() || !reject_invalid_memory() || !check_memory_fault_and_rebind()) {
+    std::cerr << "Blackfin public Core or Memory contract failed\n";
+    return EXIT_FAILURE;
+  }
+  return EXIT_SUCCESS;
+} catch (const std::exception &error) {
+
+  std::cerr << error.what() << '\n';
+  return EXIT_FAILURE;
+}

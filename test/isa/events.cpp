@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-#include "blackfin/execution.hpp"
+#include "jit/llvm/prepare.hpp"
 
 #include <array>
 #include <cstddef>
@@ -35,13 +35,13 @@ constexpr auto cli = std::to_array<std::uint8_t>({0x37, 0x00});
 constexpr auto rti = std::to_array<std::uint8_t>({0x11, 0x00});
 
 std::uint32_t &reg(State &state, Register name) noexcept {
-  return state.registers[static_cast<std::size_t>(name)];
+  return state.registers.values[static_cast<std::size_t>(name)];
 }
 
 bool check_reset_and_user_stacks() {
   auto block = blackfin::PreparedBlock::prepare(entry, std::as_bytes(std::span(startup)));
   if (!block) { return false; }
-  State state{.pc = entry};
+  State state{.registers = {.pc = entry}};
   unsigned writes{};
   const blackfin::Bus bus{
       .context = &writes,
@@ -50,8 +50,8 @@ bool check_reset_and_user_stacks() {
         return operation == blackfin::BusOperation::write_word && address == 0x97fc &&
                value == after_irq;
       }};
-  return block->run(state, bus) == Stop::completed && state.pc == after_irq && writes == 1 &&
-         state.events.vectors[15] == irq15 && state.events.latched == 0 &&
+  return block->run(state, bus) == Stop::completed && state.registers.pc == after_irq &&
+         writes == 1 && state.events.vectors[15] == irq15 && state.events.latched == 0 &&
          state.events.active == 0 && state.events.mask == 0x801f &&
          state.events.supervisor_sp == 0x97fc && reg(state, Register::usp) == 0x9700 &&
          reg(state, Register::sp) == 0x9700 && reg(state, Register::p3) == 0x9700 &&
@@ -61,7 +61,7 @@ bool check_reset_and_user_stacks() {
 bool check_logical_flags() {
   auto block = blackfin::PreparedBlock::prepare(entry, std::as_bytes(std::span(flags)));
   if (!block) { return false; }
-  State state{.pc = entry};
+  State state{.registers = {.pc = entry}};
   reg(state, Register::r0) = 0x80000000;
   reg(state, Register::r1) = 0x0300106d;
   return block->run(state) == Stop::completed && reg(state, Register::r0) == 0x80000000 &&
@@ -72,22 +72,22 @@ bool check_same_level_interrupt() {
   auto block = blackfin::PreparedBlock::prepare(entry, std::as_bytes(std::span(raise)));
   auto handler = blackfin::PreparedBlock::prepare(irq15, std::as_bytes(std::span(rti)));
   if (!block || !handler) { return false; }
-  State state{.pc = entry};
+  State state{.registers = {.pc = entry}};
   state.events.active = irq15_bit;
   state.events.mask |= irq15_bit;
   state.events.vectors[15] = irq15;
-  if (block->run(state) != Stop::completed || state.pc != entry + 2 ||
+  if (block->run(state) != Stop::completed || state.registers.pc != entry + 2 ||
       state.events.latched != irq15_bit || state.events.active != irq15_bit) {
     return false;
   }
-  state.pc = entry;
+  state.registers.pc = entry;
   reg(state, Register::syscfg) |= 4;
-  if (block->run(state) != Stop::completed || state.pc != irq15 ||
+  if (block->run(state) != Stop::completed || state.registers.pc != irq15 ||
       reg(state, Register::reti) != (entry | 1U) || state.events.latched != 0 ||
       state.events.active != (irq15_bit | interrupt_disable)) {
     return false;
   }
-  return handler->run(state) == Stop::completed && state.pc == entry &&
+  return handler->run(state) == Stop::completed && state.registers.pc == entry &&
          state.events.active == irq15_bit;
 }
 
@@ -95,18 +95,18 @@ bool check_interrupt_control_faults() {
   auto push_block = blackfin::PreparedBlock::prepare(entry, std::as_bytes(std::span(push)));
   auto cli_block = blackfin::PreparedBlock::prepare(entry, std::as_bytes(std::span(cli)));
   if (!push_block || !cli_block) { return false; }
-  State state{.pc = entry};
+  State state{.registers = {.pc = entry}};
   state.events.active = 0;
   reg(state, Register::sp) = 0x9800;
   if (push_block->run(state) != Stop::illegal_supervisor_resource ||
-      cli_block->run(state) != Stop::illegal_supervisor_resource || state.pc != entry ||
+      cli_block->run(state) != Stop::illegal_supervisor_resource || state.registers.pc != entry ||
       reg(state, Register::sp) != 0x9800) {
     return false;
   }
   state.events.active = irq15_bit | interrupt_disable;
   state.events.mask |= irq15_bit;
   state.events.latched = irq15_bit;
-  if (push_block->run(state) != Stop::bus_fault || state.pc != entry ||
+  if (push_block->run(state) != Stop::bus_fault || state.registers.pc != entry ||
       reg(state, Register::sp) != 0x9800 ||
       state.events.active != (irq15_bit | interrupt_disable)) {
     return false;

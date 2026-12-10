@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+namespace blackfin {
+
+// Addresses and sizes are byte based. The owner keeps the region descriptors
+// and backing storage alive while they are bound to a Core. Guest ranges are
+// disjoint. Aliases can refer to overlapping host spans.
+struct Ram {
+  std::uint32_t first{};
+  std::span<std::byte> bytes;
+  bool readable{true};
+  bool writable{true};
+};
+
+class Memory {
+public:
+  [[nodiscard]] static constexpr Memory external() noexcept { return Memory(Ram{}); }
+
+  [[nodiscard]] static Memory unified(std::span<std::byte> bytes);
+  [[nodiscard]] static Memory window(Ram ram);
+  [[nodiscard]] static Memory mapped(std::span<const Ram> regions);
+  [[nodiscard]] std::span<const Ram> regions() const noexcept;
+
+private:
+  explicit constexpr Memory(Ram ram) noexcept : ram_(ram) {}
+
+  explicit constexpr Memory(std::span<const Ram> regions) noexcept : regions_(regions) {}
+
+  Ram ram_{};
+  std::span<const Ram> regions_;
+};
+
+enum class MemoryWidth : std::uint8_t { byte = 1, halfword = 2, word = 4 };
+enum class Synchronization : std::uint8_t { core, system };
+
+// Callbacks for addresses outside mapped RAM. They run synchronously on
+// the Core owner thread and return false on fault. Values use guest integer
+// significance. For byte and halfword transfers only the low bits are used.
+struct Io {
+  void *owner{};
+  bool (*read)(void *, std::uint32_t, MemoryWidth, std::uint32_t &) noexcept {};
+  bool (*write)(void *, std::uint32_t, MemoryWidth, std::uint32_t) noexcept {};
+  bool (*synchronize)(void *, Synchronization) noexcept {};
+};
+
+}
