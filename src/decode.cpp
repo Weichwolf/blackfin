@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "decode.hpp"
 
+#include "blackfin/core.hpp"
+#include "blackfin/memory.hpp"
+
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -102,34 +105,62 @@ Register data_register(unsigned bits) noexcept {
   return bank_register(Register::r0, bits & data_register_mask);
 }
 
-std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::byte> bytes,
-                                                          std::uint16_t prefix) noexcept {
-  const auto opcode = prefix & 0x1fU;
-  const bool halfword = (prefix & 0xffc0U) == 0xc400U && (opcode == 2U || opcode == 3U);
-  const bool shift = (prefix & 0xff9fU) == 0xc682U;
-  if (!halfword && !shift) { return std::unexpected(DecodeError::unsupported); }
-  if (bytes.size() < word_bytes) { return std::unexpected(DecodeError::truncated); }
-  const auto suffix = read_halfword(bytes.subspan<halfword_bytes, halfword_bytes>());
+std::expected<Instruction, DecodeError>
+decode_dsp_arithmetic(unsigned opcode, bool high, std::uint16_t suffix) noexcept {
   const auto destination = data_register(suffix >> 9U);
-  const auto source = data_register(suffix);
-  if (halfword) {
-    if ((suffix & 0x1000U) != 0) { return std::unexpected(DecodeError::unsupported); }
+  const auto left = data_register(suffix >> 3U);
+  const auto right = data_register(suffix);
+  const bool saturate = (suffix & 0x2000U) != 0;
+  const bool cross = (suffix & 0x1000U) != 0;
+  const auto mode = suffix >> 14U;
+  if (opcode == 0 && !high) {
+    return Instruction{.size_bytes = word_bytes,
+                       .operation = PackedArithmetic{.destination = destination,
+                                                     .left = left,
+                                                     .right = right,
+                                                     .subtract_high = (mode & 2) != 0,
+                                                     .subtract_low = (mode & 1) != 0,
+                                                     .saturate = saturate,
+                                                     .cross = cross}};
+  }
+  if ((opcode == 2U || opcode == 3U) && !cross) {
     return Instruction{.size_bytes = word_bytes,
                        .operation = HalfwordArithmetic{.destination = destination,
-                                                       .left = data_register(suffix >> 3U),
-                                                       .right = source,
-                                                       .destination_high = (prefix & 0x20U) != 0,
-                                                       .left_high = (suffix & 0x8000U) != 0,
-                                                       .right_high = (suffix & 0x4000U) != 0,
+                                                       .left = left,
+                                                       .right = right,
+                                                       .destination_high = high,
+                                                       .left_high = (mode & 2) != 0,
+                                                       .right_high = (mode & 1) != 0,
                                                        .subtract = opcode == 3U,
-                                                       .saturate = (suffix & 0x2000U) != 0}};
+                                                       .saturate = saturate}};
   }
+  if (opcode == 4U && !high && !cross && mode <= 1) {
+    return Instruction{.size_bytes = word_bytes,
+                       .operation = DataBinary{.destination = destination,
+                                               .left = left,
+                                               .right = right,
+                                               .operation = mode == 0 ? BinaryOperation::add
+                                                                      : BinaryOperation::subtract,
+                                               .saturate = saturate}};
+  }
+  return std::unexpected(DecodeError::unsupported);
+}
+
+std::expected<Instruction, DecodeError> decode_dsp_shift(std::uint16_t suffix) noexcept {
   const auto mode = suffix >> 14U;
   constexpr auto half_selection = 0x3000U;
-  if ((suffix & half_selection) != 0 || (mode != 0 && mode != 2)) {
+  if ((suffix & half_selection) != 0 || mode == 1) {
     return std::unexpected(DecodeError::unsupported);
   }
+  const auto destination = data_register(suffix >> 9U);
+  const auto source = data_register(suffix);
   const auto amount = (suffix >> 3U) & 0x3fU;
+  if (mode == 3) {
+    return Instruction{.size_bytes = word_bytes,
+                       .operation = Rotate{.destination = destination,
+                                           .source = source,
+                                           .amount = signed_field(amount, 0x20U)}};
+  }
   const auto right = signed_field((0U - amount) & 0x3fU, 0x20U);
   return Instruction{.size_bytes = word_bytes,
                      .operation = DataShift{.destination = destination,
@@ -137,6 +168,113 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
                                             .amount = -right,
                                             .arithmetic_right = mode == 0,
                                             .check_overflow = true}};
+}
+
+std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::byte> bytes,
+                                                          std::uint16_t prefix) noexcept {
+  constexpr auto arithmetic_mask = 0xffc0U;
+  constexpr auto arithmetic_form = 0xc400U;
+  constexpr auto immediate_shift_mask = 0xff9fU;
+  constexpr auto immediate_shift_form = 0xc682U;
+  constexpr auto multi_nop = 0xc003U;
+  const bool arithmetic = (prefix & arithmetic_mask) == arithmetic_form;
+  const bool shift = (prefix & immediate_shift_mask) == immediate_shift_form;
+  if (!arithmetic && !shift && prefix != multi_nop) {
+    return std::unexpected(DecodeError::unsupported);
+  }
+  if (bytes.size() < word_bytes) { return std::unexpected(DecodeError::truncated); }
+  const auto suffix = read_halfword(bytes.subspan<halfword_bytes, halfword_bytes>());
+  constexpr auto arithmetic_opcode_mask = 0x1fU;
+  constexpr auto arithmetic_high_bit = 0x20U;
+  if (arithmetic) {
+    return decode_dsp_arithmetic(
+        prefix & arithmetic_opcode_mask, (prefix & arithmetic_high_bit) != 0, suffix);
+  }
+  if (shift) { return decode_dsp_shift(suffix); }
+  constexpr auto nop_mask = 0xfe00U;
+  constexpr auto nop_form = 0x1800U;
+  if ((suffix & nop_mask) != nop_form) { return std::unexpected(DecodeError::unsupported); }
+  return Instruction{.size_bytes = word_bytes, .operation = Control::nop};
+}
+
+constexpr auto multi_issue_bit = 0x0800U;
+constexpr auto multi_issue_bytes = 8U;
+
+std::expected<MemorySlot, DecodeError> decode_slot(std::span<const std::byte, halfword_bytes> bytes,
+                                                   bool second) noexcept {
+  const auto prefix = read_halfword(bytes);
+  if (prefix == 0) { return MemorySlot{}; }
+  constexpr auto memory_mask = 0xc000U;
+  constexpr auto memory_form = 0x8000U;
+  constexpr auto dag_mask = 0xfc00U;
+  constexpr auto dag_form = 0x9c00U;
+  if (second ? (prefix & dag_mask) != dag_form : (prefix & memory_mask) != memory_form) {
+    return std::unexpected(DecodeError::invalid_encoding);
+  }
+  const auto decoded = decode(bytes);
+  if (!decoded) { return std::unexpected(decoded.error()); }
+  if (const auto *load = std::get_if<Load>(&decoded->operation)) { return *load; }
+  if (const auto *store = std::get_if<Store>(&decoded->operation)) { return *store; }
+  return std::unexpected(DecodeError::unsupported);
+}
+
+std::uint64_t register_bit(Register reg) noexcept {
+  return std::uint64_t{1} << static_cast<unsigned>(reg);
+}
+
+template <typename Transfer> std::uint64_t address_write(const Transfer &transfer) noexcept {
+  return transfer.update == PointerUpdate::none ? 0 : register_bit(transfer.address);
+}
+
+std::uint64_t slot_writes(const MemorySlot &operation) noexcept {
+  if (const auto *load = std::get_if<Load>(&operation)) {
+    return register_bit(load->destination) | address_write(*load);
+  }
+  if (const auto *store = std::get_if<Store>(&operation)) { return address_write(*store); }
+  return 0;
+}
+
+std::expected<Instruction, DecodeError> decode_parallel(std::span<const std::byte> bytes,
+                                                        std::uint16_t prefix) noexcept {
+  if (bytes.size() < multi_issue_bytes) { return std::unexpected(DecodeError::truncated); }
+  const auto dsp = decode_dsp_scalar(bytes, static_cast<std::uint16_t>(prefix & ~multi_issue_bit));
+  if (!dsp) { return std::unexpected(dsp.error()); }
+  const auto first = decode_slot(bytes.subspan<word_bytes, halfword_bytes>(), false);
+  if (!first) { return std::unexpected(first.error()); }
+  const auto second =
+      decode_slot(bytes.subspan<word_bytes + halfword_bytes, halfword_bytes>(), true);
+  if (!second) { return std::unexpected(second.error()); }
+
+  // Each supported DSP form other than MNOP writes Dreg in bits 11:9 of its second halfword.
+  const auto suffix = read_halfword(bytes.subspan<halfword_bytes, halfword_bytes>());
+  const auto dsp_writes = std::holds_alternative<Control>(dsp->operation)
+                              ? std::uint64_t{0}
+                              : register_bit(data_register(suffix >> 9U));
+  const auto first_writes = slot_writes(*first);
+  const auto second_writes = slot_writes(*second);
+  if ((std::holds_alternative<Store>(*first) && std::holds_alternative<Store>(*second)) ||
+      ((dsp_writes | first_writes) & second_writes) != 0 || (dsp_writes & first_writes) != 0) {
+    return std::unexpected(DecodeError::invalid_encoding);
+  }
+  return Instruction{.size_bytes = multi_issue_bytes,
+                     .operation = dsp->operation,
+                     .memory_slots = std::array{*first, *second}};
+}
+
+std::expected<Instruction, DecodeError> decode_status(std::uint16_t prefix) noexcept {
+  const auto status = prefix & 0x1fU;
+  if (status == 5U) { return std::unexpected(DecodeError::invalid_encoding); }
+  return Instruction{.size_bytes = halfword_bytes,
+                     .operation =
+                         StatusBit{.index = static_cast<std::uint8_t>(status),
+                                   .operation = static_cast<FlagOperation>((prefix >> 5U) & 3U),
+                                   .write_status = (prefix & 0x80U) != 0}};
+}
+
+std::expected<Instruction, DecodeError> decode_dsp(std::span<const std::byte> bytes,
+                                                   std::uint16_t prefix) noexcept {
+  if ((prefix & multi_issue_bit) != 0) { return decode_parallel(bytes, prefix); }
+  return decode_dsp_scalar(bytes, prefix);
 }
 
 Instruction decode_compute(std::uint16_t prefix) noexcept {
@@ -501,6 +639,8 @@ std::expected<Instruction, DecodeError> decode(std::span<const std::byte> bytes)
   const auto prefix = read_halfword(bytes.first<halfword_bytes>());
   constexpr auto program_control_mask = 0xff00U;
   if ((prefix & program_control_mask) == 0) { return decode_control(prefix); }
+  constexpr auto status_transfer = 0x0300U;
+  if ((prefix & program_control_mask) == status_transfer) { return decode_status(prefix); }
 
   constexpr auto register_move_mask = 0xf000U;
   constexpr auto register_move = 0x3000U;
@@ -550,15 +690,16 @@ std::expected<Instruction, DecodeError> decode(std::span<const std::byte> bytes)
             Store{.address = bank_register(Register::p0, pointer), .source = source, .part = part}};
   }
 
-  constexpr auto dag_store_mask = 0xffe0U;
-  constexpr auto dag_store = 0x9f00U;
-  if ((prefix & dag_store_mask) == dag_store) {
-    const auto index = (prefix >> 3U) & 3U;
-    return Instruction{.size_bytes = halfword_bytes,
-                       .operation =
-                           Store{.address = bank_register(Register::i0, index),
-                                 .source = bank_register(Register::r0, prefix & data_register_mask),
-                                 .part = StorePart::word}};
+  constexpr auto dag_word_mask = 0xffe0U;
+  constexpr auto dag_load_word = 0x9d00U;
+  constexpr auto dag_store_word = 0x9f00U;
+  const auto dag_operation = prefix & dag_word_mask;
+  if (dag_operation == dag_store_word || dag_operation == dag_load_word) {
+    return memory_transfer(Load{.address = bank_register(Register::i0, (prefix >> 3U) & 3U),
+                                .destination = data_register(prefix),
+                                .width = MemoryWidth::word},
+                           dag_operation == dag_store_word,
+                           halfword_bytes);
   }
   constexpr auto pointer_memory = 0x9000U;
   constexpr auto dag_memory = 0x9c00U;
@@ -570,7 +711,7 @@ std::expected<Instruction, DecodeError> decode(std::span<const std::byte> bytes)
   }
 
   constexpr auto dsp_scalar = 0xc000U;
-  if ((prefix & register_move_mask) == dsp_scalar) { return decode_dsp_scalar(bytes, prefix); }
+  if ((prefix & register_move_mask) == dsp_scalar) { return decode_dsp(bytes, prefix); }
   return decode_extended(bytes, prefix);
 }
 

@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include "blackfin/core.hpp"
+#include "blackfin/memory.hpp"
+#include "decode.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <span>
+
+namespace {
+
+using blackfin::ExecutionState;
+using blackfin::MemoryWidth;
+using blackfin::Register;
+using blackfin::Registers;
+
+constexpr auto entry = 0x1000U;
+constexpr auto p0 = 0x300000U;
+constexpr auto p1 = 0x300004U;
+constexpr auto i0 = 0x301000U;
+constexpr auto i1 = 0x301004U;
+constexpr auto bundle_size = 8U;
+constexpr auto first_dag_word = 0x11223344U;
+constexpr auto second_dag_word = 0x80000001U;
+constexpr auto addend = 0x7fffffffU;
+constexpr auto old_rotate_destination = 0x98765432U;
+
+// GNU as 2.42, -mcpu=bf531, from bundle.s. The final alignment NOP is omitted.
+constexpr auto code = std::to_array<std::uint8_t>(
+    {0x04, 0xcc, 0x0a, 0x00, 0x02, 0x92, 0x03, 0x9d, 0x82, 0xce, 0x08, 0xc8, 0x0c,
+     0x93, 0x0d, 0x9d, 0x03, 0xc8, 0x00, 0x18, 0x09, 0x93, 0x01, 0x9d, 0x00, 0xcc,
+     0x35, 0x6e, 0x0c, 0x91, 0x00, 0x00, 0x82, 0xc6, 0xef, 0xc5, 0x00, 0x03});
+
+struct Access {
+  bool write;
+  std::uint32_t address;
+  std::uint32_t value;
+  bool operator==(const Access &) const = default;
+};
+
+// Ordered transactions from the independent GNU BF531 simulator.
+constexpr std::array expected_accesses{
+    Access{.write = true, .address = p0, .value = 1},
+    Access{.write = false, .address = i0, .value = first_dag_word},
+    Access{.write = true, .address = p1, .value = old_rotate_destination},
+    Access{.write = false, .address = i1, .value = second_dag_word},
+    Access{.write = true, .address = p1, .value = addend},
+    Access{.write = false, .address = i0, .value = first_dag_word},
+    Access{.write = false, .address = p1, .value = addend}};
+
+struct Bus {
+  std::size_t next{};
+  bool reject_load{};
+
+  bool accept(const Access &access) noexcept {
+    if (next == expected_accesses.size() || access != expected_accesses[next]) { return false; }
+    ++next;
+    return true;
+  }
+
+  static bool
+  read(void *owner, std::uint32_t address, MemoryWidth width, std::uint32_t &value) noexcept {
+    auto &bus = *static_cast<Bus *>(owner);
+    if (bus.reject_load || bus.next >= expected_accesses.size() || width != MemoryWidth::word) {
+      return false;
+    }
+    value = expected_accesses[bus.next].value;
+    return bus.accept({.write = false, .address = address, .value = value});
+  }
+
+  static bool
+  write(void *owner, std::uint32_t address, MemoryWidth width, std::uint32_t value) noexcept {
+    auto &bus = *static_cast<Bus *>(owner);
+    return width == MemoryWidth::word &&
+           bus.accept({.write = true, .address = address, .value = value});
+  }
+};
+
+std::uint32_t &reg(Registers &registers, Register name) noexcept {
+  return registers.values[static_cast<std::size_t>(name)];
+}
+
+Registers initial_registers() noexcept {
+  Registers registers{.pc = entry};
+  reg(registers, Register::r1) = addend;
+  reg(registers, Register::r2) = 1;
+  reg(registers, Register::r4) = old_rotate_destination;
+  reg(registers, Register::r6) = second_dag_word;
+  reg(registers, Register::p0) = p0;
+  reg(registers, Register::p1) = p1;
+  reg(registers, Register::i0) = i0;
+  reg(registers, Register::i1) = i1;
+  reg(registers, Register::astat) = 0x20U;
+  return registers;
+}
+
+bool run_bundles(const blackfin::NativeImage &image) {
+  Bus bus;
+  const blackfin::Io io{.owner = &bus, .read = Bus::read, .write = Bus::write};
+  blackfin::Core core(blackfin::Memory::external(), &io);
+  core.set_registers(initial_registers());
+  static_cast<void>(core.install(image, 0));
+  const auto first = core.run(1);
+  if (first.execution != ExecutionState::yielded || first.progress.instructions != 1 ||
+      core.registers().pc != entry + bundle_size || bus.next != 2) {
+    return false;
+  }
+
+  const auto remaining = core.run(10);
+  auto expected = initial_registers();
+  constexpr auto rotated_packed_result = 0x30000000U;
+  constexpr auto final_status = 0x0300302fU;
+  expected.pc += code.size();
+  reg(expected, Register::r0) = 0x80000000U;
+  reg(expected, Register::r1) = first_dag_word;
+  reg(expected, Register::r2) = rotated_packed_result;
+  reg(expected, Register::r3) = first_dag_word;
+  reg(expected, Register::r4) = addend;
+  reg(expected, Register::r5) = second_dag_word;
+  reg(expected, Register::r7) = 0x80000000U;
+  reg(expected, Register::p0) = p1;
+  reg(expected, Register::astat) = final_status;
+  return remaining.execution == ExecutionState::transfer && remaining.progress.instructions == 5 &&
+         core.progress().instructions == 6 && bus.next == expected_accesses.size() &&
+         core.registers() == expected;
+}
+
+bool reject_load(const blackfin::NativeImage &image) {
+  Bus bus{.reject_load = true};
+  const blackfin::Io io{.owner = &bus, .read = Bus::read, .write = Bus::write};
+  blackfin::Core core(blackfin::Memory::external(), &io);
+  const auto initial = initial_registers();
+  core.set_registers(initial);
+  static_cast<void>(core.install(image, 0));
+  const auto fault = core.run(1);
+  return fault.execution == ExecutionState::fault && fault.progress.instructions == 0 &&
+         fault.fault ==
+             blackfin::Fault{.reason = blackfin::FaultReason::memory, .address = entry} &&
+         bus.next == 1 && core.registers() == initial;
+}
+
+bool reject_packet(std::span<const std::byte> bytes, blackfin::DecodeError expected) noexcept {
+  const auto decoded = blackfin::decode(bytes);
+  return !decoded && decoded.error() == expected;
+}
+
+bool malformed_packets() noexcept {
+  constexpr auto pointer_store_prefix = 0x93U;
+  constexpr auto dag_store_prefix = 0x9fU;
+  auto broken = code;
+  broken[6] = 0x00; // The DSP add and DAG load both write R0.
+  const auto duplicate = reject_packet(std::as_bytes(std::span(broken)).first(bundle_size),
+                                       blackfin::DecodeError::invalid_encoding);
+  broken[7] = pointer_store_prefix; // A pointer transfer cannot occupy group 2.
+  const auto slot = reject_packet(std::as_bytes(std::span(broken)).first(bundle_size),
+                                  blackfin::DecodeError::invalid_encoding);
+  broken[7] = dag_store_prefix; // Two stores in one packet are illegal.
+  return duplicate && slot &&
+         reject_packet(std::as_bytes(std::span(broken)).first(bundle_size),
+                       blackfin::DecodeError::invalid_encoding) &&
+         reject_packet(std::as_bytes(std::span(code)).first(4), blackfin::DecodeError::truncated);
+}
+
+}
+
+int main() {
+  const std::array spans{
+      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(code))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image = blackfin::Core::compile({.identity = "bundle", .variants = variants});
+  if (!image || !run_bundles(*image) || !reject_load(*image) || !malformed_packets()) {
+    std::cerr << "Blackfin multi-issue instruction test failed\n";
+    return EXIT_FAILURE;
+  }
+  return EXIT_SUCCESS;
+}

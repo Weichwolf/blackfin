@@ -2,7 +2,7 @@
 
 Independent Blackfin core, initially targeting the Analog Devices ADSP-BF531.
 The project follows the standalone core layout used by Blofeld and Lead A1.
-The library decodes an initial scalar instruction subset and prepares guest
+The library decodes scalar instructions and selected parallel DSP bundles and prepares guest
 instruction ranges as host-native code. [Architecture](doc/architecture.md) · [ISA coverage](doc/isa-coverage.md) ·
 [Objective](OBJECTIVE.md) · [License](LICENSE)
 
