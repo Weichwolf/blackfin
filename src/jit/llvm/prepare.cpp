@@ -20,6 +20,7 @@
 #include <llvm/IR/Function.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Value.h>
@@ -469,6 +470,24 @@ void Lowering::binary(const DataBinary &operation) {
 void Lowering::unary(const DataUnary &operation) {
   auto *const source = read(operation.source);
   const auto kind = operation.operation;
+  if (kind == UnaryOperation::ones) {
+    auto *const count = builder_.CreateUnaryIntrinsic(llvm::Intrinsic::ctpop, source);
+    write_half(operation.destination, builder_.CreateTrunc(count, builder_.getInt16Ty()), false);
+    return;
+  }
+  if (kind == UnaryOperation::absolute) {
+    constexpr auto sign_bit = 1U << (word_bits - 1U);
+    auto *const overflowed = builder_.CreateICmpEQ(source, builder_.getInt32(sign_bit));
+    auto *const magnitude =
+        builder_.CreateSelect(negative(source), builder_.CreateNeg(source), source);
+    auto *const result =
+        builder_.CreateSelect(overflowed, builder_.getInt32(sign_bit - 1U), magnitude);
+    auto *const overflow = flag(overflowed, overflow_flags | overflow_sticky);
+    update_status(zero_flag | negative_flag | overflow_flags,
+                  builder_.CreateOr(nz(result), overflow));
+    write(operation.destination, result);
+    return;
+  }
   llvm::Value *result = nullptr;
   if (kind == UnaryOperation::negate) {
     result = arithmetic(builder_.getInt32(0), source, true, false);
@@ -486,7 +505,7 @@ void Lowering::unary(const DataUnary &operation) {
     }
     update_status(zero_flag | negative_flag | carry_flags | overflow_flags, nz(result));
   }
-  builder_.CreateStore(result, location(operation.destination));
+  write(operation.destination, result);
 }
 
 void Lowering::pointer_compute(const PointerCompute &operation) {

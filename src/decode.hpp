@@ -91,7 +91,9 @@ enum class UnaryOperation : std::uint8_t {
   signed_byte,
   unsigned_byte,
   negate,
-  invert
+  invert,
+  absolute,
+  ones,
 };
 
 struct DataUnary {
