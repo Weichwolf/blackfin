@@ -88,8 +88,10 @@ private:
   void logical(const LogicalImmediate &operation);
   bool move(const RegisterMove &operation);
   bool control_effects(Control operation);
+  bool stack_effects(const Instruction &decoded);
   void compare(const Compare &operation);
   void add(const DataAdd &operation);
+  void add_shift(const DataAddShift &operation);
   void binary(const DataBinary &operation);
   void unary(const DataUnary &operation);
   void pointer_compute(const PointerCompute &operation);
@@ -297,6 +299,19 @@ void Lowering::add(const DataAdd &operation) {
   auto *const left = read(operation.destination);
   auto *const right = builder_.getInt32(static_cast<std::uint32_t>(operation.immediate));
   builder_.CreateStore(arithmetic(left, right, false, false), location(operation.destination));
+}
+
+void Lowering::add_shift(const DataAddShift &operation) {
+  auto *const left = builder_.CreateSExt(read(operation.destination), builder_.getInt64Ty());
+  auto *const right = builder_.CreateSExt(read(operation.source), builder_.getInt64Ty());
+  auto *const full = builder_.CreateShl(builder_.CreateAdd(left, right), operation.shift);
+  auto *const result = builder_.CreateTrunc(full, builder_.getInt32Ty());
+  auto *const overflowed =
+      builder_.CreateICmpNE(full, builder_.CreateSExt(result, builder_.getInt64Ty()));
+  auto *const overflow = flag(overflowed, overflow_flags | overflow_sticky);
+  update_status(zero_flag | negative_flag | overflow_flags,
+                builder_.CreateOr(nz(result), overflow));
+  write(operation.destination, result);
 }
 
 ArithmeticResult
@@ -785,6 +800,20 @@ bool Lowering::control_effects(Control operation) {
   }
 }
 
+bool Lowering::stack_effects(const Instruction &decoded) {
+  const auto &operation = decoded.operation;
+  if (const auto *stack = std::get_if<StackPush>(&operation)) {
+    push(*stack);
+  } else if (const auto *registers = std::get_if<StackRegisters>(&operation)) {
+    stack_registers(*registers);
+  } else if (const auto *frame = std::get_if<StackFrame>(&operation)) {
+    stack_frame(*frame);
+  } else {
+    return false;
+  }
+  return true;
+}
+
 bool Lowering::effects(std::uint32_t address, const Instruction &decoded) {
   const auto &operation = decoded.operation;
   if (const auto *immediate = std::get_if<ImmediateLoad>(&operation)) {
@@ -797,6 +826,8 @@ bool Lowering::effects(std::uint32_t address, const Instruction &decoded) {
                          location(pointer->destination));
   } else if (const auto *data = std::get_if<DataAdd>(&operation)) {
     add(*data);
+  } else if (const auto *shifted_add = std::get_if<DataAddShift>(&operation)) {
+    add_shift(*shifted_add);
   } else if (const auto *compute = std::get_if<DataBinary>(&operation)) {
     binary(*compute);
   } else if (const auto *extend = std::get_if<DataUnary>(&operation)) {
@@ -832,20 +863,13 @@ bool Lowering::effects(std::uint32_t address, const Instruction &decoded) {
     setup_loop(address, *loop);
   } else if (const auto *logic = std::get_if<LogicalImmediate>(&operation)) {
     logical(*logic);
-  } else if (const auto *stack = std::get_if<StackPush>(&operation)) {
-    push(*stack);
-    return true;
-  } else if (const auto *registers = std::get_if<StackRegisters>(&operation)) {
-    stack_registers(*registers);
-    return true;
-  } else if (const auto *frame = std::get_if<StackFrame>(&operation)) {
-    stack_frame(*frame);
-    return true;
   } else if (const auto *interrupt = std::get_if<InterruptControl>(&operation)) {
     interrupt_control(*interrupt);
     return true;
   } else if (const auto *control = std::get_if<Control>(&operation)) {
     return control_effects(*control);
+  } else {
+    return stack_effects(decoded);
   }
   return false;
 }

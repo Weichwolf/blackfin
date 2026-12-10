@@ -59,6 +59,13 @@ struct DataAdd {
   bool operator==(const DataAdd &) const = default;
 };
 
+struct DataAddShift {
+  Register destination;
+  Register source;
+  std::uint8_t shift;
+  bool operator==(const DataAddShift &) const = default;
+};
+
 struct PointerSum {
   Register destination;
   Register left;
@@ -295,6 +302,7 @@ struct Instruction {
                RegisterMove,
                PointerAdd,
                DataAdd,
+               DataAddShift,
                PointerSum,
                DataBinary,
                DataUnary,

@@ -350,6 +350,13 @@ std::expected<Instruction, DecodeError> decode_register_alu(std::uint16_t prefix
                                                  .right = source,
                                                  .operation = BinaryOperation::multiply}};
     }
+    if (opcode == 4U || opcode == 5U) {
+      return Instruction{.size_bytes = halfword_bytes,
+                         .operation =
+                             DataAddShift{.destination = destination,
+                                          .source = source,
+                                          .shift = static_cast<std::uint8_t>(opcode - 3U)}};
+    }
     if (opcode < 10U) { return std::unexpected(DecodeError::unsupported); }
     return Instruction{.size_bytes = halfword_bytes,
                        .operation = DataUnary{.destination = destination,

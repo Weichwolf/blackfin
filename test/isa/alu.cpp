@@ -28,7 +28,7 @@ constexpr auto code = std::to_array<std::uint8_t>(
      0xc6, 0xc1, 0x01, 0x40, 0x4f, 0x40, 0x4e, 0x40, 0x4d, 0x10, 0x49, 0x10, 0x48, 0x10, 0x4b,
      0x10, 0x4c, 0x08, 0x44, 0xc8, 0x44, 0xc8, 0x45, 0x81, 0x07, 0x41, 0x06, 0x41, 0x06, 0x00,
      0x02, 0x09, 0x02, 0x18, 0x02, 0x80, 0xc6, 0x19, 0xa0, 0x80, 0xc6, 0xe1, 0x91, 0x80, 0xc6,
-     0xe9, 0x21, 0x80, 0xc6, 0x11, 0x50, 0x80, 0xc6, 0x09, 0x60});
+     0xe9, 0x21, 0x80, 0xc6, 0x11, 0x50, 0x80, 0xc6, 0x09, 0x60, 0x08, 0x41, 0x48, 0x41});
 
 struct Test {
   std::size_t offset;
@@ -39,6 +39,7 @@ struct Test {
   std::uint32_t r1{0xf123ab81};
   std::uint32_t r2{0x40002000};
   std::uint32_t astat{0x0103302f};
+  std::uint32_t initial_r0{r0};
 };
 
 // Register outputs observed in GNU Blackfin 14.2.
@@ -154,6 +155,37 @@ constexpr std::array tests{
     Test{.offset = 0x5c, .size = 4, .result = 0x80008000, .flags = 0x0303302e, .r1 = 0x80000000},
     // R0.H = R1.L << 1 (S);
     Test{.offset = 0x60, .size = 4, .result = 0x7fffab84, .flags = 0x0303302c, .r1 = 0x7fff},
+    // R0 = (R0 + R1) << 1;
+    Test{.offset = 0x64, .size = 2, .result = 14, .flags = 0x00033024, .r1 = 4, .initial_r0 = 3},
+    Test{.offset = 0x64,
+         .size = 2,
+         .result = 0,
+         .flags = 0x03032029,
+         .r1 = 1,
+         .astat = 0x00032020,
+         .initial_r0 = 0x7fffffff},
+    // R0 = (R0 + R1) << 2;
+    Test{.offset = 0x66,
+         .size = 2,
+         .result = 0x80000000,
+         .flags = 0x0303202a,
+         .r1 = 0,
+         .astat = 0x00032020,
+         .initial_r0 = 0x20000000},
+    Test{.offset = 0x66,
+         .size = 2,
+         .result = 0,
+         .flags = 0x02032021,
+         .r1 = 1,
+         .astat = 0x02032020,
+         .initial_r0 = 0xffffffff},
+    Test{.offset = 0x66,
+         .size = 2,
+         .result = 0,
+         .flags = 0x00033025,
+         .r1 = 0xfffffffc,
+         .astat = 0x00033024,
+         .initial_r0 = 4},
 };
 
 std::uint32_t &reg(State &state, Register name) noexcept {
@@ -165,7 +197,7 @@ bool check(const Test &test) {
       entry, std::as_bytes(std::span(code)).subspan(test.offset, test.size));
   if (!block) { return false; }
   State state{.registers = {.pc = entry}};
-  reg(state, Register::r0) = r0;
+  reg(state, Register::r0) = test.initial_r0;
   reg(state, Register::r1) = test.r1;
   reg(state, Register::r2) = test.r2;
   reg(state, Register::p0) = p0;
