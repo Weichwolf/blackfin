@@ -117,7 +117,8 @@ int main() try {
     }
   }
   constexpr std::array reserved{std::byte{0x60}, std::byte{0xe1}, std::byte{0}, std::byte{0}};
-  constexpr std::array unsupported{std::byte{0x00}, std::byte{0xc1}};
+  constexpr std::array unsupported{std::byte{0x20}, std::byte{0xc1}}; // DSP32MAC (ISS2).
+  constexpr std::array truncated_integer_mac{std::byte{0x00}, std::byte{0xc1}};
   constexpr std::array truncated_signed_mac{std::byte{0x00}, std::byte{0xc0}};
   constexpr std::array sti_reserved{std::byte{0x48}, std::byte{0x00}};
   constexpr std::array aliased_post_load{std::byte{0x40}, std::byte{0x90}};
@@ -127,6 +128,7 @@ int main() try {
   constexpr std::array reserved_condition_invert_operand{std::byte{0x19}, std::byte{0x02}};
   if (!rejects(reserved, DecodeError::invalid_encoding) ||
       !rejects(unsupported, DecodeError::unsupported) ||
+      !rejects(truncated_integer_mac, DecodeError::truncated) ||
       !rejects(truncated_signed_mac, DecodeError::truncated) ||
       !rejects(sti_reserved, DecodeError::invalid_encoding) ||
       !rejects(aliased_post_load, DecodeError::invalid_encoding) ||

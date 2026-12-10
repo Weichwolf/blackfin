@@ -11,3 +11,4 @@
   R4 = ABS R6 || [P0] = R4 || NOP;
   R4.L = ONES R6 || [P0] = R4 || NOP;
   R1 = DEPOSIT (R1, R4) || R4 = [P0] || NOP;
+  R0 = R4.L * R1.L (IS) || R4 = [P0] || NOP;

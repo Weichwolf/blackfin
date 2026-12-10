@@ -82,3 +82,8 @@
   R0 = DEPOSIT (R0, R1) (X);
   R0 = EXTRACT (R0, R1.L) (Z);
   R0 = EXTRACT (R0, R1.L) (X);
+  R0 = R1.L * R2.L (IS);
+  R1 = R1.H * R2.H (IS);
+  R0.L = R1.H * R2.H (IS);
+  R0.H = R1.L * R2.L (IS);
+  R1 = R1.H * R2.H (M, IS);

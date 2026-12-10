@@ -244,29 +244,35 @@ decode_dsp_arithmetic(unsigned opcode, bool high, std::uint16_t suffix) noexcept
   return std::unexpected(DecodeError::unsupported);
 }
 
-std::expected<Instruction, DecodeError> decode_fractional_mac(std::uint16_t prefix,
-                                                              std::uint16_t suffix) noexcept {
-  constexpr auto operand_mode_bit = 0x0080U;
-  constexpr auto mixed_bit = 0x0010U;
-  const auto operands = (prefix & operand_mode_bit) != 0 ? MacOperands::unsigned_fractional
-                                                         : MacOperands::signed_fractional;
+constexpr auto mixed_bit = 0x0010U;
+
+MultiplyMode multiply_mode(std::uint16_t prefix) noexcept {
+  constexpr auto mode_mask = 0xfU;
+  constexpr auto mode_shift = 5U;
+  return static_cast<MultiplyMode>((prefix >> mode_shift) & mode_mask);
+}
+
+std::expected<Instruction, DecodeError> decode_mac(std::uint16_t prefix,
+                                                   std::uint16_t suffix) noexcept {
+  const auto mode = multiply_mode(prefix);
   const bool mixed = (prefix & mixed_bit) != 0;
-  if (mixed && operands == MacOperands::unsigned_fractional) {
+  if (mixed && mode == MultiplyMode::unsigned_fractional) {
     return std::unexpected(DecodeError::unsupported);
   }
   const bool fullword = (prefix & 8U) != 0;
   const auto destination = (suffix >> 6U) & data_register_mask;
   const std::array lanes{
       MacLane{.operation = static_cast<MacOperation>((suffix >> 11U) & 3U),
-              .operands = operands,
+              .mode = mode,
               .left_high = (suffix & (1U << 10U)) != 0,
               .right_high = (suffix & (1U << 9U)) != 0,
               .writeback = (suffix & (1U << 13U)) != 0},
       MacLane{.operation = static_cast<MacOperation>(prefix & 3U),
-              .operands = mixed ? MacOperands::mixed : operands,
+              .mode = mode,
               .left_high = (suffix & (1U << 15U)) != 0,
               .right_high = (suffix & (1U << 14U)) != 0,
-              .writeback = (prefix & 4U) != 0},
+              .writeback = (prefix & 4U) != 0,
+              .mixed = mixed},
   };
   if ((fullword && (destination & 1U) != 0) ||
       (lanes[0].operation == MacOperation::read && !lanes[0].writeback &&
@@ -274,24 +280,26 @@ std::expected<Instruction, DecodeError> decode_fractional_mac(std::uint16_t pref
     return std::unexpected(DecodeError::invalid_encoding);
   }
   return Instruction{.size_bytes = word_bytes,
-                     .operation = FractionalMac{.destination = data_register(destination),
-                                                .left = data_register(suffix >> 3U),
-                                                .right = data_register(suffix),
-                                                .lanes = lanes,
-                                                .fullword = fullword}};
+                     .operation = DspMac{.destination = data_register(destination),
+                                         .left = data_register(suffix >> 3U),
+                                         .right = data_register(suffix),
+                                         .lanes = lanes,
+                                         .fullword = fullword}};
 }
 
-std::expected<Instruction, DecodeError> decode_fractional_multiply(std::uint16_t prefix,
-                                                                   std::uint16_t suffix) noexcept {
+std::expected<Instruction, DecodeError> decode_multiply(std::uint16_t prefix,
+                                                        std::uint16_t suffix) noexcept {
   constexpr auto high_operation = 3U;
-  constexpr auto truncate_bit = 0x0040U;
-  constexpr auto unsigned_bit = 0x0080U;
-  const bool truncate = (prefix & truncate_bit) != 0;
+  const auto mode = multiply_mode(prefix);
+  const bool mixed = (prefix & mixed_bit) != 0;
+  if (mixed && mode != MultiplyMode::signed_integer) {
+    return std::unexpected(DecodeError::unsupported);
+  }
   const bool fullword = (prefix & 8U) != 0;
   const auto destination = (suffix >> 6U) & data_register_mask;
   constexpr auto low_operation = 0x1800U;
   if ((prefix & high_operation) != 0 || (suffix & low_operation) != 0 ||
-      (fullword && (truncate || (destination & 1U) != 0))) {
+      (fullword && (mode == MultiplyMode::truncated_fractional || (destination & 1U) != 0))) {
     return std::unexpected(DecodeError::invalid_encoding);
   }
   const std::array lanes{
@@ -306,14 +314,13 @@ std::expected<Instruction, DecodeError> decode_fractional_multiply(std::uint16_t
     return std::unexpected(DecodeError::invalid_encoding);
   }
   return Instruction{.size_bytes = word_bytes,
-                     .operation =
-                         FractionalMultiply{.destination = data_register(destination),
-                                            .left = data_register(suffix >> 3U),
-                                            .right = data_register(suffix),
-                                            .lanes = lanes,
-                                            .fullword = fullword,
-                                            .truncate = truncate,
-                                            .unsigned_operands = (prefix & unsigned_bit) != 0}};
+                     .operation = DspMultiply{.destination = data_register(destination),
+                                              .left = data_register(suffix >> 3U),
+                                              .right = data_register(suffix),
+                                              .lanes = lanes,
+                                              .fullword = fullword,
+                                              .mode = mode,
+                                              .mixed_high = mixed}};
 }
 
 std::expected<Instruction, DecodeError> decode_accumulator_shift(std::uint16_t suffix) noexcept {
@@ -438,25 +445,24 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
   constexpr auto data_signbits = 0xc605U;
   constexpr auto accumulator_signbits_ones = 0xc606U;
   constexpr auto bit_field = 0xc60aU;
-  constexpr auto fractional_mode_mask = 0xfff0U;
-  constexpr auto fractional_mac_mask = 0xff60U;
-  constexpr auto fractional_mac_form = 0xc000U;
-  constexpr auto signed_multiply_form = 0xc200U;
-  constexpr auto truncated_multiply_form = 0xc240U;
-  constexpr auto unsigned_multiply_form = 0xc280U;
+  constexpr auto multiply_family_mask = 0xfe00U;
+  constexpr auto mac_family = 0xc000U;
+  constexpr auto multiply_family = 0xc200U;
   constexpr auto multi_nop = 0xc003U;
   const bool arithmetic = (prefix & arithmetic_mask) == arithmetic_form;
-  const auto fractional_form = prefix & fractional_mode_mask;
-  const bool fractional_mac = (prefix & fractional_mac_mask) == fractional_mac_form;
-  const bool fractional_multiply = fractional_form == signed_multiply_form ||
-                                   fractional_form == truncated_multiply_form ||
-                                   fractional_form == unsigned_multiply_form;
+  const auto family = prefix & multiply_family_mask;
+  const auto mode = multiply_mode(prefix);
+  const bool shared_mode = mode == MultiplyMode::signed_fractional ||
+                           mode == MultiplyMode::unsigned_fractional ||
+                           mode == MultiplyMode::signed_integer;
+  const bool mac = family == mac_family && shared_mode;
+  const bool multiply =
+      family == multiply_family && (shared_mode || mode == MultiplyMode::truncated_fractional);
   const auto shift_form = prefix & shift_mask;
-  if (!arithmetic && !fractional_mac && !fractional_multiply &&
-      shift_form != immediate_word_shift && shift_form != immediate_half_shift &&
-      shift_form != immediate_accumulator_shift && prefix != data_signbits &&
-      prefix != accumulator_signbits_ones && shift_form != register_word_shift &&
-      prefix != pack_halves && prefix != bit_field) {
+  if (!arithmetic && !mac && !multiply && shift_form != immediate_word_shift &&
+      shift_form != immediate_half_shift && shift_form != immediate_accumulator_shift &&
+      prefix != data_signbits && prefix != accumulator_signbits_ones &&
+      shift_form != register_word_shift && prefix != pack_halves && prefix != bit_field) {
     return std::unexpected(DecodeError::unsupported);
   }
   if (bytes.size() < word_bytes) { return std::unexpected(DecodeError::truncated); }
@@ -472,8 +478,8 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
   if (prefix == multi_nop && (suffix & nop_mask) == nop_form) {
     return Instruction{.size_bytes = word_bytes, .operation = Control::nop};
   }
-  if (fractional_mac) { return decode_fractional_mac(prefix, suffix); }
-  if (fractional_multiply) { return decode_fractional_multiply(prefix, suffix); }
+  if (mac) { return decode_mac(prefix, suffix); }
+  if (multiply) { return decode_multiply(prefix, suffix); }
   if (shift_form == register_word_shift) { return decode_dsp_word_register_shift(suffix); }
   if (shift_form == immediate_word_shift) { return decode_dsp_shift(suffix); }
   if (shift_form == immediate_half_shift) { return decode_dsp_half_shift(suffix); }
@@ -521,11 +527,11 @@ std::uint64_t slot_writes(const MemorySlot &operation) noexcept {
 }
 
 std::uint64_t dsp_data_writes(const Instruction &dsp, std::uint16_t suffix) noexcept {
-  if (const auto *mac = std::get_if<FractionalMac>(&dsp.operation)) {
+  if (const auto *mac = std::get_if<DspMac>(&dsp.operation)) {
     return (mac->lanes[0].writeback ? register_bit(mac->result_register(0)) : 0) |
            (mac->lanes[1].writeback ? register_bit(mac->result_register(1)) : 0);
   }
-  if (const auto *multiply = std::get_if<FractionalMultiply>(&dsp.operation)) {
+  if (const auto *multiply = std::get_if<DspMultiply>(&dsp.operation)) {
     return (multiply->lanes[0].enabled ? register_bit(multiply->result_register(0)) : 0) |
            (multiply->lanes[1].enabled ? register_bit(multiply->result_register(1)) : 0);
   }

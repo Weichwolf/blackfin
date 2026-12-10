@@ -73,3 +73,8 @@ fixture_end:
   R5.L = SIGNBITS A0;
   R6.L = SIGNBITS A1;
   R0.L = SIGNBITS R1 || R1 = [P0] || NOP;
+
+.section .text.integer-mac,"ax"
+  R0 = (A0 += R2.L * R1.L) (IS);
+  A1 = R1.H * R2.H (M), A0 = R1.L * R2.L (IS);
+  R3.H = (A1 += R1.H * R2.H) (IS);

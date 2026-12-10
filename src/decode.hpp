@@ -222,18 +222,24 @@ struct AccumulatorAdd {
 
 enum class MacOperation : std::uint8_t { assign, add, subtract, read };
 
-enum class MacOperands : std::uint8_t { unsigned_fractional, signed_fractional, mixed };
+enum class MultiplyMode : std::uint8_t {
+  signed_fractional = 0,
+  truncated_fractional = 2,
+  unsigned_fractional = 4,
+  signed_integer = 8,
+};
 
 struct MacLane {
   MacOperation operation;
-  MacOperands operands;
+  MultiplyMode mode;
   bool left_high;
   bool right_high;
   bool writeback;
+  bool mixed{};
   bool operator==(const MacLane &) const = default;
 };
 
-struct FractionalMac {
+struct DspMac {
   Register destination;
   Register left;
   Register right;
@@ -244,7 +250,7 @@ struct FractionalMac {
     return static_cast<Register>(static_cast<unsigned>(destination) + (fullword ? index : 0));
   }
 
-  bool operator==(const FractionalMac &) const = default;
+  bool operator==(const DspMac &) const = default;
 };
 
 struct HalfwordProductLane {
@@ -254,20 +260,20 @@ struct HalfwordProductLane {
   bool operator==(const HalfwordProductLane &) const = default;
 };
 
-struct FractionalMultiply {
+struct DspMultiply {
   Register destination;
   Register left;
   Register right;
   std::array<HalfwordProductLane, 2> lanes;
   bool fullword;
-  bool truncate;
-  bool unsigned_operands;
+  MultiplyMode mode;
+  bool mixed_high;
 
   [[nodiscard]] Register result_register(unsigned index) const noexcept {
     return static_cast<Register>(static_cast<unsigned>(destination) + (fullword ? index : 0));
   }
 
-  bool operator==(const FractionalMultiply &) const = default;
+  bool operator==(const DspMultiply &) const = default;
 };
 
 struct Rotate {
@@ -472,8 +478,8 @@ struct Instruction {
                AccumulatorLoad,
                AccumulatorShift,
                AccumulatorAdd,
-               FractionalMac,
-               FractionalMultiply,
+               DspMac,
+               DspMultiply,
                Rotate,
                StatusBit,
                ConditionTransfer,
