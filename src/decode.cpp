@@ -211,6 +211,19 @@ decode_dsp_arithmetic(unsigned opcode, bool high, std::uint16_t suffix) noexcept
                                                      .saturate = saturate,
                                                      .cross = cross}};
   }
+  if (opcode == 1U && mode != 1U) {
+    const auto sum_destination = data_register(suffix >> 6U);
+    if (sum_destination == destination) { return std::unexpected(DecodeError::invalid_encoding); }
+    return Instruction{.size_bytes = word_bytes,
+                       .operation = QuadArithmetic{.sum_destination = sum_destination,
+                                                   .difference_destination = destination,
+                                                   .left = left,
+                                                   .right = right,
+                                                   .scale = static_cast<PackedScale>(mode),
+                                                   .mixed = high,
+                                                   .saturate = saturate,
+                                                   .cross = cross}};
+  }
   if ((opcode == 2U || opcode == 3U) && !cross) {
     return Instruction{.size_bytes = word_bytes,
                        .operation = HalfwordArithmetic{.destination = destination,
@@ -527,6 +540,9 @@ std::uint64_t slot_writes(const MemorySlot &operation) noexcept {
 }
 
 std::uint64_t dsp_data_writes(const Instruction &dsp, std::uint16_t suffix) noexcept {
+  if (const auto *quad = std::get_if<QuadArithmetic>(&dsp.operation)) {
+    return register_bit(quad->sum_destination) | register_bit(quad->difference_destination);
+  }
   if (const auto *mac = std::get_if<DspMac>(&dsp.operation)) {
     return (mac->lanes[0].writeback ? register_bit(mac->result_register(0)) : 0) |
            (mac->lanes[1].writeback ? register_bit(mac->result_register(1)) : 0);
