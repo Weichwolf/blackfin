@@ -157,6 +157,8 @@ private:
   void add_shift(const DataAddShift &operation);
   void binary(const DataBinary &operation);
   void unary(const DataUnary &operation);
+  void dsp_negate(const DataUnary &operation, llvm::Value *source);
+  void pack_halves(const PackHalves &operation);
   void pointer_compute(const PointerCompute &operation);
   llvm::Value *half(llvm::Value *value, bool high);
   llvm::Value *replace_half(llvm::Value *word, bool high, llvm::Value *value);
@@ -490,9 +492,33 @@ void Lowering::binary(const DataBinary &operation) {
   write(operation.destination, result);
 }
 
+void Lowering::dsp_negate(const DataUnary &operation, llvm::Value *source) {
+  constexpr auto sign_bit = 1U << (word_bits - 1U);
+  auto *result = builder_.CreateNeg(source);
+  auto *const overflow = builder_.CreateICmpEQ(source, builder_.getInt32(sign_bit));
+  llvm::Value *overflow_bits = builder_.getInt32(0);
+  if (operation.operation == UnaryOperation::dsp_saturating_negate) {
+    result = builder_.CreateSelect(overflow, builder_.getInt32(sign_bit - 1U), result);
+    overflow_bits = flag(overflow, overflow_flags | overflow_sticky);
+  }
+  update_status(zero_flag | negative_flag, builder_.CreateOr(nz(result), overflow_bits));
+  write(operation.destination, result);
+}
+
+void Lowering::pack_halves(const PackHalves &operation) {
+  auto *const high = half(read(operation.high_source), operation.select_high_from_high);
+  auto *const low = half(read(operation.low_source), operation.select_high_from_low);
+  auto *const word = builder_.CreateZExt(low, builder_.getInt32Ty());
+  write(operation.destination, replace_half(word, true, high));
+}
+
 void Lowering::unary(const DataUnary &operation) {
   auto *const source = read(operation.source);
   const auto kind = operation.operation;
+  if (kind == UnaryOperation::dsp_negate || kind == UnaryOperation::dsp_saturating_negate) {
+    dsp_negate(operation, source);
+    return;
+  }
   if (kind == UnaryOperation::ones || kind == UnaryOperation::move_low_half) {
     auto *const value = kind == UnaryOperation::ones
                             ? builder_.CreateUnaryIntrinsic(llvm::Intrinsic::ctpop, source)
@@ -704,16 +730,21 @@ void Lowering::add_accumulators(const AccumulatorAdd &operation) {
       builder_.CreateAdd(builder_.CreateSExt(left, wide), builder_.CreateSExt(right, wide));
   auto *const carry = builder_.CreateICmpULT(builder_.CreateTrunc(sum, left->getType()), left);
   const auto accumulator = saturate(sum, accumulator_bits, true);
-  const auto output = saturate(accumulator.value, word_bits, true);
-  auto *const result = builder_.CreateTrunc(output.value, builder_.getInt32Ty());
   write_accumulator(0, accumulator.value);
-  write(operation.destination, result);
   auto *const acc_flags =
       flag(accumulator.overflow, accumulator_0_overflow | (accumulator_0_overflow << 1U));
-  auto *const out_flags = flag(output.overflow, overflow_flags | overflow_sticky);
-  auto *const flags = builder_.CreateOr(nz(result), flag(carry, carry_flags));
-  update_status(zero_flag | negative_flag | carry_flags | accumulator_0_overflow | overflow_flags,
-                builder_.CreateOr(flags, builder_.CreateOr(acc_flags, out_flags)));
+  auto *const flags = builder_.CreateOr(flag(carry, carry_flags), acc_flags);
+  constexpr auto base_mask = zero_flag | negative_flag | carry_flags | accumulator_0_overflow;
+  if (operation.destination) {
+    const auto output = saturate(accumulator.value, word_bits, true);
+    auto *const result = builder_.CreateTrunc(output.value, builder_.getInt32Ty());
+    write(*operation.destination, result);
+    auto *const out_flags = flag(output.overflow, overflow_flags | overflow_sticky);
+    update_status(base_mask | overflow_flags,
+                  builder_.CreateOr(flags, builder_.CreateOr(nz(result), out_flags)));
+  } else {
+    update_status(base_mask, builder_.CreateOr(flags, nz(accumulator.value)));
+  }
 }
 
 llvm::Value *Lowering::mac_accumulate(const MacLane &lane,
@@ -1234,7 +1265,11 @@ bool Lowering::stack_effects(const Instruction &decoded) {
 
 bool Lowering::dsp_effects(const Instruction &decoded) {
   const auto &operation = decoded.operation;
-  if (const auto *half = std::get_if<HalfwordArithmetic>(&operation)) {
+  if (const auto *pack = std::get_if<PackHalves>(&operation)) {
+    pack_halves(*pack);
+  } else if (const auto *dag = std::get_if<DagAdd>(&operation)) {
+    write(dag->index, modified_index(dag->index, read(dag->index), read(dag->modifier)));
+  } else if (const auto *half = std::get_if<HalfwordArithmetic>(&operation)) {
     halfword(*half);
   } else if (const auto *halfword_shift = std::get_if<HalfwordShift>(&operation)) {
     half_shift(*halfword_shift);

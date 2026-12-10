@@ -8,3 +8,7 @@
   R4.L = W[I1--];
   R5 = [I2++M3];
   [I2++M3] = R5;
+
+.section .text.advance,"ax"
+  I1 += M0;
+  I1 += M1;

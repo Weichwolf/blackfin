@@ -129,9 +129,12 @@ decode_accumulator_alu(unsigned opcode, bool high, std::uint16_t suffix) noexcep
   const bool saturate = (suffix & saturate_bit) != 0;
   if ((suffix & cross_bit) != 0) { return std::unexpected(DecodeError::unsupported); }
   if (opcode == 11U) {
-    if (mode != 0 || high || saturate) { return std::unexpected(DecodeError::unsupported); }
+    if ((mode != 0 && mode != 2) || high || saturate) {
+      return std::unexpected(DecodeError::unsupported);
+    }
+    const auto destination = mode == 0 ? std::optional{data_register(suffix >> 9U)} : std::nullopt;
     return Instruction{.size_bytes = word_bytes,
-                       .operation = AccumulatorAdd{.destination = data_register(suffix >> 9U)}};
+                       .operation = AccumulatorAdd{.destination = destination}};
   }
   if (opcode == clear_opcode) {
     if (high || saturate || mode == 3) { return std::unexpected(DecodeError::unsupported); }
@@ -148,6 +151,46 @@ decode_accumulator_alu(unsigned opcode, bool high, std::uint16_t suffix) noexcep
   return Instruction{.size_bytes = word_bytes,
                      .operation = AccumulatorLoad{
                          .source = data_register(suffix >> 3U), .index = mode >> 1U, .part = part}};
+}
+
+std::expected<Instruction, DecodeError> decode_dsp_unary_or_extrema(std::uint16_t suffix) noexcept {
+  const auto mode = suffix >> 14U;
+  constexpr auto saturate_bit = 0x2000U;
+  const bool saturate = (suffix & saturate_bit) != 0;
+  const auto destination = data_register(suffix >> 9U);
+  const auto source = data_register(suffix >> 3U);
+  if (mode == 3) {
+    const auto operation =
+        saturate ? UnaryOperation::dsp_saturating_negate : UnaryOperation::dsp_negate;
+    return Instruction{.size_bytes = word_bytes,
+                       .operation = DataUnary{
+                           .destination = destination, .source = source, .operation = operation}};
+  }
+  if (saturate) { return std::unexpected(DecodeError::unsupported); }
+  if (mode == 2) {
+    return Instruction{.size_bytes = word_bytes,
+                       .operation = DataUnary{.destination = destination,
+                                              .source = source,
+                                              .operation = UnaryOperation::absolute}};
+  }
+  return Instruction{.size_bytes = word_bytes,
+                     .operation = DataBinary{.destination = destination,
+                                             .left = source,
+                                             .right = data_register(suffix),
+                                             .operation = mode == 1 ? BinaryOperation::minimum
+                                                                    : BinaryOperation::maximum}};
+}
+
+Instruction decode_pack_halves(std::uint16_t suffix) noexcept {
+  constexpr auto high_source_high_half = 0x8000U;
+  constexpr auto low_source_high_half = 0x4000U;
+  return Instruction{.size_bytes = word_bytes,
+                     .operation =
+                         PackHalves{.destination = data_register(suffix >> 9U),
+                                    .high_source = data_register(suffix),
+                                    .low_source = data_register(suffix >> 3U),
+                                    .select_high_from_high = (suffix & high_source_high_half) != 0,
+                                    .select_high_from_low = (suffix & low_source_high_half) != 0}};
 }
 
 std::expected<Instruction, DecodeError>
@@ -188,23 +231,7 @@ decode_dsp_arithmetic(unsigned opcode, bool high, std::uint16_t suffix) noexcept
                                                                       : BinaryOperation::subtract,
                                                .saturate = saturate}};
   }
-  if (opcode == 7U && !high && !cross && !saturate) {
-    if (mode == 2U) {
-      return Instruction{.size_bytes = word_bytes,
-                         .operation = DataUnary{.destination = destination,
-                                                .source = left,
-                                                .operation = UnaryOperation::absolute}};
-    }
-    if (mode <= 1) {
-      return Instruction{.size_bytes = word_bytes,
-                         .operation =
-                             DataBinary{.destination = destination,
-                                        .left = left,
-                                        .right = right,
-                                        .operation = mode == 1U ? BinaryOperation::minimum
-                                                                : BinaryOperation::maximum}};
-    }
-  }
+  if (opcode == 7U && !high && !cross) { return decode_dsp_unary_or_extrema(suffix); }
   if (opcode == 8U || opcode == 9U || opcode == 11U) {
     return decode_accumulator_alu(opcode, high, suffix);
   }
@@ -362,6 +389,7 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
   constexpr auto immediate_word_shift = 0xc682U;
   constexpr auto immediate_accumulator_shift = 0xc683U;
   constexpr auto immediate_half_shift = 0xc680U;
+  constexpr auto pack_halves = 0xc604U;
   constexpr auto signbits_ones = 0xc606U;
   constexpr auto fractional_mode_mask = 0xfff0U;
   constexpr auto fractional_mac_mask = 0xff60U;
@@ -377,7 +405,8 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
   const auto shift_form = prefix & immediate_shift_mask;
   if (!arithmetic && !fractional_mac && !fractional_multiply &&
       shift_form != immediate_word_shift && shift_form != immediate_half_shift &&
-      shift_form != immediate_accumulator_shift && prefix != signbits_ones) {
+      shift_form != immediate_accumulator_shift && prefix != signbits_ones &&
+      prefix != pack_halves) {
     return std::unexpected(DecodeError::unsupported);
   }
   if (bytes.size() < word_bytes) { return std::unexpected(DecodeError::truncated); }
@@ -398,6 +427,7 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
   if (shift_form == immediate_word_shift) { return decode_dsp_shift(suffix); }
   if (shift_form == immediate_half_shift) { return decode_dsp_half_shift(suffix); }
   if (shift_form == immediate_accumulator_shift) { return decode_accumulator_shift(suffix); }
+  if (prefix == pack_halves) { return decode_pack_halves(suffix); }
   return decode_ones(suffix);
 }
 
@@ -446,6 +476,9 @@ std::uint64_t dsp_data_writes(const Instruction &dsp, std::uint16_t suffix) noex
   if (const auto *multiply = std::get_if<FractionalMultiply>(&dsp.operation)) {
     return (multiply->lanes[0].enabled ? register_bit(multiply->result_register(0)) : 0) |
            (multiply->lanes[1].enabled ? register_bit(multiply->result_register(1)) : 0);
+  }
+  if (const auto *add = std::get_if<AccumulatorAdd>(&dsp.operation)) {
+    return add->destination ? register_bit(*add->destination) : 0;
   }
   if (std::holds_alternative<Control>(dsp.operation) ||
       std::holds_alternative<AccumulatorShift>(dsp.operation) ||
@@ -607,8 +640,15 @@ std::expected<Instruction, DecodeError> decode_dag_memory(std::uint16_t prefix) 
   constexpr auto modify_register = 0x9e60U;
   constexpr auto modify_immediate_mask = 0xfff0U;
   constexpr auto modify_immediate = 0x9f60U;
-  if ((prefix & modify_register_mask) == modify_register ||
-      (prefix & modify_immediate_mask) == modify_immediate) {
+  if ((prefix & modify_register_mask) == modify_register) {
+    constexpr auto reverse_or_subtract = 0x0090U;
+    if ((prefix & reverse_or_subtract) != 0) { return std::unexpected(DecodeError::unsupported); }
+    return Instruction{.size_bytes = halfword_bytes,
+                       .operation =
+                           DagAdd{.index = bank_register(Register::i0, prefix & 3U),
+                                  .modifier = bank_register(Register::m0, (prefix >> 2U) & 3U)}};
+  }
+  if ((prefix & modify_immediate_mask) == modify_immediate) {
     return std::unexpected(DecodeError::unsupported);
   }
   constexpr std::array updates{PointerUpdate::increment,
