@@ -183,11 +183,22 @@ decode_dsp_arithmetic(unsigned opcode, bool high, std::uint16_t suffix) noexcept
                                                                       : BinaryOperation::subtract,
                                                .saturate = saturate}};
   }
-  if (opcode == 7U && mode == 2 && !high && !cross && !saturate) {
-    return Instruction{.size_bytes = word_bytes,
-                       .operation = DataUnary{.destination = destination,
-                                              .source = left,
-                                              .operation = UnaryOperation::absolute}};
+  if (opcode == 7U && !high && !cross && !saturate) {
+    if (mode == 2U) {
+      return Instruction{.size_bytes = word_bytes,
+                         .operation = DataUnary{.destination = destination,
+                                                .source = left,
+                                                .operation = UnaryOperation::absolute}};
+    }
+    if (mode <= 1U) {
+      return Instruction{.size_bytes = word_bytes,
+                         .operation =
+                             DataBinary{.destination = destination,
+                                        .left = left,
+                                        .right = right,
+                                        .operation = mode == 1U ? BinaryOperation::minimum
+                                                                : BinaryOperation::maximum}};
+    }
   }
   if (opcode == 8U || opcode == 9U) { return decode_accumulator_alu(opcode, high, suffix); }
   if (opcode == 10U && mode <= 1 && !high && !cross && !saturate) {

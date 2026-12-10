@@ -74,7 +74,16 @@ struct PointerSum {
   bool operator==(const PointerSum &) const = default;
 };
 
-enum class BinaryOperation : std::uint8_t { add, subtract, and_bits, or_bits, xor_bits, multiply };
+enum class BinaryOperation : std::uint8_t {
+  add,
+  subtract,
+  and_bits,
+  or_bits,
+  xor_bits,
+  multiply,
+  minimum,
+  maximum
+};
 
 struct DataBinary {
   Register destination;
