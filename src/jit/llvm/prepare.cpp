@@ -14,6 +14,7 @@
 #include <expected>
 #include <limits>
 #include <llvm/ExecutionEngine/Orc/CompileUtils.h>
+#include <llvm/ExecutionEngine/Orc/IRCompileLayer.h>
 #include <llvm/ExecutionEngine/Orc/JITTargetMachineBuilder.h>
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
 #include <llvm/IR/BasicBlock.h>
@@ -1697,6 +1698,22 @@ const char *decode_error(DecodeError error) noexcept {
   return "instruction decode error";
 }
 
+struct HostCodeGenerator {
+  llvm::orc::JITTargetMachineBuilder target;
+  std::unique_ptr<llvm::TargetMachine> machine;
+};
+
+std::expected<HostCodeGenerator, std::string> make_host_code_generator() {
+  static const bool initialized =
+      !llvm::InitializeNativeTarget() && !llvm::InitializeNativeTargetAsmPrinter();
+  if (!initialized) { return std::unexpected("LLVM native target unavailable"); }
+  auto target = llvm::orc::JITTargetMachineBuilder::detectHost();
+  if (!target) { return std::unexpected(llvm::toString(target.takeError())); }
+  auto machine = target->createTargetMachine();
+  if (!machine) { return std::unexpected(llvm::toString(machine.takeError())); }
+  return HostCodeGenerator{.target = std::move(*target), .machine = std::move(*machine)};
+}
+
 }
 
 struct PreparedBlock::Implementation {
@@ -1719,19 +1736,13 @@ PreparedBlock::prepare(std::uint32_t address, std::span<const std::byte> bytes) 
       bytes.size() > std::numeric_limits<std::uint32_t>::max() - address) {
     return preparation_error(address, "empty, unaligned or overflowing code range");
   }
-  static const bool initialized =
-      !llvm::InitializeNativeTarget() && !llvm::InitializeNativeTargetAsmPrinter();
-  if (!initialized) { return preparation_error(address, "LLVM native target unavailable"); }
-
-  auto host = llvm::orc::JITTargetMachineBuilder::detectHost();
-  if (!host) { return preparation_error(address, llvm::toString(host.takeError())); }
-  auto machine = host->createTargetMachine();
-  if (!machine) { return preparation_error(address, llvm::toString(machine.takeError())); }
+  thread_local const auto host = make_host_code_generator();
+  if (!host) { return preparation_error(address, host.error()); }
 
   llvm::LLVMContext context;
   llvm::Module module("blackfin", context);
-  module.setTargetTriple(host->getTargetTriple().str());
-  module.setDataLayout((*machine)->createDataLayout());
+  module.setTargetTriple(host->target.getTargetTriple().str());
+  module.setDataLayout(host->machine->createDataLayout());
   Lowering lowering(module);
   std::vector<std::uint32_t> entries;
   auto pc = address;
@@ -1749,10 +1760,21 @@ PreparedBlock::prepare(std::uint32_t address, std::span<const std::byte> bytes) 
   llvm::raw_string_ostream diagnostics(diagnostic);
   if (llvm::verifyModule(module, &diagnostics)) { return preparation_error(address, diagnostic); }
 
-  auto object = llvm::orc::SimpleCompiler(**machine)(module);
+  auto object = llvm::orc::SimpleCompiler(*host->machine)(module);
   if (!object) { return preparation_error(address, llvm::toString(object.takeError())); }
   const auto native_size = (*object)->getBufferSize();
-  auto loader = llvm::orc::LLJITBuilder().setJITTargetMachineBuilder(std::move(*host)).create();
+  // The loader only receives object files. Use an IR compiler that creates a
+  // target machine lazily, so the loader needs no additional target machine.
+  auto loader =
+      llvm::orc::LLJITBuilder()
+          .setJITTargetMachineBuilder(host->target)
+          .setDataLayout(module.getDataLayout())
+          .setCompileFunctionCreator(
+              [](llvm::orc::JITTargetMachineBuilder target)
+                  -> llvm::Expected<std::unique_ptr<llvm::orc::IRCompileLayer::IRCompiler>> {
+                return std::make_unique<llvm::orc::ConcurrentIRCompiler>(std::move(target));
+              })
+          .create();
   if (!loader) { return preparation_error(address, llvm::toString(loader.takeError())); }
   if (auto error = (*loader)->addObjectFile(std::move(*object))) {
     return preparation_error(address, llvm::toString(std::move(error)));

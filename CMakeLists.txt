@@ -49,6 +49,7 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/blackfinConfig.cmake"
 install(EXPORT blackfinTargets NAMESPACE blackfin:: DESTINATION "${package_dir}")
 
 if(BLACKFIN_BUILD_TESTING)
+  find_package(Threads REQUIRED)
   enable_testing()
   foreach(suite IN ITEMS decode execution flow events memory alu core bundle dag cycles core_timer accumulator)
     add_executable(blackfin_${suite}_test test/isa/${suite}.cpp)
@@ -58,6 +59,7 @@ if(BLACKFIN_BUILD_TESTING)
     target_compile_options(blackfin_${suite}_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror)
     add_test(NAME isa.${suite} COMMAND blackfin_${suite}_test)
   endforeach()
+  target_link_libraries(blackfin_core_test PRIVATE Threads::Threads)
   set_tests_properties(isa.flow isa.events isa.memory isa.alu isa.core isa.bundle isa.dag isa.cycles isa.core_timer isa.accumulator
                        PROPERTIES TIMEOUT 10)
 endif()
