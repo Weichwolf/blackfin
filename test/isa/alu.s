@@ -56,3 +56,7 @@
   R0 = R0.L * R1.L;
   R1 = R0.H * R1.L, R0 = R0.L * R1.H;
   R0.L = R0.L * R1.L;
+  R0 = PACK(R0.H, R1.H);
+  R0 = PACK(R1.L, R0.H);
+  R0 = -R1 (NS);
+  R0 = -R1 (S);

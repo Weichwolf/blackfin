@@ -62,3 +62,6 @@ fixture_end:
   R2 = (A0 += A1);
   R0 = (A0 = R1.L * R2.L);
   R2.L = A0;
+
+.section .text.add-only,"ax"
+  A0 += A1;

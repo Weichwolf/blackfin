@@ -104,6 +104,8 @@ enum class UnaryOperation : std::uint8_t {
   absolute,
   ones,
   move_low_half,
+  dsp_negate,
+  dsp_saturating_negate,
 };
 
 struct DataUnary {
@@ -127,6 +129,21 @@ struct PointerCompute {
   Register source;
   PointerOperation operation;
   bool operator==(const PointerCompute &) const = default;
+};
+
+struct PackHalves {
+  Register destination;
+  Register high_source;
+  Register low_source;
+  bool select_high_from_high;
+  bool select_high_from_low;
+  bool operator==(const PackHalves &) const = default;
+};
+
+struct DagAdd {
+  Register index;
+  Register modifier;
+  bool operator==(const DagAdd &) const = default;
 };
 
 struct HalfwordArithmetic {
@@ -174,7 +191,7 @@ struct AccumulatorShift {
 };
 
 struct AccumulatorAdd {
-  Register destination;
+  std::optional<Register> destination;
   bool operator==(const AccumulatorAdd &) const = default;
 };
 
@@ -408,6 +425,8 @@ struct Instruction {
                DataBinary,
                DataUnary,
                PointerCompute,
+               PackHalves,
+               DagAdd,
                HalfwordArithmetic,
                PackedArithmetic,
                AccumulatorClear,
