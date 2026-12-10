@@ -95,14 +95,16 @@ bool run_image() {
     return false;
   }
   const auto snapshot = core.save();
-  const auto io_result = core.run(5);
+  constexpr auto future_cycle = 100U;
+  const auto io_result = core.run_until(future_cycle, 5);
   registers = core.registers();
   if (io_result.execution != ExecutionState::yielded || io_result.progress.instructions != 3 ||
       peripheral.reads != 1 || ram[0] != std::byte{1} || ram[4] != std::byte{1} ||
       reg(registers, Register::r1) != io_value || registers.pc != entry + 8) {
     return false;
   }
-  if (core.run(5).execution != ExecutionState::waiting || core.run(5).progress.instructions != 0) {
+  if (core.run_until(future_cycle).execution != ExecutionState::waiting ||
+      core.run_until(future_cycle).progress.instructions != 0) {
     return false;
   }
   core.resume_from_stop();

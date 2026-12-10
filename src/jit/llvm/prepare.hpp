@@ -35,7 +35,8 @@ private:
   [[nodiscard]] Stop run_from(State &state,
                               const Bus &bus,
                               std::uint64_t &remaining,
-                              const std::uint8_t &yield) const noexcept;
+                              const std::uint8_t &yield,
+                              std::uint64_t cycle_budget) const noexcept;
   friend class Core;
 
   struct Implementation;

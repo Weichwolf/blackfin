@@ -13,7 +13,9 @@
 #include <expected>
 #include <format>
 #include <iterator>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -172,7 +174,7 @@ Core::Core(Memory memory, const Io *io) : impl_(std::make_unique<Impl>(memory, i
 Core::~Core() = default;
 
 std::string_view Core::compiler_identity() noexcept {
-  return "blackfin-llvm19-v4";
+  return "blackfin-llvm19-v5";
 }
 
 std::expected<NativeImage, PreparationError> Core::compile(const CodeImage &image,
@@ -260,15 +262,27 @@ void Core::reset(std::uint32_t address) noexcept {
 }
 
 RunResult Core::run(std::uint64_t instruction_budget) {
+  return run_with_limit(instruction_budget, std::nullopt);
+}
+
+RunResult Core::run_until(std::uint64_t cycle, std::uint64_t instruction_budget) {
+  return run_with_limit(instruction_budget, cycle);
+}
+
+RunResult Core::run_with_limit(std::uint64_t instruction_budget,
+                               std::optional<std::uint64_t> cycle) {
   auto &state = impl_->state;
   if (state.execution == ExecutionState::waiting || state.execution == ExecutionState::fault) {
     return {.execution = state.execution, .progress = {}, .fault = state.fault};
   }
   auto remaining = instruction_budget;
   const auto initial_cycles = state.progress.cycles;
+  auto cycle_budget = std::numeric_limits<std::uint64_t>::max();
+  if (cycle) { cycle_budget = *cycle > initial_cycles ? *cycle - initial_cycles : 0; }
   const auto bus = impl_->memory.bindings();
   state.execution = ExecutionState::yielded;
-  while (remaining != 0 && impl_->yield == 0) {
+  while (remaining != 0 && impl_->yield == 0 &&
+         state.progress.cycles - initial_cycles < cycle_budget) {
     const auto address = state.registers.pc;
     const auto *span = impl_->installed == nullptr ? nullptr : impl_->installed->find(address);
     if (span == nullptr) {
@@ -282,8 +296,9 @@ RunResult Core::run(std::uint64_t instruction_budget) {
       state.execution = ExecutionState::transfer;
       break;
     }
+    const auto cycles_left = cycle_budget - (state.progress.cycles - initial_cycles);
     const auto stop = span->block.contains(address)
-                          ? span->block.run_from(state, bus, remaining, impl_->yield)
+                          ? span->block.run_from(state, bus, remaining, impl_->yield, cycles_left)
                           : Stop::wrong_entry;
     if (stop == Stop::completed) { continue; }
     if (stop == Stop::idle) {

@@ -68,7 +68,8 @@ using NativeEntry = std::uint32_t (*)(std::uint32_t *,
                                       const std::uint8_t *,
                                       std::uint32_t *,
                                       std::uint64_t *,
-                                      const std::uint64_t *);
+                                      const std::uint64_t *,
+                                      std::uint64_t);
 
 bool requires_supervisor(Register reg) noexcept {
   return reg >= Register::usp && reg <= Register::reti;
@@ -254,6 +255,8 @@ private:
   llvm::Value *cycles_high_;
   llvm::Value *elapsed_cycles_;
   llvm::Value *timer_deadline_;
+  llvm::Value *cycle_budget_;
+  llvm::Value *entry_cycles_;
   llvm::BasicBlock *resume_;
   llvm::BasicBlock *exit_;
   llvm::BasicBlock *next_;
@@ -265,10 +268,18 @@ Lowering::Lowering(llvm::Module &module) : builder_(module.getContext()) {
   auto *const word = builder_.getInt32Ty();
   dispatch_type_ =
       llvm::FunctionType::get(builder_.getInt64Ty(), {pointer, word, word, word}, false);
-  auto *const entry_type = llvm::FunctionType::get(
-      word,
-      {pointer, pointer, pointer, pointer, pointer, pointer, pointer, pointer, pointer},
-      false);
+  auto *const entry_type = llvm::FunctionType::get(word,
+                                                   {pointer,
+                                                    pointer,
+                                                    pointer,
+                                                    pointer,
+                                                    pointer,
+                                                    pointer,
+                                                    pointer,
+                                                    pointer,
+                                                    pointer,
+                                                    builder_.getInt64Ty()},
+                                                   false);
   function_ =
       llvm::Function::Create(entry_type, llvm::Function::ExternalLinkage, entry_symbol, module);
   registers_ = function_->getArg(0);
@@ -280,6 +291,7 @@ Lowering::Lowering(llvm::Module &module) : builder_(module.getContext()) {
   cycles_high_ = function_->getArg(6);
   elapsed_cycles_ = function_->getArg(7);
   timer_deadline_ = function_->getArg(8);
+  cycle_budget_ = function_->getArg(9);
   const auto new_block = [&module, this](const char *name) {
     return llvm::BasicBlock::Create(module.getContext(), name, function_);
   };
@@ -288,6 +300,7 @@ Lowering::Lowering(llvm::Module &module) : builder_(module.getContext()) {
   next_ = new_block("guest");
   exit_ = new_block("exit");
   builder_.SetInsertPoint(entry);
+  entry_cycles_ = builder_.CreateLoad(builder_.getInt64Ty(), elapsed_cycles_);
   builder_.CreateBr(resume_);
   builder_.SetInsertPoint(resume_);
   targets_ = builder_.CreateSwitch(builder_.CreateLoad(word, pc_), exit_);
@@ -1692,6 +1705,8 @@ void Lowering::instruction(std::uint32_t address, const Instruction &decoded) {
   } else {
     next_pc = poll_timer(*cycle, next_pc);
   }
+  fail_if(builder_.CreateICmpUGE(builder_.CreateSub(cycle, entry_cycles_), cycle_budget_),
+          Stop::yielded);
   if (target != nullptr) {
     builder_.CreateBr(resume_);
     return;
@@ -1813,7 +1828,7 @@ Stop PreparedBlock::run(State &state, const Bus &bus) const noexcept {
     return Stop::wrong_entry;
   }
   auto remaining = std::numeric_limits<std::uint64_t>::max();
-  return run_from(state, bus, remaining, 0);
+  return run_from(state, bus, remaining, 0, std::numeric_limits<std::uint64_t>::max());
 }
 
 bool PreparedBlock::contains(std::uint32_t address) const noexcept {
@@ -1829,7 +1844,8 @@ std::uint64_t PreparedBlock::native_size() const noexcept {
 Stop PreparedBlock::run_from(State &state,
                              const Bus &bus,
                              std::uint64_t &remaining,
-                             const std::uint8_t &yield) const noexcept {
+                             const std::uint8_t &yield,
+                             std::uint64_t cycle_budget) const noexcept {
   const auto address = state.registers.pc;
   const auto pending = service_interrupts(state);
   if (pending != Stop::completed || state.registers.pc != address) { return pending; }
@@ -1842,7 +1858,8 @@ Stop PreparedBlock::run_from(State &state,
                                                              &yield,
                                                              &state.registers.cycles_high,
                                                              &state.progress.cycles,
-                                                             &state.timer.deadline));
+                                                             &state.timer.deadline,
+                                                             cycle_budget));
   if (stop == Stop::idle && state.progress.cycles >= state.timer.deadline) {
     const auto continuation = state.registers.pc;
     const auto active = state.events.active;
