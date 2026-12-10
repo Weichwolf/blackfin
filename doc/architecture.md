@@ -11,6 +11,12 @@ report the operation, its operands and the number of bytes consumed. The decoder
 distinguishes short input, reserved modes in supported families and unsupported
 instructions.
 
+Scalar data arithmetic, logical operations and shifts update the applicable
+`ASTAT` flags, including the carry and overflow copies. The halfword ALU
+preserves the destination's other half and applies optional signed saturation.
+Conditional moves and bit tests use the same `ASTAT.CC` bit as conditional
+branches. Pointer arithmetic and scalar multiply preserve `ASTAT`.
+
 `PreparedBlock::prepare` lowers a contiguous instruction range to LLVM IR, emits
 a relocatable host object, links it with ORC and resolves its entry point. `run`
 starts at the range's first instruction. It keeps fallthrough, calls, returns and

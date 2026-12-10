@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include "blackfin/decode.hpp"
+#include "blackfin/execution.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <span>
+
+namespace {
+
+using blackfin::Register;
+using blackfin::State;
+using blackfin::Stop;
+
+constexpr std::uint32_t entry = 0x1000;
+constexpr std::uint32_t r0 = 0x8000ab84;
+constexpr std::uint32_t p0 = 0x10000011;
+constexpr std::uint32_t p1 = 0x80000009;
+
+// GNU as 2.42, -mcpu=bf531, from alu.s.
+constexpr auto code = std::to_array<std::uint8_t>(
+    {0x11, 0x50, 0x11, 0x52, 0x11, 0x54, 0x11, 0x56, 0x11, 0x58, 0xc8, 0x40, 0x08, 0x43, 0x48, 0x43,
+     0x88, 0x42, 0xc8, 0x42, 0x88, 0x43, 0xc8, 0x43, 0x22, 0xc4, 0x0a, 0x80, 0x02, 0xc4, 0x0a, 0xa0,
+     0x23, 0xc4, 0x0a, 0x60, 0x82, 0xc6, 0x41, 0x80, 0x82, 0xc6, 0xc1, 0x81, 0x82, 0xc6, 0xc1, 0x01,
+     0x40, 0x4f, 0x40, 0x4e, 0x40, 0x4d, 0x10, 0x49, 0x10, 0x48, 0x10, 0x4b, 0x10, 0x4c, 0x08, 0x44,
+     0xc8, 0x44, 0xc8, 0x45, 0x81, 0x07, 0x41, 0x06, 0x41, 0x06, 0x00, 0x00});
+
+struct Test {
+  std::size_t offset;
+  std::size_t size;
+  std::uint32_t result;
+  std::uint32_t flags;
+  bool pointer{false};
+  std::uint32_t r1{0xf123ab81};
+  std::uint32_t r2{0x40002000};
+  std::uint32_t astat{0x0103302f};
+};
+
+// Register outputs observed in GNU Blackfin 14.2.
+constexpr std::array tests{
+    // R0 = R1 + R2;
+    Test{.offset = 0x00,
+         .size = 2,
+         .result = 0x80000000,
+         .flags = 0x0303202a,
+         .r1 = 0x7fffffff,
+         .r2 = 0x1},
+    // R0 = R1 - R2;
+    Test{.offset = 0x02,
+         .size = 2,
+         .result = 0x7fffffff,
+         .flags = 0x0303302c,
+         .r1 = 0x80000000,
+         .r2 = 0x1},
+    // R0 = R1 & R2;
+    Test{.offset = 0x04, .size = 2, .result = 0x40002000, .flags = 0x02032020, .astat = 0x303302f},
+    // R0 = R1 | R2;
+    Test{.offset = 0x06, .size = 2, .result = 0xf123ab81, .flags = 0x00032022},
+    // R0 = R1 ^ R2;
+    Test{.offset = 0x08, .size = 2, .result = 0xb1238b81, .flags = 0x00032022},
+    // R0 *= R1;
+    Test{.offset = 0x0a, .size = 2, .result = 0xa9f39984, .flags = 0x0103302f},
+    // R0 = R1.B (X);
+    Test{.offset = 0x0c, .size = 2, .result = 0xffffff81, .flags = 0x00032022},
+    // R0 = R1.B (Z);
+    Test{.offset = 0x0e, .size = 2, .result = 0x00000081, .flags = 0x00032020},
+    // R0 = R1.L (X);
+    Test{.offset = 0x10, .size = 2, .result = 0xffffab81, .flags = 0x00032022},
+    // R0 = R1.L (Z);
+    Test{.offset = 0x12, .size = 2, .result = 0x0000ab81, .flags = 0x00032020},
+    // R0 = -R1;
+    Test{.offset = 0x14, .size = 2, .result = 0x80000000, .flags = 0x0303202a, .r1 = 0x80000000},
+    // R0 =~ R1;
+    Test{.offset = 0x16, .size = 2, .result = 0x0edc547e, .flags = 0x00032020},
+    // R0.H = R1.H + R2.L (NS);
+    Test{.offset = 0x18,
+         .size = 4,
+         .result = 0x8000ab84,
+         .flags = 0x0303202a,
+         .r1 = 0x7fff0000,
+         .r2 = 0x1},
+    // R0.L = R1.H + R2.L (S);
+    Test{.offset = 0x1c,
+         .size = 4,
+         .result = 0x80007fff,
+         .flags = 0x03032028,
+         .r1 = 0x7fff0000,
+         .r2 = 0x1},
+    // R0.H = R1.L - R2.H (S);
+    Test{.offset = 0x20,
+         .size = 4,
+         .result = 0x8000ab84,
+         .flags = 0x0303302e,
+         .r1 = 0x8000,
+         .r2 = 0x10000},
+    // R0 = R1 << 0x8;
+    Test{.offset = 0x24, .size = 4, .result = 0x23ab8100, .flags = 0x0303302c},
+    // R0 = R1 >> 0x8;
+    Test{.offset = 0x28, .size = 4, .result = 0x00f123ab, .flags = 0x00033024},
+    // R0 = R1 >>> 0x8;
+    Test{.offset = 0x2c, .size = 4, .result = 0xfff123ab, .flags = 0x00033026},
+    // R0 <<= 0x8;
+    Test{.offset = 0x30, .size = 2, .result = 0x00ab8400, .flags = 0x00033024},
+    // R0 >>= 0x8;
+    Test{.offset = 0x32, .size = 2, .result = 0x008000ab, .flags = 0x00033024},
+    // R0 >>>= 0x8;
+    Test{.offset = 0x34, .size = 2, .result = 0xff8000ab, .flags = 0x00033026},
+    // CC = BITTST (R0, 0x2);
+    Test{.offset = 0x36, .size = 2, .result = 0x8000ab84, .flags = 0x0103302f},
+    // CC = !BITTST (R0, 0x2);
+    Test{.offset = 0x38, .size = 2, .result = 0x8000ab84, .flags = 0x0103300f},
+    // BITTGL (R0, 0x2);
+    Test{.offset = 0x3a, .size = 2, .result = 0x8000ab80, .flags = 0x00032022},
+    // BITCLR (R0, 0x2);
+    Test{.offset = 0x3c, .size = 2, .result = 0x8000ab80, .flags = 0x00032022},
+    // P0 -= P1;
+    Test{.offset = 0x3e, .size = 2, .result = 0x90000008, .flags = 0x0103302f, .pointer = true},
+    // P0 = P1 >> 0x2;
+    Test{.offset = 0x40, .size = 2, .result = 0x20000002, .flags = 0x0103302f, .pointer = true},
+    // P0 = (P0 + P1) << 0x2;
+    Test{.offset = 0x42, .size = 2, .result = 0x40000068, .flags = 0x0103302f, .pointer = true},
+    // IF CC P0 = R1;
+    Test{.offset = 0x44, .size = 2, .result = 0xf123ab81, .flags = 0x0103302f, .pointer = true},
+    // IF !CC R0 = P1;
+    Test{.offset = 0x46, .size = 2, .result = 0x80000009, .flags = 0x0103300f, .astat = 0x103300f},
+    // IF !CC R0 = P1;
+    Test{.offset = 0x48, .size = 2, .result = 0x8000ab84, .flags = 0x0103302f},
+
+};
+
+std::uint32_t &reg(State &state, Register name) noexcept {
+  return state.registers[static_cast<std::size_t>(name)];
+}
+
+bool check(const Test &test) {
+  auto block = blackfin::PreparedBlock::prepare(
+      entry, std::as_bytes(std::span(code)).subspan(test.offset, test.size));
+  if (!block) { return false; }
+  State state{.pc = entry};
+  reg(state, Register::r0) = r0;
+  reg(state, Register::r1) = test.r1;
+  reg(state, Register::r2) = test.r2;
+  reg(state, Register::p0) = p0;
+  reg(state, Register::p1) = p1;
+  reg(state, Register::astat) = test.astat;
+  const auto stop = block->run(state, {});
+  const auto result = reg(state, test.pointer ? Register::p0 : Register::r0);
+  const auto flags = reg(state, Register::astat);
+  if (stop != Stop::completed || state.pc != entry + test.size || result != test.result ||
+      flags != test.flags) {
+    std::cerr << std::hex << "ALU instruction at fixture offset 0x" << test.offset
+              << " returned value 0x" << result << " and ASTAT 0x" << flags << " (expected 0x"
+              << test.result << " and 0x" << test.flags << ")\n";
+    return false;
+  }
+  return true;
+}
+
+}
+
+int main() try {
+  for (const auto &test : tests) {
+    if (!check(test)) { return EXIT_FAILURE; }
+  }
+  return EXIT_SUCCESS;
+} catch (...) { return EXIT_FAILURE; }
