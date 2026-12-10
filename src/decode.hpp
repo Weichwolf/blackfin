@@ -247,7 +247,7 @@ struct FractionalMultiply {
 struct Rotate {
   Register destination;
   Register source;
-  std::int32_t amount;
+  std::variant<std::int32_t, Register> amount;
   bool operator==(const Rotate &) const = default;
 };
 
@@ -285,6 +285,16 @@ struct RegisterShift {
   Register magnitude;
   RegisterShiftMode mode;
   bool operator==(const RegisterShift &) const = default;
+};
+
+enum class DspWordShiftMode : std::uint8_t { arithmetic, saturating_arithmetic, logical };
+
+struct DspWordShift {
+  Register destination;
+  Register source;
+  Register count;
+  DspWordShiftMode mode;
+  bool operator==(const DspWordShift &) const = default;
 };
 
 struct HalfwordShift {
@@ -440,6 +450,7 @@ struct Instruction {
                ConditionTransfer,
                DataShift,
                RegisterShift,
+               DspWordShift,
                HalfwordShift,
                Store,
                Load,
