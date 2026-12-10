@@ -1,0 +1,32 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "strict",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/strict",
+      "toolchainFile": "${sourceDir}/cmake/LLVM19.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "BLACKFIN_SANITIZERS": "ON"
+      }
+    },
+    {
+      "name": "release",
+      "inherits": "strict",
+      "binaryDir": "${sourceDir}/build/release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BLACKFIN_SANITIZERS": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "strict", "configurePreset": "strict" },
+    { "name": "release", "configurePreset": "release" }
+  ],
+  "testPresets": [
+    { "name": "strict", "configurePreset": "strict", "output": { "outputOnFailure": true } },
+    { "name": "release", "configurePreset": "release", "output": { "outputOnFailure": true } }
+  ]
+}

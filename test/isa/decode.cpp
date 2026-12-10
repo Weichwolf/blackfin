@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include "blackfin/decode.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdlib>
+#include <iostream>
+#include <span>
+
+namespace {
+
+using blackfin::Control;
+using blackfin::DecodeError;
+using blackfin::ImmediateLoad;
+using blackfin::ImmediateWrite;
+using blackfin::Instruction;
+using blackfin::Register;
+
+struct Fixture {
+  Instruction expected;
+  std::array<std::byte, 4> bytes;
+};
+
+constexpr auto sign = ImmediateWrite::sign_extended;
+constexpr auto zero = ImmediateWrite::zero_extended;
+constexpr auto low = ImmediateWrite::low_half;
+constexpr auto high = ImmediateWrite::high_half;
+
+// Encodings generated from encodings.s by GNU as 2.42 with -mcpu=bf531.
+constexpr std::array cases{
+    Fixture{.expected = {.size_bytes = 2, .operation = Control::nop},
+            .bytes = {std::byte{0x00}, std::byte{0x00}}},
+    Fixture{.expected = {.size_bytes = 2, .operation = Control::return_subroutine},
+            .bytes = {std::byte{0x10}, std::byte{0x00}}},
+    Fixture{.expected = {.size_bytes = 2,
+                         .operation = ImmediateLoad{.destination = Register::r4,
+                                                    .immediate = 0xffff,
+                                                    .write = sign}},
+            .bytes = {std::byte{0xfc}, std::byte{0x63}}},
+    Fixture{.expected = {.size_bytes = 2,
+                         .operation = ImmediateLoad{.destination = Register::r7,
+                                                    .immediate = 63,
+                                                    .write = sign}},
+            .bytes = {std::byte{0xff}, std::byte{0x61}}},
+    Fixture{.expected = {.size_bytes = 2,
+                         .operation = ImmediateLoad{.destination = Register::p5,
+                                                    .immediate = 0xffc0,
+                                                    .write = sign}},
+            .bytes = {std::byte{0x05}, std::byte{0x6a}}},
+    Fixture{
+        .expected = {.size_bytes = 2,
+                     .operation =
+                         ImmediateLoad{.destination = Register::sp, .immediate = 0, .write = sign}},
+        .bytes = {std::byte{0x06}, std::byte{0x68}}},
+    Fixture{.expected = {.size_bytes = 2,
+                         .operation = ImmediateLoad{.destination = Register::fp,
+                                                    .immediate = 63,
+                                                    .write = sign}},
+            .bytes = {std::byte{0xff}, std::byte{0x69}}},
+    Fixture{.expected = {.size_bytes = 4,
+                         .operation = ImmediateLoad{.destination = Register::r2,
+                                                    .immediate = 0x8000,
+                                                    .write = sign}},
+            .bytes = {std::byte{0x22}, std::byte{0xe1}, std::byte{0x00}, std::byte{0x80}}},
+    Fixture{.expected = {.size_bytes = 4,
+                         .operation = ImmediateLoad{.destination = Register::p3,
+                                                    .immediate = 0xff80,
+                                                    .write = zero}},
+            .bytes = {std::byte{0x8b}, std::byte{0xe1}, std::byte{0x80}, std::byte{0xff}}},
+    Fixture{.expected = {.size_bytes = 4,
+                         .operation = ImmediateLoad{.destination = Register::i2,
+                                                    .immediate = 0x1234,
+                                                    .write = low}},
+            .bytes = {std::byte{0x12}, std::byte{0xe1}, std::byte{0x34}, std::byte{0x12}}},
+    Fixture{.expected = {.size_bytes = 4,
+                         .operation = ImmediateLoad{.destination = Register::l1,
+                                                    .immediate = 0xabcd,
+                                                    .write = high}},
+            .bytes = {std::byte{0x5d}, std::byte{0xe1}, std::byte{0xcd}, std::byte{0xab}}},
+    Fixture{.expected = {.size_bytes = 4,
+                         .operation = ImmediateLoad{.destination = Register::m3,
+                                                    .immediate = 0xfe01,
+                                                    .write = high}},
+            .bytes = {std::byte{0x57}, std::byte{0xe1}, std::byte{0x01}, std::byte{0xfe}}},
+    Fixture{.expected = {.size_bytes = 4,
+                         .operation = ImmediateLoad{.destination = Register::b1,
+                                                    .immediate = 0x8080,
+                                                    .write = low}},
+            .bytes = {std::byte{0x19}, std::byte{0xe1}, std::byte{0x80}, std::byte{0x80}}},
+};
+
+bool rejects(std::span<const std::byte> bytes, DecodeError expected) {
+  const auto result = blackfin::decode(bytes);
+  return !result && result.error() == expected;
+}
+
+}
+
+int main() try {
+  for (std::size_t index = 0; index < cases.size(); ++index) {
+    const auto &fixture = cases[index];
+    const auto bytes = std::span(fixture.bytes).first(fixture.expected.size_bytes);
+    if (blackfin::decode(bytes) != fixture.expected ||
+        blackfin::decode(fixture.bytes) != fixture.expected) {
+      std::cerr << "Instruction fixture " << index << " did not decode as expected\n";
+      return EXIT_FAILURE;
+    }
+    for (std::size_t size = 0; size < bytes.size(); ++size) {
+      if (!rejects(bytes.first(size), DecodeError::truncated)) {
+        std::cerr << "Truncated instruction fixture " << index << " was accepted\n";
+        return EXIT_FAILURE;
+      }
+    }
+  }
+  constexpr std::array reserved{std::byte{0x60}, std::byte{0xe1}, std::byte{0}, std::byte{0}};
+  constexpr std::array add{std::byte{0x08}, std::byte{0x64}};
+  constexpr std::array rti{std::byte{0x11}, std::byte{0x00}};
+  if (!rejects(reserved, DecodeError::invalid_encoding) ||
+      !rejects(add, DecodeError::unsupported) || !rejects(rti, DecodeError::unsupported)) {
+    std::cerr << "Reserved or unsupported instruction did not report its expected error\n";
+    return EXIT_FAILURE;
+  }
+  return EXIT_SUCCESS;
+} catch (...) { return EXIT_FAILURE; }
