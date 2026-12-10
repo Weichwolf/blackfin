@@ -12,7 +12,7 @@ option(BLACKFIN_BUILD_TESTING "Build Blackfin instruction tests" ${PROJECT_IS_TO
 option(BLACKFIN_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-add_library(blackfin_core STATIC src/decode.cpp src/execution.cpp)
+add_library(blackfin_core STATIC src/decode.cpp src/execution.cpp src/runtime.cpp)
 add_library(blackfin::core ALIAS blackfin_core)
 set_target_properties(blackfin_core PROPERTIES EXPORT_NAME core CXX_EXTENSIONS OFF)
 target_compile_features(blackfin_core PUBLIC cxx_std_23)
@@ -43,12 +43,12 @@ install(EXPORT blackfinTargets NAMESPACE blackfin:: DESTINATION "${package_dir}"
 
 if(BLACKFIN_BUILD_TESTING)
   enable_testing()
-  foreach(suite IN ITEMS decode execution flow)
+  foreach(suite IN ITEMS decode execution flow events)
     add_executable(blackfin_${suite}_test test/isa/${suite}.cpp)
     set_target_properties(blackfin_${suite}_test PROPERTIES CXX_EXTENSIONS OFF)
     target_link_libraries(blackfin_${suite}_test PRIVATE blackfin::core)
     target_compile_options(blackfin_${suite}_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror)
     add_test(NAME isa.${suite} COMMAND blackfin_${suite}_test)
   endforeach()
-  set_tests_properties(isa.flow PROPERTIES TIMEOUT 10)
+  set_tests_properties(isa.flow isa.events PROPERTIES TIMEOUT 10)
 endif()

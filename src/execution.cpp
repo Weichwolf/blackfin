@@ -2,6 +2,7 @@
 #include "blackfin/execution.hpp"
 
 #include "blackfin/decode.hpp"
+#include "runtime.hpp"
 
 #include <bit>
 #include <cstddef>
@@ -33,19 +34,10 @@ namespace blackfin {
 namespace {
 
 constexpr auto low_mask = 0x0000ffffU;
+constexpr auto astat_mask = 0x030f316fU;
 constexpr auto entry_symbol = "blackfin_block";
-using Dispatch = std::uint32_t (*)(const Bus *, std::uint32_t, std::uint32_t, std::uint32_t);
-using NativeEntry = std::uint32_t (*)(std::uint32_t *, std::uint32_t *, const Bus *, Dispatch);
-
-std::uint32_t dispatch(const Bus *bus,
-                       std::uint32_t operation,
-                       std::uint32_t address,
-                       std::uint32_t value) noexcept {
-  return bus->access != nullptr &&
-                 bus->access(bus->context, static_cast<BusOperation>(operation), address, value)
-             ? 1U
-             : 0U;
-}
+using Dispatch = decltype(&Runtime::dispatch);
+using NativeEntry = std::uint32_t (*)(std::uint32_t *, std::uint32_t *, Runtime *, Dispatch);
 
 std::uint32_t sign_extend(std::uint16_t immediate) noexcept {
   return static_cast<std::uint32_t>(
@@ -66,12 +58,19 @@ private:
   llvm::Value *location(Register reg);
   llvm::Value *read(Register reg);
   void load(const ImmediateLoad &operation);
+  void logical(const LogicalImmediate &operation);
   void store(const Store &operation);
+  void store_at(llvm::Value *address, llvm::Value *value, StorePart part);
+  void push(const StackPush &operation);
+  void interrupt_control(const InterruptControl &operation);
   void setup_loop(std::uint32_t address, const LoopSetup &operation);
   llvm::Value *next_address(std::uint32_t address, std::uint32_t sequential);
   llvm::Value *branch_target(std::uint32_t address, const Branch &operation);
-  void effects(std::uint32_t address, const Instruction &decoded);
-  void bus_call(BusOperation operation, llvm::Value *address, llvm::Value *value);
+  bool effects(std::uint32_t address, const Instruction &decoded);
+  void runtime_call(RuntimeOperation operation,
+                    llvm::Value *address = nullptr,
+                    llvm::Value *value = nullptr);
+  llvm::BasicBlock *fault_block(llvm::Value *condition);
   void fail_if(llvm::Value *condition, Stop stop);
 
   llvm::IRBuilder<> builder_;
@@ -79,7 +78,7 @@ private:
   llvm::Function *function_;
   llvm::Value *registers_;
   llvm::Value *pc_;
-  llvm::Value *bus_;
+  llvm::Value *runtime_;
   llvm::Value *dispatch_;
   llvm::BasicBlock *resume_;
   llvm::BasicBlock *exit_;
@@ -97,7 +96,7 @@ Lowering::Lowering(llvm::Module &module) : builder_(module.getContext()) {
       llvm::Function::Create(entry_type, llvm::Function::ExternalLinkage, entry_symbol, module);
   registers_ = function_->getArg(0);
   pc_ = function_->getArg(1);
-  bus_ = function_->getArg(2);
+  runtime_ = function_->getArg(2);
   dispatch_ = function_->getArg(3);
   const auto new_block = [&module, this](const char *name) {
     return llvm::BasicBlock::Create(module.getContext(), name, function_);
@@ -146,38 +145,92 @@ void Lowering::load(const ImmediateLoad &operation) {
   builder_.CreateStore(result, destination);
 }
 
-void Lowering::fail_if(llvm::Value *condition, Stop stop) {
+void Lowering::logical(const LogicalImmediate &operation) {
+  auto *const operand = read(operation.destination);
+  const bool bit_set = operation.operation == LogicalOperation::set_bit;
+  auto *const result = bit_set ? builder_.CreateOr(operand, 1U << operation.immediate)
+                               : builder_.CreateShl(operand, operation.immediate);
+  constexpr auto zero_flag = 1U;
+  constexpr auto negative_flag = 2U;
+  constexpr auto overflow_flags = (1U << 24U) | (1U << 3U);
+  constexpr auto carry_flags = (1U << 12U) | (1U << 2U);
+  const auto cleared = zero_flag | negative_flag | overflow_flags | (bit_set ? carry_flags : 0U);
+  auto *const negative = builder_.CreateAnd(builder_.CreateLShr(result, 30U), negative_flag);
+  auto *const zero = builder_.CreateZExt(builder_.CreateIsNull(result), builder_.getInt32Ty());
+  auto *const saved = builder_.CreateAnd(read(Register::astat), ~cleared);
+  builder_.CreateStore(builder_.CreateOr(saved, builder_.CreateOr(negative, zero)),
+                       location(Register::astat));
+  builder_.CreateStore(result, location(operation.destination));
+}
+
+llvm::BasicBlock *Lowering::fault_block(llvm::Value *condition) {
   auto *const failure = llvm::BasicBlock::Create(builder_.getContext(), "fault", function_);
   auto *const continuation = llvm::BasicBlock::Create(builder_.getContext(), "continue", function_);
   builder_.CreateCondBr(condition, failure, continuation);
-  builder_.SetInsertPoint(failure);
-  builder_.CreateRet(builder_.getInt32(static_cast<std::uint32_t>(stop)));
   builder_.SetInsertPoint(continuation);
+  return failure;
 }
 
-void Lowering::bus_call(BusOperation operation, llvm::Value *address, llvm::Value *value) {
-  auto *const result = builder_.CreateCall(
-      dispatch_type_,
-      dispatch_,
-      {bus_, builder_.getInt32(static_cast<std::uint32_t>(operation)), address, value});
-  fail_if(builder_.CreateICmpEQ(result, builder_.getInt32(0)), Stop::bus_fault);
+void Lowering::fail_if(llvm::Value *condition, Stop stop) {
+  llvm::IRBuilder<> failure(fault_block(condition));
+  failure.CreateRet(failure.getInt32(static_cast<std::uint32_t>(stop)));
+}
+
+void Lowering::runtime_call(RuntimeOperation operation, llvm::Value *address, llvm::Value *value) {
+  auto *const result =
+      builder_.CreateCall(dispatch_type_,
+                          dispatch_,
+                          {runtime_,
+                           builder_.getInt32(static_cast<std::uint32_t>(operation)),
+                           address == nullptr ? builder_.getInt32(0) : address,
+                           value == nullptr ? builder_.getInt32(0) : value});
+  llvm::IRBuilder<> failure(fault_block(builder_.CreateIsNotNull(result)));
+  failure.CreateRet(result);
+}
+
+void Lowering::store_at(llvm::Value *address, llvm::Value *value, StorePart part) {
+  const bool word = part == StorePart::word;
+  const auto alignment_mask = word ? 3U : 1U;
+  fail_if(builder_.CreateICmpNE(builder_.CreateAnd(address, alignment_mask), builder_.getInt32(0)),
+          Stop::misaligned_store);
+  if (part == StorePart::high_half) { value = builder_.CreateLShr(value, 16U); }
+  if (!word) { value = builder_.CreateAnd(value, low_mask); }
+  runtime_call(
+      word ? RuntimeOperation::write_word : RuntimeOperation::write_halfword, address, value);
 }
 
 void Lowering::store(const Store &operation) {
   auto *const address = read(operation.address);
-  auto *value = read(operation.source);
   const bool word = operation.part == StorePart::word;
-  const auto alignment_mask = word ? 3U : 1U;
-  fail_if(builder_.CreateICmpNE(builder_.CreateAnd(address, alignment_mask), builder_.getInt32(0)),
-          Stop::misaligned_store);
-  if (operation.part == StorePart::high_half) { value = builder_.CreateLShr(value, 16U); }
-  if (!word) { value = builder_.CreateAnd(value, low_mask); }
-  bus_call(word ? BusOperation::write_word : BusOperation::write_halfword, address, value);
+  store_at(address, read(operation.source), operation.part);
   if (operation.update == PointerUpdate::none) { return; }
   const auto step = word ? 4U : 2U;
   const auto displacement = operation.update == PointerUpdate::increment ? step : 0U - step;
   builder_.CreateStore(builder_.CreateAdd(address, builder_.getInt32(displacement)),
                        location(operation.address));
+}
+
+void Lowering::push(const StackPush &operation) {
+  if (operation.source >= Register::usp) { runtime_call(RuntimeOperation::require_supervisor); }
+  auto *const destination = builder_.CreateSub(read(Register::sp), builder_.getInt32(4));
+  store_at(destination, read(operation.source), StorePart::word);
+  builder_.CreateStore(destination, location(Register::sp));
+  if (operation.source == Register::reti) { runtime_call(RuntimeOperation::unmask_after_push); }
+}
+
+void Lowering::interrupt_control(const InterruptControl &operation) {
+  auto *const operand = builder_.getInt32(operation.operand);
+  switch (operation.operation) {
+    case InterruptOperation::disable:
+      runtime_call(RuntimeOperation::disable_interrupts, operand);
+      break;
+    case InterruptOperation::enable:
+      runtime_call(RuntimeOperation::enable_interrupts,
+                   nullptr,
+                   read(static_cast<Register>(operation.operand)));
+      break;
+    case InterruptOperation::raise: runtime_call(RuntimeOperation::raise_interrupt, operand); break;
+  }
 }
 
 void Lowering::setup_loop(std::uint32_t address, const LoopSetup &operation) {
@@ -219,28 +272,49 @@ llvm::Value *Lowering::branch_target(std::uint32_t address, const Branch &operat
   return read(std::get<Register>(operation.target));
 }
 
-void Lowering::effects(std::uint32_t address, const Instruction &decoded) {
+bool Lowering::effects(std::uint32_t address, const Instruction &decoded) {
   const auto &operation = decoded.operation;
   if (const auto *immediate = std::get_if<ImmediateLoad>(&operation)) {
     load(*immediate);
   } else if (const auto *move = std::get_if<RegisterMove>(&operation)) {
+    if (move->source >= Register::usp || move->destination >= Register::usp) {
+      runtime_call(RuntimeOperation::require_supervisor);
+    }
     auto *value = read(move->source);
     if (move->destination == Register::lt0 || move->destination == Register::lt1) {
       value = builder_.CreateAnd(value, ~1U);
     }
+    if (move->destination == Register::astat) { value = builder_.CreateAnd(value, astat_mask); }
     builder_.CreateStore(value, location(move->destination));
+    return move->destination == Register::syscfg;
   } else if (const auto *add = std::get_if<PointerAdd>(&operation)) {
     auto *const displacement = builder_.getInt32(static_cast<std::uint32_t>(add->displacement));
     builder_.CreateStore(builder_.CreateAdd(read(add->destination), displacement),
                          location(add->destination));
   } else if (const auto *transfer = std::get_if<Store>(&operation)) {
     store(*transfer);
+    return true;
   } else if (const auto *loop = std::get_if<LoopSetup>(&operation)) {
     setup_loop(address, *loop);
-  } else if (const auto *control = std::get_if<Control>(&operation);
-             control != nullptr && *control == Control::core_sync) {
-    bus_call(BusOperation::core_sync, builder_.getInt32(0), builder_.getInt32(0));
+  } else if (const auto *logic = std::get_if<LogicalImmediate>(&operation)) {
+    logical(*logic);
+  } else if (const auto *stack = std::get_if<StackPush>(&operation)) {
+    push(*stack);
+    return true;
+  } else if (const auto *interrupt = std::get_if<InterruptControl>(&operation)) {
+    interrupt_control(*interrupt);
+    return true;
+  } else if (const auto *control = std::get_if<Control>(&operation)) {
+    if (*control == Control::core_sync) {
+      runtime_call(RuntimeOperation::core_sync);
+      return true;
+    }
+    if (*control == Control::return_interrupt) {
+      runtime_call(RuntimeOperation::return_interrupt);
+      return true;
+    }
   }
+  return false;
 }
 
 void Lowering::instruction(std::uint32_t address, const Instruction &decoded) {
@@ -256,25 +330,31 @@ void Lowering::instruction(std::uint32_t address, const Instruction &decoded) {
     target = branch_target(address, *branch);
   } else if (control != nullptr && *control == Control::return_subroutine) {
     target = read(Register::rets);
+  } else if (control != nullptr && *control == Control::return_interrupt) {
+    target = builder_.CreateAnd(read(Register::reti), ~1U);
   }
   if (target != nullptr) {
     fail_if(builder_.CreateICmpNE(builder_.CreateAnd(target, 1), builder_.getInt32(0)),
             Stop::misaligned_target);
   }
 
-  effects(address, decoded);
+  const bool check_interrupts = effects(address, decoded);
   auto *fallthrough = next_address(address, sequential);
   if (branch != nullptr && branch->link) {
     builder_.CreateStore(fallthrough, location(Register::rets));
   }
+  auto *next_pc = target == nullptr ? fallthrough : target;
+  builder_.CreateStore(next_pc, pc_);
+  if (check_interrupts) {
+    runtime_call(RuntimeOperation::service_interrupts);
+    next_pc = builder_.CreateLoad(builder_.getInt32Ty(), pc_);
+  }
   if (target != nullptr) {
-    builder_.CreateStore(target, pc_);
     builder_.CreateBr(resume_);
     return;
   }
-  builder_.CreateStore(fallthrough, pc_);
   builder_.CreateCondBr(
-      builder_.CreateICmpEQ(fallthrough, builder_.getInt32(sequential)), next_, resume_);
+      builder_.CreateICmpEQ(next_pc, builder_.getInt32(sequential)), next_, resume_);
 }
 
 void Lowering::finish() {
@@ -359,8 +439,11 @@ PreparedBlock::prepare(std::uint32_t address, std::span<const std::byte> bytes) 
 
 Stop PreparedBlock::run(State &state, const Bus &bus) const noexcept {
   if (!implementation_ || state.pc != implementation_->address) { return Stop::wrong_entry; }
+  const auto pending = service_interrupts(state);
+  if (pending != Stop::completed || state.pc != implementation_->address) { return pending; }
+  Runtime runtime{.state = state, .bus = bus};
   return static_cast<Stop>(
-      implementation_->entry(state.registers.data(), &state.pc, &bus, dispatch));
+      implementation_->entry(state.registers.data(), &state.pc, &runtime, &Runtime::dispatch));
 }
 
 }

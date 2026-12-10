@@ -49,9 +49,13 @@ enum class Register : std::uint8_t {
   lb0,
   lb1,
   rets,
+  astat,
+  usp,
+  syscfg,
+  reti,
 };
 
-enum class Control : std::uint8_t { nop, return_subroutine, core_sync };
+enum class Control : std::uint8_t { nop, return_subroutine, core_sync, return_interrupt };
 
 enum class ImmediateWrite : std::uint8_t {
   low_half = 0,
@@ -78,6 +82,29 @@ struct PointerAdd {
   Register destination;
   std::int32_t displacement;
   bool operator==(const PointerAdd &) const = default;
+};
+
+enum class LogicalOperation : std::uint8_t { set_bit, shift_left };
+
+struct LogicalImmediate {
+  Register destination;
+  LogicalOperation operation;
+  std::uint8_t immediate;
+  bool operator==(const LogicalImmediate &) const = default;
+};
+
+enum class InterruptOperation : std::uint8_t { disable, enable, raise };
+
+struct InterruptControl {
+  InterruptOperation operation;
+  // CLI/STI use a data register index. RAISE uses an event number.
+  std::uint8_t operand;
+  bool operator==(const InterruptControl &) const = default;
+};
+
+struct StackPush {
+  Register source;
+  bool operator==(const StackPush &) const = default;
 };
 
 enum class StorePart : std::uint8_t { word, low_half, high_half };
@@ -111,7 +138,16 @@ struct Branch {
 
 struct Instruction {
   std::size_t size_bytes;
-  std::variant<Control, ImmediateLoad, RegisterMove, PointerAdd, Store, LoopSetup, Branch>
+  std::variant<Control,
+               ImmediateLoad,
+               RegisterMove,
+               PointerAdd,
+               Store,
+               LoopSetup,
+               Branch,
+               LogicalImmediate,
+               InterruptControl,
+               StackPush>
       operation;
 
   bool operator==(const Instruction &) const = default;
