@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
-#include "decode.hpp"
+#include "blackfin/memory.hpp"
+
+#include "blackfin/core.hpp"
 #include "jit/llvm/prepare.hpp"
+#include "runtime.hpp"
 
 #include <array>
 #include <cstddef>
@@ -27,6 +30,23 @@ constexpr auto code = std::to_array<std::uint8_t>(
      0xf8, 0x67, 0x91, 0x5e, 0x02, 0x20, 0x00, 0x60, 0x24, 0x00, 0x20, 0x00, 0x00, 0x60});
 constexpr auto frames = std::to_array<std::uint8_t>(
     {0x00, 0xe8, 0x03, 0x00, 0xf4, 0x05, 0x06, 0x60, 0x04, 0x68, 0xb4, 0x05, 0x01, 0xe8, 0, 0});
+
+constexpr auto pointer_modified = std::to_array<std::uint8_t>({0x28,
+                                                               0x88,
+                                                               0x50,
+                                                               0x8c,
+                                                               0x88,
+                                                               0x82,
+                                                               0xc8,
+                                                               0x84,
+                                                               0x10,
+                                                               0x87,
+                                                               0x40,
+                                                               0x8f,
+                                                               0x90,
+                                                               0x81,
+                                                               0xc0,
+                                                               0x8b});
 
 struct Memory {
   std::array<std::uint8_t, 0x400> bytes{};
@@ -120,6 +140,57 @@ bool load_faults() {
          reg(state, Register::r1) == 0x10000;
 }
 
+bool pointer_modified_transfers() {
+  auto block = blackfin::PreparedBlock::prepare(entry, std::as_bytes(std::span(pointer_modified)));
+  if (!block) { return false; }
+  constexpr auto word = 0x12345678U;
+  constexpr auto source_halfwords = 0x1357fedcU;
+  constexpr auto sign_bit_halfword = 0xa155U;
+  constexpr auto low_input = 0x23690000U;
+  constexpr auto high_input = 0x1378U;
+  constexpr auto store_half_input = 0x80ab1177U;
+  constexpr auto alias_input = 0xcafebabeU;
+  Memory memory;
+  if (!memory.put(base + 10, 2, sign_bit_halfword) || !memory.put(base + 12, 4, source_halfwords)) {
+    return false;
+  }
+  State state{.registers = {.pc = entry}};
+  reg(state, Register::p0) = base + 1;
+  reg(state, Register::p1) = 0U - 2U;
+  reg(state, Register::p2) = 4;
+  reg(state, Register::p5) = 8;
+  reg(state, Register::r0) = word;
+  reg(state, Register::r1) = store_half_input;
+  reg(state, Register::r2) = low_input;
+  reg(state, Register::r3) = high_input;
+  reg(state, Register::r7) = alias_input;
+  if (block->run(state, memory.bus()) != Stop::misaligned_store || state.registers.pc != entry ||
+      reg(state, Register::p0) != base + 1) {
+    return false;
+  }
+
+  reg(state, Register::p0) = base;
+  if (block->run(state, memory.bus()) != Stop::completed ||
+      state.registers.pc != entry + pointer_modified.size() || memory.reads != 5) {
+    return false;
+  }
+  constexpr auto merged_low = 0x2369fedcU;
+  constexpr auto merged_high = 0xa1551378U;
+  constexpr auto signed_halfword = 0xfffffedcU;
+  constexpr auto stored_high = 0x80abU;
+  constexpr auto stored_low = 0xbabeU;
+  std::uint32_t first{};
+  std::uint32_t second{};
+  std::uint32_t last{};
+  return reg(state, Register::p0) == base + 16 && reg(state, Register::r2) == merged_low &&
+         reg(state, Register::r3) == merged_high && reg(state, Register::r4) == stored_high &&
+         reg(state, Register::r5) == signed_halfword &&
+         reg(state, Register::r6) == source_halfwords && reg(state, Register::astat) == 0 &&
+         Memory::read(&memory, MemoryWidth::word, base, first) && first == word &&
+         Memory::read(&memory, MemoryWidth::halfword, base + 8, second) && second == stored_high &&
+         Memory::read(&memory, MemoryWidth::halfword, base + 16, last) && last == stored_low;
+}
+
 bool stack_frames() {
   auto block = blackfin::PreparedBlock::prepare(entry, std::as_bytes(std::span(frames)));
   if (!block) { return false; }
@@ -146,7 +217,7 @@ bool stack_frames() {
 }
 
 int main() try {
-  if (!scalar_transfers() || !load_faults() || !stack_frames()) {
+  if (!scalar_transfers() || !load_faults() || !pointer_modified_transfers() || !stack_frames()) {
     std::cerr << "Incorrect memory transfer, scalar branch or stack-frame behavior\n";
     return EXIT_FAILURE;
   }
