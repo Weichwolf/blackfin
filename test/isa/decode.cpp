@@ -123,6 +123,8 @@ int main() try {
   // The IU MAC can write a full word, but the DSP32 standalone multiply cannot.
   constexpr std::array fullword_iu_multiply{
       std::byte{0x88}, std::byte{0xc3}, std::byte{0x0a}, std::byte{0x20}};
+  constexpr std::array reserved_vector_negate{
+      std::byte{0x0f}, std::byte{0xc4}, std::byte{0x49}, std::byte{0xc0}};
   constexpr std::array sti_reserved{std::byte{0x48}, std::byte{0x00}};
   constexpr std::array aliased_post_load{std::byte{0x40}, std::byte{0x90}};
   constexpr std::array signed_store{std::byte{0x40}, std::byte{0x96}};
@@ -134,6 +136,7 @@ int main() try {
       !rejects(truncated_integer_mac, DecodeError::truncated) ||
       !rejects(truncated_signed_mac, DecodeError::truncated) ||
       !rejects(fullword_iu_multiply, DecodeError::invalid_encoding) ||
+      !rejects(reserved_vector_negate, DecodeError::invalid_encoding) ||
       !rejects(sti_reserved, DecodeError::invalid_encoding) ||
       !rejects(aliased_post_load, DecodeError::invalid_encoding) ||
       !rejects(signed_store, DecodeError::invalid_encoding) ||
