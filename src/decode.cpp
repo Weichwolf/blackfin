@@ -170,16 +170,37 @@ std::expected<Instruction, DecodeError> decode_dsp_shift(std::uint16_t suffix) n
                                             .check_overflow = true}};
 }
 
+std::expected<Instruction, DecodeError> decode_dsp_half_shift(std::uint16_t suffix) noexcept {
+  const auto mode = suffix >> 14U;
+  if (mode == 3) { return std::unexpected(DecodeError::invalid_encoding); }
+  constexpr auto shift_amount_mask = 0x3fU;
+  constexpr auto shift_direction_bit = 0x20U;
+  constexpr auto destination_high_bit = 0x2000U;
+  constexpr auto source_high_bit = 0x1000U;
+  return Instruction{.size_bytes = word_bytes,
+                     .operation =
+                         HalfwordShift{.destination = data_register(suffix >> 9U),
+                                       .source = data_register(suffix),
+                                       .amount = signed_field((suffix >> 3U) & shift_amount_mask,
+                                                              shift_direction_bit),
+                                       .destination_high = (suffix & destination_high_bit) != 0,
+                                       .source_high = (suffix & source_high_bit) != 0,
+                                       .arithmetic = mode < 2,
+                                       .saturate = mode == 1}};
+}
+
 std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::byte> bytes,
                                                           std::uint16_t prefix) noexcept {
   constexpr auto arithmetic_mask = 0xffc0U;
   constexpr auto arithmetic_form = 0xc400U;
   constexpr auto immediate_shift_mask = 0xff9fU;
-  constexpr auto immediate_shift_form = 0xc682U;
+  constexpr auto immediate_word_shift = 0xc682U;
+  constexpr auto immediate_half_shift = 0xc680U;
   constexpr auto multi_nop = 0xc003U;
   const bool arithmetic = (prefix & arithmetic_mask) == arithmetic_form;
-  const bool shift = (prefix & immediate_shift_mask) == immediate_shift_form;
-  if (!arithmetic && !shift && prefix != multi_nop) {
+  const auto shift_form = prefix & immediate_shift_mask;
+  if (!arithmetic && shift_form != immediate_word_shift && shift_form != immediate_half_shift &&
+      prefix != multi_nop) {
     return std::unexpected(DecodeError::unsupported);
   }
   if (bytes.size() < word_bytes) { return std::unexpected(DecodeError::truncated); }
@@ -190,7 +211,8 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
     return decode_dsp_arithmetic(
         prefix & arithmetic_opcode_mask, (prefix & arithmetic_high_bit) != 0, suffix);
   }
-  if (shift) { return decode_dsp_shift(suffix); }
+  if (shift_form == immediate_word_shift) { return decode_dsp_shift(suffix); }
+  if (shift_form == immediate_half_shift) { return decode_dsp_half_shift(suffix); }
   constexpr auto nop_mask = 0xfe00U;
   constexpr auto nop_form = 0x1800U;
   if ((suffix & nop_mask) != nop_form) { return std::unexpected(DecodeError::unsupported); }

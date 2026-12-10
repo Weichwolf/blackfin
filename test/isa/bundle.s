@@ -7,3 +7,4 @@
   R7 = R6 +|- R5 (S) || R4 = [P1] || NOP;
   R2 = ROT R7 BY -3;
   CC = AZ;
+  R4.L = R3.H << 0 || [P0] = R4 || NOP;

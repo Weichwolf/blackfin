@@ -30,9 +30,9 @@ constexpr auto old_rotate_destination = 0x98765432U;
 
 // GNU as 2.42, -mcpu=bf531, from bundle.s. The final alignment NOP is omitted.
 constexpr auto code = std::to_array<std::uint8_t>(
-    {0x04, 0xcc, 0x0a, 0x00, 0x02, 0x92, 0x03, 0x9d, 0x82, 0xce, 0x08, 0xc8, 0x0c,
-     0x93, 0x0d, 0x9d, 0x03, 0xc8, 0x00, 0x18, 0x09, 0x93, 0x01, 0x9d, 0x00, 0xcc,
-     0x35, 0x6e, 0x0c, 0x91, 0x00, 0x00, 0x82, 0xc6, 0xef, 0xc5, 0x00, 0x03});
+    {0x04, 0xcc, 0x0a, 0x00, 0x02, 0x92, 0x03, 0x9d, 0x82, 0xce, 0x08, 0xc8, 0x0c, 0x93, 0x0d, 0x9d,
+     0x03, 0xc8, 0x00, 0x18, 0x09, 0x93, 0x01, 0x9d, 0x00, 0xcc, 0x35, 0x6e, 0x0c, 0x91, 0x00, 0x00,
+     0x82, 0xc6, 0xef, 0xc5, 0x00, 0x03, 0x80, 0xce, 0x03, 0x98, 0x04, 0x93, 0x00, 0x00});
 
 struct Access {
   bool write;
@@ -49,7 +49,8 @@ constexpr std::array expected_accesses{
     Access{.write = false, .address = i1, .value = second_dag_word},
     Access{.write = true, .address = p1, .value = addend},
     Access{.write = false, .address = i0, .value = first_dag_word},
-    Access{.write = false, .address = p1, .value = addend}};
+    Access{.write = false, .address = p1, .value = addend},
+    Access{.write = true, .address = p1, .value = addend}};
 
 struct Bus {
   std::size_t next{};
@@ -112,19 +113,20 @@ bool run_bundles(const blackfin::NativeImage &image) {
   const auto remaining = core.run(10);
   auto expected = initial_registers();
   constexpr auto rotated_packed_result = 0x30000000U;
-  constexpr auto final_status = 0x0300302fU;
+  constexpr auto shifted_r4 = 0x7fff1122U;
+  constexpr auto final_status = 0x02003024U;
   expected.pc += code.size();
   reg(expected, Register::r0) = 0x80000000U;
   reg(expected, Register::r1) = first_dag_word;
   reg(expected, Register::r2) = rotated_packed_result;
   reg(expected, Register::r3) = first_dag_word;
-  reg(expected, Register::r4) = addend;
+  reg(expected, Register::r4) = shifted_r4;
   reg(expected, Register::r5) = second_dag_word;
   reg(expected, Register::r7) = 0x80000000U;
   reg(expected, Register::p0) = p1;
   reg(expected, Register::astat) = final_status;
-  return remaining.execution == ExecutionState::transfer && remaining.progress.instructions == 5 &&
-         core.progress().instructions == 6 && bus.next == expected_accesses.size() &&
+  return remaining.execution == ExecutionState::transfer && remaining.progress.instructions == 6 &&
+         core.progress().instructions == 7 && bus.next == expected_accesses.size() &&
          core.registers() == expected;
 }
 
