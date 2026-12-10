@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include "blackfin/decode.hpp"
+#include "blackfin/execution.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <span>
+
+namespace {
+
+using blackfin::BusOperation;
+using blackfin::MemoryWidth;
+using blackfin::Register;
+using blackfin::State;
+using blackfin::Stop;
+
+constexpr std::uint32_t entry = 0x1000;
+constexpr std::uint32_t base = 0x8000;
+
+// GNU as 2.42, -mcpu=bf531, from memory.s.
+constexpr auto code = std::to_array<std::uint8_t>(
+    {0x40, 0x98, 0x01, 0x94, 0x42, 0xe5, 0xff, 0xff, 0x43, 0xa0, 0xe4, 0xb9, 0x01, 0xac,
+     0x09, 0x9b, 0x4a, 0xb4, 0x48, 0xbc, 0x10, 0x08, 0x06, 0x1c, 0x80, 0x0c, 0x04, 0x10,
+     0xf8, 0x67, 0x91, 0x5e, 0x02, 0x20, 0x00, 0x60, 0x24, 0x00, 0x20, 0x00, 0x00, 0x60});
+constexpr auto frames = std::to_array<std::uint8_t>(
+    {0x00, 0xe8, 0x03, 0x00, 0xf4, 0x05, 0x06, 0x60, 0x04, 0x68, 0xb4, 0x05, 0x01, 0xe8, 0, 0});
+
+struct Memory {
+  std::array<std::uint8_t, 0x400> bytes{};
+  unsigned reads{};
+  unsigned fences{};
+
+  bool put(std::uint32_t address, unsigned size, std::uint32_t value) noexcept {
+    const auto offset = address - base;
+    if (offset > bytes.size() - size) { return false; }
+    for (unsigned i = 0; i < size; ++i) {
+      bytes[offset + i] = static_cast<std::uint8_t>(value >> (8U * i));
+    }
+    return true;
+  }
+
+  static bool
+  write(void *context, BusOperation op, std::uint32_t address, std::uint32_t value) noexcept {
+    auto &memory = *static_cast<Memory *>(context);
+    switch (op) {
+      case BusOperation::write_word: return memory.put(address, 4, value);
+      case BusOperation::write_halfword: return memory.put(address, 2, value);
+      case BusOperation::write_byte: return memory.put(address, 1, value);
+      case BusOperation::system_sync: ++memory.fences; return true;
+      default: return false;
+    }
+  }
+
+  static bool
+  read(void *context, MemoryWidth width, std::uint32_t address, std::uint32_t &value) noexcept {
+    auto &memory = *static_cast<Memory *>(context);
+    ++memory.reads;
+    const auto size = static_cast<unsigned>(width);
+    const auto offset = address - base;
+    if (offset > memory.bytes.size() - size) { return false; }
+    value = 0;
+    for (unsigned i = 0; i < size; ++i) {
+      value |= static_cast<std::uint32_t>(memory.bytes[offset + i]) << (8U * i);
+    }
+    return true;
+  }
+
+  blackfin::Bus bus() noexcept { return {.context = this, .access = write, .read = read}; }
+};
+
+std::uint32_t &reg(State &state, Register name) noexcept {
+  return state.registers[static_cast<std::size_t>(name)];
+}
+
+bool scalar_transfers() {
+  auto block = blackfin::PreparedBlock::prepare(entry, std::as_bytes(std::span(code)));
+  if (!block) { return false; }
+  Memory memory;
+  const bool initialized = memory.put(0x8001, 1, 0x80) && memory.put(0x8002, 2, 0x80ab) &&
+                           memory.put(0x8004, 4, 0x8100) && memory.put(0x8008, 4, 0x12670035) &&
+                           memory.put(0x8010, 4, 0x31415926);
+  State state{.pc = entry};
+  reg(state, Register::p0) = 0x8001;
+  reg(state, Register::p2) = 3;
+  reg(state, Register::fp) = 0x8018;
+  if (!initialized || block->run(state, memory.bus()) != Stop::idle || state.pc != entry + 0x28 ||
+      memory.reads != 6 || memory.fences != 1) {
+    return false;
+  }
+  std::uint32_t byte{};
+  std::uint32_t halfword{};
+  std::uint32_t pointer{};
+  return Memory::read(&memory, MemoryWidth::byte, 0x8100, byte) && byte == 0xab &&
+         Memory::read(&memory, MemoryWidth::halfword, 0x8102, halfword) && halfword == 0x80ab &&
+         Memory::read(&memory, MemoryWidth::word, 0x8104, pointer) && pointer == 0x8004 &&
+         reg(state, Register::r0) == 0xffffff7f && reg(state, Register::r1) == 0x80ab &&
+         reg(state, Register::r2) == 0xffff80ab && reg(state, Register::r3) == 0x12670035 &&
+         reg(state, Register::r4) == 0x31415926 && reg(state, Register::p2) == 0x810c &&
+         reg(state, Register::astat) == 0x1026;
+}
+
+bool load_faults() {
+  const auto instruction = std::as_bytes(std::span(code)).subspan(2, 2);
+  auto block = blackfin::PreparedBlock::prepare(entry, instruction);
+  if (!block) { return false; }
+  Memory memory;
+  State state{.pc = entry};
+  reg(state, Register::p0) = base + 1;
+  reg(state, Register::r1) = 0x10000;
+  if (block->run(state, memory.bus()) != Stop::misaligned_load || memory.reads != 0 ||
+      state.pc != entry || reg(state, Register::p0) != base + 1) {
+    return false;
+  }
+  reg(state, Register::p0) = entry;
+  return block->run(state, memory.bus()) == Stop::bus_fault && memory.reads == 1 &&
+         state.pc == entry && reg(state, Register::p0) == entry &&
+         reg(state, Register::r1) == 0x10000;
+}
+
+bool stack_frames() {
+  auto block = blackfin::PreparedBlock::prepare(entry, std::as_bytes(std::span(frames)));
+  if (!block) { return false; }
+  State state{.pc = entry};
+  Memory memory;
+  constexpr auto stack = 0x8280U;
+  constexpr auto saved_frame = 0x8290U;
+  constexpr auto saved_return = 0x2000U;
+  reg(state, Register::sp) = stack;
+  reg(state, Register::fp) = saved_frame;
+  reg(state, Register::rets) = saved_return;
+  reg(state, Register::r6) = 0x1020;
+  reg(state, Register::r7) = 0x3040;
+  reg(state, Register::p4) = 0x8090;
+  reg(state, Register::p5) = 0x8094;
+  return block->run(state, memory.bus()) == Stop::completed && state.pc == entry + frames.size() &&
+         memory.reads == 6 && reg(state, Register::sp) == stack &&
+         reg(state, Register::fp) == saved_frame && reg(state, Register::rets) == saved_return &&
+         reg(state, Register::r6) == 0x1020 && reg(state, Register::r7) == 0x3040 &&
+         reg(state, Register::p4) == 0x8090 && reg(state, Register::p5) == 0x8094;
+}
+
+}
+
+int main() try {
+  if (!scalar_transfers() || !load_faults() || !stack_frames()) {
+    std::cerr << "Incorrect memory transfer, scalar branch or stack-frame behavior\n";
+    return EXIT_FAILURE;
+  }
+  return EXIT_SUCCESS;
+} catch (...) { return EXIT_FAILURE; }

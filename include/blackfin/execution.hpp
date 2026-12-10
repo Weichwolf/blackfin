@@ -36,11 +36,19 @@ struct State {
   CoreEvents events{};
 };
 
-enum class BusOperation : std::uint8_t { write_halfword, write_word, core_sync };
+enum class BusOperation : std::uint8_t {
+  write_halfword,
+  write_word,
+  core_sync,
+  write_byte,
+  system_sync
+};
 
 struct Bus {
   void *context{};
   bool (*access)(void *, BusOperation, std::uint32_t address, std::uint32_t value) noexcept {};
+  // Provide the requested little-endian value in the low bits and return true on success.
+  bool (*read)(void *, MemoryWidth, std::uint32_t address, std::uint32_t &value) noexcept {};
 };
 
 enum class Stop : std::uint8_t {
@@ -50,6 +58,8 @@ enum class Stop : std::uint8_t {
   bus_fault,
   misaligned_target,
   illegal_supervisor_resource,
+  misaligned_load,
+  idle,
 };
 
 struct PreparationError {
@@ -70,7 +80,8 @@ public:
   prepare(std::uint32_t address, std::span<const std::byte> bytes);
 
   // On a fault, PC identifies the instruction and the caller may
-  // inspect the architectural effects of the preceding instructions.
+  // inspect the architectural effects of the preceding instructions. On IDLE,
+  // PC is the continuation. The consumer resumes it after a modeled wakeup.
   [[nodiscard]] Stop run(State &state, const Bus &bus = {}) const noexcept;
 
 private:

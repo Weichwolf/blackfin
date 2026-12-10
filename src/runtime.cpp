@@ -56,18 +56,25 @@ Stop return_from_interrupt(State &state) noexcept {
   return Stop::completed;
 }
 
+bool vector_address(std::uint32_t address) noexcept {
+  return address - evt_base < 16U * sizeof(std::uint32_t);
+}
+
+bool event_address(std::uint32_t address) noexcept {
+  return vector_address(address) ||
+         (address >= evt_override && address < ilat + sizeof(std::uint32_t));
+}
+
 Stop bus_write(Runtime &runtime,
                BusOperation operation,
                std::uint32_t address,
                std::uint32_t value) noexcept {
   auto &events = runtime.state.events;
-  const auto vector_offset = address - evt_base;
-  const bool vector_access = vector_offset < events.vectors.size() * sizeof(std::uint32_t);
-  if (vector_access || (address >= evt_override && address < ilat + sizeof(std::uint32_t))) {
+  if (event_address(address)) {
     if (!supervisor(runtime.state)) { return Stop::illegal_supervisor_resource; }
     if (operation != BusOperation::write_word) { return Stop::bus_fault; }
-    if (vector_access) {
-      events.vectors[vector_offset / sizeof(std::uint32_t)] = value;
+    if (vector_address(address)) {
+      events.vectors[(address - evt_base) / sizeof(std::uint32_t)] = value;
     } else {
       switch (address) {
         case evt_override: events.override_to_reset = value & override_bits; break;
@@ -86,19 +93,55 @@ Stop bus_write(Runtime &runtime,
   return Stop::completed;
 }
 
+Stop bus_read(Runtime &runtime,
+              MemoryWidth width,
+              std::uint32_t address,
+              std::uint32_t &value) noexcept {
+  if (event_address(address)) {
+    if (!supervisor(runtime.state)) { return Stop::illegal_supervisor_resource; }
+    if (width != MemoryWidth::word) { return Stop::bus_fault; }
+    const auto &events = runtime.state.events;
+    if (vector_address(address)) {
+      value = events.vectors[(address - evt_base) / sizeof(std::uint32_t)];
+    } else {
+      switch (address) {
+        case evt_override: value = events.override_to_reset; break;
+        case imask: value = events.mask; break;
+        case ipend: value = events.active; break;
+        case ilat: value = events.latched; break;
+        default: return Stop::bus_fault;
+      }
+    }
+    return Stop::completed;
+  }
+  const auto &bus = runtime.bus;
+  if (bus.read == nullptr || !bus.read(bus.context, width, address, value)) {
+    return Stop::bus_fault;
+  }
+  return Stop::completed;
+}
+
 Stop apply(Runtime &runtime,
            RuntimeOperation operation,
            std::uint32_t address,
-           std::uint32_t value) noexcept {
+           std::uint32_t &value) noexcept {
   auto &state = runtime.state;
   auto &events = state.events;
   switch (operation) {
+    case RuntimeOperation::write_byte:
+      return bus_write(runtime, BusOperation::write_byte, address, value);
     case RuntimeOperation::write_halfword:
       return bus_write(runtime, BusOperation::write_halfword, address, value);
     case RuntimeOperation::write_word:
       return bus_write(runtime, BusOperation::write_word, address, value);
     case RuntimeOperation::core_sync:
       return bus_write(runtime, BusOperation::core_sync, address, value);
+    case RuntimeOperation::system_sync:
+      return bus_write(runtime, BusOperation::system_sync, address, value);
+    case RuntimeOperation::read_byte: return bus_read(runtime, MemoryWidth::byte, address, value);
+    case RuntimeOperation::read_halfword:
+      return bus_read(runtime, MemoryWidth::halfword, address, value);
+    case RuntimeOperation::read_word: return bus_read(runtime, MemoryWidth::word, address, value);
     case RuntimeOperation::service_interrupts: return service_interrupts(state);
     default: break;
   }
@@ -146,13 +189,14 @@ Stop service_interrupts(State &state) noexcept {
   return Stop::completed;
 }
 
-std::uint32_t Runtime::dispatch(void *context,
+std::uint64_t Runtime::dispatch(void *context,
                                 std::uint32_t operation,
                                 std::uint32_t address,
                                 std::uint32_t value) noexcept {
   auto &runtime = *static_cast<Runtime *>(context);
-  return static_cast<std::uint32_t>(
-      apply(runtime, static_cast<RuntimeOperation>(operation), address, value));
+  const auto status = apply(runtime, static_cast<RuntimeOperation>(operation), address, value);
+  constexpr auto value_shift = 32U;
+  return (static_cast<std::uint64_t>(value) << value_shift) | static_cast<std::uint32_t>(status);
 }
 
 }

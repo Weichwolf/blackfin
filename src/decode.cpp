@@ -2,11 +2,13 @@
 #include "blackfin/decode.hpp"
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <optional>
 #include <span>
+#include <variant>
 
 namespace blackfin {
 namespace {
@@ -90,6 +92,46 @@ Instruction decode_long_branch(std::uint16_t prefix, std::uint16_t suffix) noexc
                      .operation = Branch{.target = words * 2, .link = (prefix & link_bit) != 0}};
 }
 
+constexpr std::array memory_widths{MemoryWidth::word, MemoryWidth::halfword, MemoryWidth::byte};
+
+std::int32_t signed_field(unsigned bits, unsigned sign_bit) noexcept {
+  return static_cast<std::int32_t>(bits ^ sign_bit) - static_cast<std::int32_t>(sign_bit);
+}
+
+Instruction memory_transfer(Load load, bool write, std::size_t size) noexcept {
+  if (!write) { return Instruction{.size_bytes = size, .operation = load}; }
+  constexpr std::array parts{StorePart::low_byte, StorePart::low_half, StorePart::word};
+  const auto index = load.width == MemoryWidth::word ? 2U : static_cast<unsigned>(load.width) - 1U;
+  return Instruction{.size_bytes = size,
+                     .operation = Store{.address = load.address,
+                                        .source = load.destination,
+                                        .part = parts[index],
+                                        .update = load.update,
+                                        .displacement = load.displacement}};
+}
+
+std::expected<Instruction, DecodeError> decode_indexed_memory(std::uint32_t encoding) noexcept {
+  const auto prefix = encoding >> 16U;
+  const auto suffix = static_cast<std::uint16_t>(encoding);
+  const auto size = (prefix >> 6U) & 3U;
+  const bool write = (prefix & 0x0200U) != 0;
+  const bool alternate = (prefix & 0x0100U) != 0;
+  if (size >= memory_widths.size() || (size != 0 && write && alternate)) {
+    return std::unexpected(DecodeError::invalid_encoding);
+  }
+  const auto width = memory_widths[size];
+  const auto bank = size == 0 && alternate ? Register::p0 : Register::r0;
+  const auto offset = static_cast<std::int32_t>(std::bit_cast<std::int16_t>(suffix));
+  return memory_transfer(
+      Load{.address = bank_register(Register::p0, (prefix >> 3U) & data_register_mask),
+           .destination = bank_register(bank, prefix & data_register_mask),
+           .width = width,
+           .sign_extend = size != 0 && alternate,
+           .displacement = offset * static_cast<std::int32_t>(width)},
+      write,
+      word_bytes);
+}
+
 std::expected<Instruction, DecodeError> decode_extended(std::span<const std::byte> bytes,
                                                         std::uint16_t prefix) noexcept {
   constexpr auto loop_mask = 0xff80U;
@@ -98,15 +140,32 @@ std::expected<Instruction, DecodeError> decode_extended(std::span<const std::byt
   constexpr auto long_branch = 0xe200U;
   constexpr auto long_load_mask = 0xff00U;
   constexpr auto long_load = 0xe100U;
+  constexpr auto indexed_memory_mask = 0xfc00U;
+  constexpr auto indexed_memory = 0xe400U;
+  constexpr auto stack_frame_mask = 0xfffeU;
+  constexpr auto stack_frame = 0xe800U;
+  const bool is_indexed = (prefix & indexed_memory_mask) == indexed_memory;
+  const bool is_frame = (prefix & stack_frame_mask) == stack_frame;
   const bool is_loop = (prefix & loop_mask) == loop_setup;
   const bool is_branch = (prefix & long_branch_mask) == long_branch;
-  if (!is_loop && !is_branch && (prefix & long_load_mask) != long_load) {
+  if (!is_loop && !is_branch && !is_indexed && !is_frame &&
+      (prefix & long_load_mask) != long_load) {
     return std::unexpected(DecodeError::unsupported);
   }
   if (bytes.size() < word_bytes) { return std::unexpected(DecodeError::truncated); }
   const auto suffix = read_halfword(bytes.subspan<halfword_bytes, halfword_bytes>());
   if (is_loop) { return decode_loop_setup(prefix, suffix); }
   if (is_branch) { return decode_long_branch(prefix, suffix); }
+  if (is_indexed) {
+    return decode_indexed_memory((static_cast<std::uint32_t>(prefix) << 16U) | suffix);
+  }
+  if (is_frame) {
+    const bool link = (prefix & 1U) == 0;
+    if (!link && suffix != 0) { return std::unexpected(DecodeError::invalid_encoding); }
+    return Instruction{
+        .size_bytes = word_bytes,
+        .operation = StackFrame{.size = static_cast<std::uint32_t>(suffix) * 4U, .link = link}};
+  }
 
   constexpr auto register_mask = 0x001fU;
   constexpr auto mode_mask = 0x0007U;
@@ -124,28 +183,113 @@ std::expected<Instruction, DecodeError> decode_extended(std::span<const std::byt
   return std::unexpected(DecodeError::invalid_encoding);
 }
 
-std::expected<Instruction, DecodeError> decode_pointer_word_store(std::uint16_t prefix) noexcept {
+std::expected<Instruction, DecodeError> decode_pointer_memory(std::uint16_t prefix) noexcept {
+  const auto size = (prefix >> 10U) & 3U;
   const auto update = (prefix >> 7U) & 3U;
-  if (update == 3U) { return std::unexpected(DecodeError::invalid_encoding); }
+  const bool alternate = (prefix & 0x0040U) != 0;
+  const bool write = (prefix & 0x0200U) != 0;
+  if (size >= memory_widths.size() || update == 3U || (size != 0 && write && alternate)) {
+    return std::unexpected(DecodeError::invalid_encoding);
+  }
   constexpr std::array updates{
       PointerUpdate::increment, PointerUpdate::decrement, PointerUpdate::none};
-  constexpr auto pointer_source = 0x40U;
-  const auto source_bank = (prefix & pointer_source) == 0 ? Register::r0 : Register::p0;
+  const auto pointer = (prefix >> 3U) & data_register_mask;
+  const auto data = prefix & data_register_mask;
+  const auto bank = size == 0 && alternate ? Register::p0 : Register::r0;
+  if (!write && bank == Register::p0 && pointer == data && updates[update] != PointerUpdate::none) {
+    return std::unexpected(DecodeError::invalid_encoding);
+  }
+  return memory_transfer(Load{.address = bank_register(Register::p0, pointer),
+                              .destination = bank_register(bank, data),
+                              .width = memory_widths[size],
+                              .sign_extend = size != 0 && alternate,
+                              .update = updates[update]},
+                         write,
+                         halfword_bytes);
+}
+
+std::expected<Instruction, DecodeError> decode_offset_memory(std::uint16_t prefix) noexcept {
+  constexpr auto frame_form = 0xb800U;
+  constexpr auto frame_mask = 0xfc00U;
+  constexpr auto frame_offset_mask = 0x1fU;
+  const auto data = prefix & data_register_mask;
+  if ((prefix & frame_mask) == frame_form) {
+    constexpr auto slots = 32;
+    const auto offset = static_cast<std::int32_t>((prefix >> 4U) & frame_offset_mask) - slots;
+    const auto bank = (prefix & 8U) == 0 ? Register::r0 : Register::p0;
+    return memory_transfer(Load{.address = Register::fp,
+                                .destination = bank_register(bank, data),
+                                .width = MemoryWidth::word,
+                                .displacement = offset * 4},
+                           (prefix & 0x0200U) != 0,
+                           halfword_bytes);
+  }
+  const auto operation = (prefix >> 10U) & 3U;
+  const bool write = (prefix & 0x1000U) != 0;
+  const bool sign = operation == 2;
+  if (sign && write) { return std::unexpected(DecodeError::invalid_encoding); }
+  constexpr std::array widths{
+      MemoryWidth::word, MemoryWidth::halfword, MemoryWidth::halfword, MemoryWidth::word};
+  const auto width = widths[operation];
+  const auto bank = operation == 3 ? Register::p0 : Register::r0;
+  const auto offset = static_cast<std::int32_t>((prefix >> 6U) & 0xfU);
+  return memory_transfer(
+      Load{.address = bank_register(Register::p0, (prefix >> 3U) & data_register_mask),
+           .destination = bank_register(bank, data),
+           .width = width,
+           .sign_extend = sign,
+           .displacement = offset * static_cast<std::int32_t>(width)},
+      write,
+      halfword_bytes);
+}
+
+std::expected<Instruction, DecodeError> decode_compare(std::uint16_t prefix) noexcept {
+  constexpr auto last_scalar_comparison = static_cast<unsigned>(Comparison::unsigned_at_most);
+  const auto operation = (prefix >> 7U) & data_register_mask;
+  if (operation > last_scalar_comparison) { return std::unexpected(DecodeError::unsupported); }
+  const auto bank = (prefix & 0x0040U) == 0 ? Register::r0 : Register::p0;
+  const auto left = bank_register(bank, prefix & data_register_mask);
+  const auto operand = (prefix >> 3U) & data_register_mask;
+  std::variant<Register, std::int32_t> right = bank_register(bank, operand);
+  if ((prefix & 0x0400U) != 0) {
+    const auto value = static_cast<std::int32_t>(operand);
+    right = operation < static_cast<unsigned>(Comparison::unsigned_less) ? signed_field(operand, 4)
+                                                                         : value;
+  }
   return Instruction{
       .size_bytes = halfword_bytes,
       .operation =
-          Store{.address = bank_register(Register::p0, (prefix >> 3U) & data_register_mask),
-                .source = bank_register(source_bank, prefix & data_register_mask),
-                .part = StorePart::word,
-                .update = updates[update]}};
+          Compare{.left = left, .right = right, .operation = static_cast<Comparison>(operation)}};
+}
+
+std::expected<Instruction, DecodeError> decode_stack_registers(std::uint16_t prefix) noexcept {
+  constexpr auto data_enable = 0x0100U;
+  constexpr auto pointer_enable = 0x0080U;
+  const bool data = (prefix & data_enable) != 0;
+  const bool pointers = (prefix & pointer_enable) != 0;
+  const auto first_data = static_cast<std::uint8_t>((prefix >> 3U) & data_register_mask);
+  const auto first_pointer = static_cast<std::uint8_t>(prefix & data_register_mask);
+  if ((!data && !pointers) || (!data && first_data != 0) || (!pointers && first_pointer != 0) ||
+      first_pointer > 5) {
+    return std::unexpected(DecodeError::invalid_encoding);
+  }
+  return Instruction{.size_bytes = halfword_bytes,
+                     .operation =
+                         StackRegisters{.first_data = data ? first_data : std::uint8_t{8},
+                                        .first_pointer = pointers ? first_pointer : std::uint8_t{6},
+                                        .push = (prefix & 0x0040U) != 0}};
 }
 
 std::expected<Instruction, DecodeError> decode_control(std::uint16_t prefix) noexcept {
   constexpr auto nop = 0x0000U;
   constexpr auto rts = 0x0010U;
   constexpr auto rti = 0x0011U;
+  constexpr auto idle = 0x0020U;
   constexpr auto csync = 0x0023U;
+  constexpr auto ssync = 0x0024U;
   switch (prefix) {
+    case idle: return Instruction{.size_bytes = halfword_bytes, .operation = Control::idle};
+    case ssync: return Instruction{.size_bytes = halfword_bytes, .operation = Control::system_sync};
     case nop: return Instruction{.size_bytes = halfword_bytes, .operation = Control::nop};
     case rts:
       return Instruction{.size_bytes = halfword_bytes, .operation = Control::return_subroutine};
@@ -185,6 +329,78 @@ std::expected<Instruction, DecodeError> decode_control(std::uint16_t prefix) noe
         .operation = Branch{.target = bank_register(Register::p0, prefix & data_register_mask),
                             .link = indirect == indirect_call}};
   }
+  return std::unexpected(DecodeError::unsupported);
+}
+
+std::expected<Instruction, DecodeError> decode_scalar(std::uint16_t prefix) noexcept {
+  constexpr auto compare_mask = 0xf800U;
+  constexpr auto scalar_compare = 0x0800U;
+  constexpr auto stack_registers = 0x0400U;
+  constexpr auto stack_register_mask = 0xfe00U;
+  if ((prefix & compare_mask) == scalar_compare) { return decode_compare(prefix); }
+  if ((prefix & stack_register_mask) == stack_registers) { return decode_stack_registers(prefix); }
+
+  constexpr auto branch_mask = 0xf000U;
+  constexpr auto conditional_branch = 0x1000U;
+  constexpr auto short_jump = 0x2000U;
+  if ((prefix & branch_mask) == conditional_branch) {
+    constexpr auto displacement_mask = 0x03ffU;
+    return Instruction{.size_bytes = halfword_bytes,
+                       .operation = ConditionalBranch{
+                           .displacement = signed_field(prefix & displacement_mask, 0x0200U) * 2,
+                           .when_set = (prefix & 0x0800U) != 0,
+                           .predict_taken = (prefix & 0x0400U) != 0}};
+  }
+  if ((prefix & branch_mask) == short_jump) {
+    constexpr auto displacement_mask = 0x0fffU;
+    return Instruction{
+        .size_bytes = halfword_bytes,
+        .operation =
+            Branch{.target = signed_field(prefix & displacement_mask, 0x0800U) * 2, .link = false}};
+  }
+  constexpr auto first_pointer_sum = 0x5a00U;
+  constexpr auto pointer_sum_mask = 0xf000U;
+  constexpr auto compute_three_operands = 0x5000U;
+  if ((prefix & pointer_sum_mask) == compute_three_operands && prefix >= first_pointer_sum) {
+    const auto shift = static_cast<std::uint8_t>((prefix - first_pointer_sum) >> 9U);
+    return Instruction{
+        .size_bytes = halfword_bytes,
+        .operation = PointerSum{
+            .destination = bank_register(Register::p0, (prefix >> 6U) & data_register_mask),
+            .left = bank_register(Register::p0, prefix & data_register_mask),
+            .right = bank_register(Register::p0, (prefix >> 3U) & data_register_mask),
+            .shift = shift}};
+  }
+  constexpr auto short_load_mask = 0xf400U;
+  constexpr auto short_load = 0x6000U;
+  constexpr auto add_mask = 0xf400U;
+  constexpr auto add_form = 0x6400U;
+  if ((prefix & short_load_mask) == short_load || (prefix & add_mask) == add_form) {
+    constexpr auto pointer_form = 0x0800U;
+    constexpr auto immediate_mask = 0x007fU;
+    constexpr auto immediate_sign = 0x0040U;
+    const auto bank = (prefix & pointer_form) != 0 ? Register::p0 : Register::r0;
+    const auto destination = bank_register(bank, prefix & data_register_mask);
+    const auto immediate = (prefix >> 3U) & immediate_mask;
+    if ((prefix & add_mask) == add_form) {
+      const auto displacement = static_cast<std::int32_t>(immediate ^ immediate_sign) -
+                                static_cast<std::int32_t>(immediate_sign);
+      if (bank == Register::p0) {
+        return Instruction{
+            .size_bytes = halfword_bytes,
+            .operation = PointerAdd{.destination = destination, .displacement = displacement}};
+      }
+      return Instruction{.size_bytes = halfword_bytes,
+                         .operation =
+                             DataAdd{.destination = destination, .immediate = displacement}};
+    }
+    const auto extended = static_cast<std::uint16_t>((immediate ^ immediate_sign) - immediate_sign);
+    return Instruction{.size_bytes = halfword_bytes,
+                       .operation = ImmediateLoad{.destination = destination,
+                                                  .immediate = extended,
+                                                  .write = ImmediateWrite::sign_extended}};
+  }
+
   return std::unexpected(DecodeError::unsupported);
 }
 
@@ -251,35 +467,13 @@ std::expected<Instruction, DecodeError> decode(std::span<const std::byte> bytes)
                                  .source = bank_register(Register::r0, prefix & data_register_mask),
                                  .part = StorePart::word}};
   }
-  constexpr auto pointer_word_store_mask = 0xfe00U;
-  constexpr auto pointer_word_store = 0x9200U;
-  if ((prefix & pointer_word_store_mask) == pointer_word_store) {
-    return decode_pointer_word_store(prefix);
-  }
-
-  constexpr auto short_load_mask = 0xf400U;
-  constexpr auto short_load = 0x6000U;
-  constexpr auto pointer_add_mask = 0xfc00U;
-  constexpr auto pointer_add = 0x6c00U;
-  if ((prefix & short_load_mask) == short_load || (prefix & pointer_add_mask) == pointer_add) {
-    constexpr auto pointer_form = 0x0800U;
-    constexpr auto immediate_mask = 0x007fU;
-    constexpr auto immediate_sign = 0x0040U;
-    const auto bank = (prefix & pointer_form) != 0 ? Register::p0 : Register::r0;
-    const auto destination = bank_register(bank, prefix & data_register_mask);
-    const auto immediate = (prefix >> 3U) & immediate_mask;
-    if ((prefix & pointer_add_mask) == pointer_add) {
-      const auto displacement = static_cast<std::int32_t>(immediate ^ immediate_sign) -
-                                static_cast<std::int32_t>(immediate_sign);
-      return Instruction{.size_bytes = halfword_bytes,
-                         .operation =
-                             PointerAdd{.destination = destination, .displacement = displacement}};
-    }
-    const auto extended = static_cast<std::uint16_t>((immediate ^ immediate_sign) - immediate_sign);
-    return Instruction{.size_bytes = halfword_bytes,
-                       .operation = ImmediateLoad{.destination = destination,
-                                                  .immediate = extended,
-                                                  .write = ImmediateWrite::sign_extended}};
+  constexpr auto pointer_memory = 0x9000U;
+  constexpr auto dag_memory = 0x9c00U;
+  if (prefix >= pointer_memory && prefix < dag_memory) { return decode_pointer_memory(prefix); }
+  if ((prefix >> 13U) == 5U) { return decode_offset_memory(prefix); }
+  if (const auto scalar = decode_scalar(prefix);
+      scalar || scalar.error() != DecodeError::unsupported) {
+    return scalar;
   }
 
   return decode_extended(bytes, prefix);

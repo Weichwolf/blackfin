@@ -115,11 +115,17 @@ int main() try {
     }
   }
   constexpr std::array reserved{std::byte{0x60}, std::byte{0xe1}, std::byte{0}, std::byte{0}};
-  constexpr std::array add{std::byte{0x08}, std::byte{0x64}};
+  constexpr std::array unsupported{std::byte{0x00}, std::byte{0xc0}};
   constexpr std::array sti_reserved{std::byte{0x48}, std::byte{0x00}};
+  constexpr std::array aliased_post_load{std::byte{0x40}, std::byte{0x90}};
+  constexpr std::array signed_store{std::byte{0x40}, std::byte{0x96}};
+  constexpr std::array truncated_indexed_load{std::byte{0x42}, std::byte{0xe5}};
   if (!rejects(reserved, DecodeError::invalid_encoding) ||
-      !rejects(add, DecodeError::unsupported) ||
-      !rejects(sti_reserved, DecodeError::invalid_encoding)) {
+      !rejects(unsupported, DecodeError::unsupported) ||
+      !rejects(sti_reserved, DecodeError::invalid_encoding) ||
+      !rejects(aliased_post_load, DecodeError::invalid_encoding) ||
+      !rejects(signed_store, DecodeError::invalid_encoding) ||
+      !rejects(truncated_indexed_load, DecodeError::truncated)) {
     std::cerr << "Reserved or unsupported instruction did not report its expected error\n";
     return EXIT_FAILURE;
   }
