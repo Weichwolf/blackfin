@@ -4,9 +4,11 @@
 #include "blackfin/core.hpp"
 #include "blackfin/memory.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <span>
 #include <variant>
 
@@ -72,6 +74,7 @@ struct DataBinary {
   Register left;
   Register right;
   BinaryOperation operation;
+  bool saturate{};
   bool operator==(const DataBinary &) const = default;
 };
 
@@ -117,6 +120,33 @@ struct HalfwordArithmetic {
   bool subtract;
   bool saturate;
   bool operator==(const HalfwordArithmetic &) const = default;
+};
+
+struct PackedArithmetic {
+  Register destination;
+  Register left;
+  Register right;
+  bool subtract_high;
+  bool subtract_low;
+  bool saturate;
+  bool cross;
+  bool operator==(const PackedArithmetic &) const = default;
+};
+
+struct Rotate {
+  Register destination;
+  Register source;
+  std::int32_t amount;
+  bool operator==(const Rotate &) const = default;
+};
+
+enum class FlagOperation : std::uint8_t { copy, or_bit, and_bit, xor_bit };
+
+struct StatusBit {
+  std::uint8_t index;
+  FlagOperation operation;
+  bool write_status;
+  bool operator==(const StatusBit &) const = default;
 };
 
 struct DataShift {
@@ -197,6 +227,8 @@ struct Load {
   bool operator==(const Load &) const = default;
 };
 
+using MemorySlot = std::variant<std::monostate, Load, Store>;
+
 enum class Comparison : std::uint8_t {
   equal,
   signed_less,
@@ -249,6 +281,9 @@ struct Instruction {
                DataUnary,
                PointerCompute,
                HalfwordArithmetic,
+               PackedArithmetic,
+               Rotate,
+               StatusBit,
                DataShift,
                Store,
                Load,
@@ -262,6 +297,7 @@ struct Instruction {
                StackRegisters,
                StackFrame>
       operation;
+  std::optional<std::array<MemorySlot, 2>> memory_slots = std::nullopt;
 
   bool operator==(const Instruction &) const = default;
 };

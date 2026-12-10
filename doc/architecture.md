@@ -41,6 +41,11 @@ scalar read leaves its destination and post-update pointer unchanged. A failed
 access or alignment fault leaves the PC at the faulting instruction. `CSYNC`
 and `SSYNC` invoke the synchronization callback when present.
 
+A supported 8-byte parallel bundle uses the register values from its entry.
+Memory callbacks run in slot order. The core commits the bundle's register
+writes and advances the PC after both slots succeed, then checks for pending
+interrupts. Progress counts one retired instruction per bundle.
+
 Both hardware loop register sets remain live across region boundaries. If they
 share a bottom instruction, loop 1 has priority while it repeats. A call at a loop
 bottom saves the effective continuation in `RETS`. [Blackfin hardware reference, loops and sequencing](https://www.analog.com/media/en/dsp-documentation/processor-manuals/ADSP-BF533_hwr_rev3.6.pdf#page=168)

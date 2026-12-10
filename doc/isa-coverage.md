@@ -10,10 +10,12 @@
 | Register moves | Data, pointer and DAG registers. Data and pointer registers can also transfer to and from loop registers, `RETS`, `ASTAT`, `USP`, `SYSCFG` and `RETI`. |
 | Scalar arithmetic | Signed 7-bit immediate addition to a data or pointer register and scaled pointer sums. Data addition updates `ASTAT`. |
 | Logical arithmetic | Immediate `BITSET` and logical left shift with their `ASTAT` effects. |
-| Scalar memory | Byte, halfword and word transfers through a pointer with optional post-increment or post-decrement. Immediate pointer and frame offsets, narrow load extension, low and high halfword stores, and word stores through a DAG index. |
+| Scalar memory | Byte, halfword and word transfers through a pointer with optional post-increment or post-decrement. Immediate pointer and frame offsets, narrow load extension, low and high halfword stores, and word transfers through an unchanged DAG index. |
 | Stack | `LINK`, `UNLINK`, pushes of a single supported register including `RETI`, and pushes or pops of data and pointer ranges. |
+| DSP arithmetic | Word, halfword and packed 16-bit addition and subtraction with optional signed saturation, packed result exchange, immediate word shifts and rotation through `CC`. |
+| Status bit transfer | Copy, AND, OR and XOR between `CC` and `ASTAT` bits. |
+| Parallel issue | A supported DSP arithmetic or shift instruction or `MNOP`, followed by a supported memory transfer or `NOP` in each slot. Group 2 accepts only fixed-index DAG word transfers or `NOP`. |
 
 The decoder consumes one supported instruction from the start of a byte span.
-Exception dispatch, parallel issue groups and further
-memory and arithmetic forms are pending. The C++ tests exercise the supported
-forms with independently assembled fixtures. [Encodings](../test/isa/encodings.s) · [Startup](../test/isa/startup.s) · [Control flow](../test/isa/flow.s) · [Core events](../test/isa/events.s) · [Scalar memory](../test/isa/memory.s)
+The C++ tests exercise the supported forms with independently assembled
+fixtures. [Encodings](../test/isa/encodings.s) · [Startup](../test/isa/startup.s) · [Control flow](../test/isa/flow.s) · [Core events](../test/isa/events.s) · [Scalar memory](../test/isa/memory.s) · [Parallel issue](../test/isa/bundle.s)

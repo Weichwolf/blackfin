@@ -1,0 +1,9 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/* Assemble with GNU as -mcpu=bf531, then objcopy -O binary -j .text. */
+.text
+  R0 = R1 + R2 (NS) || [P0++] = R2 || R3 = [I0];
+  R4 = ROT R0 BY 1 || [P1] = R4 || R5 = [I1];
+  MNOP || [P1] = R1 || R1 = [I0];
+  R7 = R6 +|- R5 (S) || R4 = [P1] || NOP;
+  R2 = ROT R7 BY -3;
+  CC = AZ;
