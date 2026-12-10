@@ -114,7 +114,9 @@ private:
   void store(const Store &operation);
   void store_at(llvm::Value *address, llvm::Value *value, StorePart part);
   llvm::Value *load_at(llvm::Value *address, MemoryWidth width, bool sign_extend = false);
-  void update_pointer(Register reg, llvm::Value *base, PointerUpdate action, MemoryWidth width);
+  llvm::Value *modified_index(Register reg, llvm::Value *position, llvm::Value *delta);
+  void update_pointer(
+      Register reg, llvm::Value *base, PointerUpdate action, MemoryWidth width, Register modifier);
   void push(const StackPush &operation);
   void stack_registers(const StackRegisters &operation);
   void stack_frame(const StackFrame &operation);
@@ -634,14 +636,38 @@ llvm::Value *Lowering::load_at(llvm::Value *address, MemoryWidth width, bool ext
                 : builder_.CreateZExt(limited, builder_.getInt32Ty());
 }
 
-void Lowering::update_pointer(Register reg,
-                              llvm::Value *base,
-                              PointerUpdate action,
-                              MemoryWidth width) {
+llvm::Value *Lowering::modified_index(Register reg, llvm::Value *position, llvm::Value *delta) {
+  const auto index = static_cast<unsigned>(reg) - static_cast<unsigned>(Register::i0);
+  auto *const base = read(static_cast<Register>(static_cast<unsigned>(Register::b0) + index));
+  auto *const length = read(static_cast<Register>(static_cast<unsigned>(Register::l0) + index));
+  auto *const wide_type = builder_.getInt64Ty();
+  auto *const wide_next = builder_.CreateAdd(builder_.CreateZExt(position, wide_type),
+                                             builder_.CreateZExt(delta, wide_type));
+  auto *const next = builder_.CreateTrunc(wide_next, builder_.getInt32Ty());
+  auto *const upper = builder_.CreateAdd(builder_.CreateZExt(base, wide_type),
+                                         builder_.CreateZExt(length, wide_type));
+  auto *const wrap_forward = builder_.CreateICmpUGE(wide_next, upper);
+
+  // Keep the carry from the 32-bit addition when testing a negative modifier.
+  constexpr auto address_bits = 32U;
+  auto *const carries = builder_.CreateIsNotNull(builder_.CreateLShr(wide_next, address_bits));
+  auto *const above_zero = builder_.CreateOr(negative(position), carries);
+  auto *const wrap_backward = builder_.CreateICmpEQ(above_zero, builder_.CreateICmpULT(next, base));
+  auto *const forward = builder_.CreateSelect(wrap_forward, builder_.CreateSub(next, length), next);
+  auto *const backward =
+      builder_.CreateSelect(wrap_backward, builder_.CreateAdd(next, length), next);
+  return builder_.CreateSelect(negative(delta), backward, forward);
+}
+
+void Lowering::update_pointer(
+    Register reg, llvm::Value *base, PointerUpdate action, MemoryWidth width, Register modifier) {
   if (action == PointerUpdate::none) { return; }
   const auto size = static_cast<std::uint32_t>(width);
-  const auto delta = action == PointerUpdate::increment ? size : 0U - size;
-  write(reg, builder_.CreateAdd(base, builder_.getInt32(delta)));
+  const auto step = action == PointerUpdate::decrement ? 0U - size : size;
+  auto *const delta = action == PointerUpdate::modifier ? read(modifier) : builder_.getInt32(step);
+  auto *const next = reg >= Register::i0 && reg <= Register::i3 ? modified_index(reg, base, delta)
+                                                                : builder_.CreateAdd(base, delta);
+  write(reg, next);
 }
 
 void Lowering::store(const Store &operation) {
@@ -649,7 +675,8 @@ void Lowering::store(const Store &operation) {
   auto *const address = builder_.CreateAdd(
       base, builder_.getInt32(static_cast<std::uint32_t>(operation.displacement)));
   store_at(address, read(operation.source), operation.part);
-  update_pointer(operation.address, base, operation.update, store_width(operation.part));
+  update_pointer(
+      operation.address, base, operation.update, store_width(operation.part), operation.modifier);
 }
 
 void Lowering::load(const Load &operation) {
@@ -657,8 +684,14 @@ void Lowering::load(const Load &operation) {
   auto *const address = builder_.CreateAdd(
       base, builder_.getInt32(static_cast<std::uint32_t>(operation.displacement)));
   auto *const value = load_at(address, operation.width, operation.sign_extend);
-  write(operation.destination, value);
-  update_pointer(operation.address, base, operation.update, operation.width);
+  if (operation.part == LoadPart::word) {
+    write(operation.destination, value);
+  } else {
+    write_half(operation.destination,
+               builder_.CreateTrunc(value, builder_.getInt16Ty()),
+               operation.part == LoadPart::high_half);
+  }
+  update_pointer(operation.address, base, operation.update, operation.width, operation.modifier);
 }
 
 void Lowering::push(const StackPush &operation) {

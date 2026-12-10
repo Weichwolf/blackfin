@@ -46,6 +46,12 @@ Memory callbacks run in slot order. The core commits the bundle's register
 writes and advances the PC after both slots succeed, then checks for pending
 interrupts. Progress counts one retired instruction per bundle.
 
+DAG loads and stores use the current I-register for the transfer. Fixed
+post-increments and post-decrements use the transfer width, and M-register
+post-modification uses its signed byte displacement. The matching B-register
+and L-register define the wrap point and buffer length. L-register zero gives
+linear addressing. [Blackfin hardware reference, data address generators](https://www.analog.com/media/en/dsp-documentation/processor-manuals/adsp-bf533_hwr_rev3.6.pdf#page=222)
+
 Both hardware loop register sets remain live across region boundaries. If they
 share a bottom instruction, loop 1 has priority while it repeats. A call at a loop
 bottom saves the effective continuation in `RETS`. [Blackfin hardware reference, loops and sequencing](https://www.analog.com/media/en/dsp-documentation/processor-manuals/ADSP-BF533_hwr_rev3.6.pdf#page=168)

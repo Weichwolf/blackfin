@@ -388,12 +388,44 @@ Instruction memory_transfer(Load load, bool write, std::size_t size) noexcept {
   if (!write) { return Instruction{.size_bytes = size, .operation = load}; }
   constexpr std::array parts{StorePart::low_byte, StorePart::low_half, StorePart::word};
   const auto index = load.width == MemoryWidth::word ? 2U : static_cast<unsigned>(load.width) - 1U;
+  const auto part = load.part == LoadPart::high_half ? StorePart::high_half : parts[index];
   return Instruction{.size_bytes = size,
                      .operation = Store{.address = load.address,
                                         .source = load.destination,
-                                        .part = parts[index],
+                                        .part = part,
                                         .update = load.update,
+                                        .modifier = load.modifier,
                                         .displacement = load.displacement}};
+}
+
+std::expected<Instruction, DecodeError> decode_dag_memory(std::uint16_t prefix) noexcept {
+  constexpr auto modify_register_mask = 0xff60U;
+  constexpr auto modify_register = 0x9e60U;
+  constexpr auto modify_immediate_mask = 0xfff0U;
+  constexpr auto modify_immediate = 0x9f60U;
+  if ((prefix & modify_register_mask) == modify_register ||
+      (prefix & modify_immediate_mask) == modify_immediate) {
+    return std::unexpected(DecodeError::unsupported);
+  }
+  constexpr std::array updates{PointerUpdate::increment,
+                               PointerUpdate::decrement,
+                               PointerUpdate::none,
+                               PointerUpdate::modifier};
+  constexpr auto store_bit = 0x0200U;
+  const auto update = updates[(prefix >> 7U) & 3U];
+  const auto field = (prefix >> 5U) & 3U;
+  const bool uses_modifier = update == PointerUpdate::modifier;
+  if (!uses_modifier && field == 3U) { return std::unexpected(DecodeError::invalid_encoding); }
+  const auto part = uses_modifier ? LoadPart::word : static_cast<LoadPart>(field);
+  return memory_transfer(
+      Load{.address = bank_register(Register::i0, (prefix >> 3U) & 3U),
+           .destination = data_register(prefix),
+           .width = part == LoadPart::word ? MemoryWidth::word : MemoryWidth::halfword,
+           .part = part,
+           .update = update,
+           .modifier = bank_register(Register::m0, uses_modifier ? field : 0U)},
+      (prefix & store_bit) != 0,
+      halfword_bytes);
 }
 
 std::expected<Instruction, DecodeError> decode_indexed_memory(std::uint32_t encoding) noexcept {
@@ -740,19 +772,10 @@ std::expected<Instruction, DecodeError> decode(std::span<const std::byte> bytes)
             Store{.address = bank_register(Register::p0, pointer), .source = source, .part = part}};
   }
 
-  constexpr auto dag_word_mask = 0xffe0U;
-  constexpr auto dag_load_word = 0x9d00U;
-  constexpr auto dag_store_word = 0x9f00U;
-  const auto dag_operation = prefix & dag_word_mask;
-  if (dag_operation == dag_store_word || dag_operation == dag_load_word) {
-    return memory_transfer(Load{.address = bank_register(Register::i0, (prefix >> 3U) & 3U),
-                                .destination = data_register(prefix),
-                                .width = MemoryWidth::word},
-                           dag_operation == dag_store_word,
-                           halfword_bytes);
-  }
+  constexpr auto dag_mask = 0xfc00U;
   constexpr auto pointer_memory = 0x9000U;
   constexpr auto dag_memory = 0x9c00U;
+  if ((prefix & dag_mask) == dag_memory) { return decode_dag_memory(prefix); }
   if (prefix >= pointer_memory && prefix < dag_memory) { return decode_pointer_memory(prefix); }
   if ((prefix >> 13U) == 5U) { return decode_offset_memory(prefix); }
   if (const auto scalar = decode_scalar(prefix);

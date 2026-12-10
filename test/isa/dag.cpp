@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include "blackfin/core.hpp"
+#include "blackfin/memory.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <span>
+
+namespace {
+
+using blackfin::ExecutionState;
+using blackfin::Register;
+using blackfin::Registers;
+
+constexpr auto entry = 0x1000U;
+constexpr auto output_address = 0x300000U;
+constexpr auto ring_address = 0x301000U;
+constexpr auto ring_size = 8U;
+constexpr auto first_word = 0x11223344U;
+constexpr auto second_word = 0x89abcdefU;
+constexpr auto linear_word = 0x55667788U;
+constexpr auto initial_r3 = 0x13579bdfU;
+constexpr auto initial_r4 = 0x2468ace0U;
+constexpr auto initial_astat = 0x0103302fU;
+
+// GNU as 2.42, -mcpu=bf531, from dag.s.
+constexpr auto code =
+    std::to_array<std::uint8_t>({0x0a, 0x9c, 0x03, 0xc8, 0x00, 0x18, 0x02, 0x92, 0x0a, 0x9c,
+                                 0xcb, 0x9c, 0xcb, 0x9e, 0xac, 0x9c, 0xf5, 0x9d, 0xf5, 0x9f});
+
+std::uint32_t &reg(Registers &registers, Register name) noexcept {
+  return registers.values[static_cast<std::size_t>(name)];
+}
+
+Registers initial_registers() noexcept {
+  Registers registers{.pc = entry};
+  reg(registers, Register::p0) = output_address;
+  reg(registers, Register::b1) = ring_address;
+  reg(registers, Register::l1) = ring_size;
+  reg(registers, Register::i1) = ring_address + 4;
+  reg(registers, Register::i2) = ring_address + ring_size;
+  reg(registers, Register::m3) = 0U - 4U;
+  reg(registers, Register::r3) = initial_r3;
+  reg(registers, Register::r4) = initial_r4;
+  reg(registers, Register::astat) = initial_astat;
+  return registers;
+}
+
+bool run_transfers(const blackfin::NativeImage &image) {
+  constexpr auto initial_ring = std::to_array<std::uint8_t>(
+      {0x44, 0x33, 0x22, 0x11, 0xef, 0xcd, 0xab, 0x89, 0x88, 0x77, 0x66, 0x55});
+  auto ring = initial_ring;
+  std::array<std::uint8_t, 4> output{};
+  const std::array regions{
+      blackfin::Ram{.first = output_address, .bytes = std::as_writable_bytes(std::span(output))},
+      blackfin::Ram{.first = ring_address, .bytes = std::as_writable_bytes(std::span(ring))}};
+  blackfin::Core core(blackfin::Memory::mapped(regions));
+  static_cast<void>(core.install(image, 0));
+  auto expected = initial_registers();
+  core.set_registers(expected);
+
+  const auto load = core.run(1);
+  expected.pc += 2;
+  reg(expected, Register::i1) = ring_address;
+  reg(expected, Register::r2) = second_word;
+  if (load.execution != ExecutionState::yielded || core.registers() != expected) { return false; }
+
+  const auto bundle = core.run(1);
+  expected.pc += 8;
+  reg(expected, Register::p0) = output_address + 4;
+  reg(expected, Register::i1) = ring_address + 4;
+  reg(expected, Register::r2) = first_word;
+  constexpr auto stored = std::to_array<std::uint8_t>({0xef, 0xcd, 0xab, 0x89});
+  if (bundle.execution != ExecutionState::yielded || core.registers() != expected ||
+      output != stored) {
+    return false;
+  }
+
+  const auto remaining = core.run(10);
+  expected.pc = entry + code.size();
+  reg(expected, Register::i1) = ring_address + 6;
+  reg(expected, Register::i2) = ring_address;
+  constexpr auto merged_high = 0xcdef9bdfU;
+  constexpr auto merged_low = 0x24683344U;
+  reg(expected, Register::r3) = merged_high;
+  reg(expected, Register::r4) = merged_low;
+  reg(expected, Register::r5) = linear_word;
+  constexpr auto final_ring = std::to_array<std::uint8_t>(
+      {0x44, 0x33, 0xef, 0xcd, 0x88, 0x77, 0x66, 0x55, 0x88, 0x77, 0x66, 0x55});
+  return remaining.execution == ExecutionState::transfer && core.progress().instructions == 7 &&
+         core.registers() == expected && ring == final_ring;
+}
+
+bool reject_unmapped_load(const blackfin::NativeImage &image) {
+  blackfin::Core core;
+  static_cast<void>(core.install(image, 0));
+  const auto start = initial_registers();
+  core.set_registers(start);
+  const auto result = core.run(1);
+  return result.execution == ExecutionState::fault && result.progress.instructions == 0 &&
+         result.fault ==
+             blackfin::Fault{.reason = blackfin::FaultReason::memory, .address = entry} &&
+         core.registers() == start;
+}
+
+}
+
+int main() {
+  const std::array spans{
+      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(code))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image = blackfin::Core::compile({.identity = "dag-transfers", .variants = variants});
+  if (!image || !run_transfers(*image) || !reject_unmapped_load(*image)) {
+    std::cerr << "Blackfin DAG memory transfer test failed\n";
+    return EXIT_FAILURE;
+  }
+  return EXIT_SUCCESS;
+}
