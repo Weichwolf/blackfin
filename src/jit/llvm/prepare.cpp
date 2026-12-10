@@ -168,6 +168,7 @@ private:
                               MacStatus &status);
   llvm::Value *mac_writeback(llvm::Value *value, bool fullword, MacStatus &status);
   void fractional_mac(const FractionalMac &operation);
+  void truncated_multiply(const TruncatedMultiply &operation);
   void rotate(const Rotate &operation);
   void status_bit(const StatusBit &operation);
   void condition_transfer(const ConditionTransfer &operation);
@@ -729,6 +730,31 @@ void Lowering::fractional_mac(const FractionalMac &operation) {
   update_status(status.mask, status.bits);
 }
 
+void Lowering::truncated_multiply(const TruncatedMultiply &operation) {
+  auto *const left_word = read(operation.left);
+  auto *const right_word = read(operation.right);
+  auto *result = read(operation.destination);
+  llvm::Value *overflow = builder_.getFalse();
+  constexpr auto signed_half_max = 0x7fffU;
+  auto *const maximum = builder_.getInt32(signed_half_max);
+  for (unsigned index = 0; index < operation.lanes.size(); ++index) {
+    const auto &lane = operation.lanes[index];
+    if (!lane.enabled) { continue; }
+    auto *const left = builder_.CreateSExt(half(left_word, lane.left_high), builder_.getInt32Ty());
+    auto *const right =
+        builder_.CreateSExt(half(right_word, lane.right_high), builder_.getInt32Ty());
+    auto *const product = builder_.CreateMul(left, right);
+    auto *const truncated = builder_.CreateAShr(product, halfword_bits - 1U);
+    // The only out-of-range Q15 product is -32768 times -32768.
+    auto *const saturated = builder_.CreateICmpSGT(truncated, maximum);
+    overflow = builder_.CreateOr(overflow, saturated);
+    auto *const value = builder_.CreateSelect(saturated, maximum, truncated);
+    result = replace_half(result, index != 0, builder_.CreateTrunc(value, builder_.getInt16Ty()));
+  }
+  write(operation.destination, result);
+  update_status(overflow_flags, flag(overflow, overflow_flags | overflow_sticky));
+}
+
 void Lowering::rotate(const Rotate &operation) {
   auto *const source = read(operation.source);
   if (operation.amount == 0) {
@@ -1148,6 +1174,8 @@ bool Lowering::dsp_effects(const Instruction &decoded) {
     load_accumulator(*accumulator);
   } else if (const auto *mac = std::get_if<FractionalMac>(&operation)) {
     fractional_mac(*mac);
+  } else if (const auto *multiply = std::get_if<TruncatedMultiply>(&operation)) {
+    truncated_multiply(*multiply);
   } else if (const auto *rotation = std::get_if<Rotate>(&operation)) {
     rotate(*rotation);
   } else {

@@ -190,6 +190,21 @@ struct FractionalMac {
   bool operator==(const FractionalMac &) const = default;
 };
 
+struct HalfwordProductLane {
+  bool left_high;
+  bool right_high;
+  bool enabled;
+  bool operator==(const HalfwordProductLane &) const = default;
+};
+
+struct TruncatedMultiply {
+  Register destination;
+  Register left;
+  Register right;
+  std::array<HalfwordProductLane, 2> lanes;
+  bool operator==(const TruncatedMultiply &) const = default;
+};
+
 struct Rotate {
   Register destination;
   Register source;
@@ -376,6 +391,7 @@ struct Instruction {
                AccumulatorClear,
                AccumulatorLoad,
                FractionalMac,
+               TruncatedMultiply,
                Rotate,
                StatusBit,
                ConditionTransfer,

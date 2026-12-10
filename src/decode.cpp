@@ -237,6 +237,31 @@ std::expected<Instruction, DecodeError> decode_fractional_mac(std::uint16_t pref
                                                 .fullword = fullword}};
 }
 
+std::expected<Instruction, DecodeError> decode_truncated_multiply(std::uint16_t prefix,
+                                                                  std::uint16_t suffix) noexcept {
+  constexpr auto fullword_or_high_operation = 0x000bU;
+  constexpr auto low_operation = 0x1800U;
+  if ((prefix & fullword_or_high_operation) != 0 || (suffix & low_operation) != 0) {
+    return std::unexpected(DecodeError::invalid_encoding);
+  }
+  const std::array lanes{
+      HalfwordProductLane{.left_high = (suffix & (1U << 10U)) != 0,
+                          .right_high = (suffix & (1U << 9U)) != 0,
+                          .enabled = (suffix & (1U << 13U)) != 0},
+      HalfwordProductLane{.left_high = (suffix & (1U << 15U)) != 0,
+                          .right_high = (suffix & (1U << 14U)) != 0,
+                          .enabled = (prefix & 4U) != 0},
+  };
+  if (!lanes[0].enabled && !lanes[1].enabled) {
+    return std::unexpected(DecodeError::invalid_encoding);
+  }
+  return Instruction{.size_bytes = word_bytes,
+                     .operation = TruncatedMultiply{.destination = data_register(suffix >> 6U),
+                                                    .left = data_register(suffix >> 3U),
+                                                    .right = data_register(suffix),
+                                                    .lanes = lanes}};
+}
+
 std::expected<Instruction, DecodeError> decode_dsp_shift(std::uint16_t suffix) noexcept {
   const auto mode = suffix >> 14U;
   constexpr auto half_selection = 0x3000U;
@@ -298,14 +323,16 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
   constexpr auto immediate_word_shift = 0xc682U;
   constexpr auto immediate_half_shift = 0xc680U;
   constexpr auto signbits_ones = 0xc606U;
-  constexpr auto unsigned_fractional_mac_mask = 0xfff0U;
+  constexpr auto fractional_mode_mask = 0xfff0U;
   constexpr auto unsigned_fractional_mac_form = 0xc080U;
+  constexpr auto truncated_multiply_form = 0xc240U;
   constexpr auto multi_nop = 0xc003U;
   const bool arithmetic = (prefix & arithmetic_mask) == arithmetic_form;
-  const bool fractional_mac =
-      (prefix & unsigned_fractional_mac_mask) == unsigned_fractional_mac_form;
+  const auto fractional_form = prefix & fractional_mode_mask;
+  const bool fractional_mac = fractional_form == unsigned_fractional_mac_form;
+  const bool truncated_multiply = fractional_form == truncated_multiply_form;
   const auto shift_form = prefix & immediate_shift_mask;
-  if (!arithmetic && !fractional_mac && shift_form != immediate_word_shift &&
+  if (!arithmetic && !fractional_mac && !truncated_multiply && shift_form != immediate_word_shift &&
       shift_form != immediate_half_shift && prefix != signbits_ones && prefix != multi_nop) {
     return std::unexpected(DecodeError::unsupported);
   }
@@ -318,6 +345,7 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
         prefix & arithmetic_opcode_mask, (prefix & arithmetic_high_bit) != 0, suffix);
   }
   if (fractional_mac) { return decode_fractional_mac(prefix, suffix); }
+  if (truncated_multiply) { return decode_truncated_multiply(prefix, suffix); }
   if (shift_form == immediate_word_shift) { return decode_dsp_shift(suffix); }
   if (shift_form == immediate_half_shift) { return decode_dsp_half_shift(suffix); }
   if (prefix == signbits_ones) { return decode_ones(suffix); }
@@ -368,6 +396,9 @@ std::uint64_t dsp_data_writes(const Instruction &dsp, std::uint16_t suffix) noex
   if (const auto *mac = std::get_if<FractionalMac>(&dsp.operation)) {
     return (mac->lanes[0].writeback ? register_bit(mac->result_register(0)) : 0) |
            (mac->lanes[1].writeback ? register_bit(mac->result_register(1)) : 0);
+  }
+  if (const auto *multiply = std::get_if<TruncatedMultiply>(&dsp.operation)) {
+    return register_bit(multiply->destination);
   }
   if (std::holds_alternative<Control>(dsp.operation) ||
       std::holds_alternative<AccumulatorClear>(dsp.operation) ||
