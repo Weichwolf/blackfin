@@ -66,6 +66,13 @@ struct DataAddShift {
   bool operator==(const DataAddShift &) const = default;
 };
 
+struct DivisionStep {
+  Register dividend;
+  Register divisor;
+  bool initialize;
+  bool operator==(const DivisionStep &) const = default;
+};
+
 struct PointerSum {
   Register destination;
   Register left;
@@ -431,6 +438,7 @@ struct Instruction {
                PointerAdd,
                DataAdd,
                DataAddShift,
+               DivisionStep,
                PointerSum,
                DataBinary,
                DataUnary,

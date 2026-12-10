@@ -65,3 +65,11 @@
   R0 = ASHIFT R1 BY R2.L;
   R0 = ASHIFT R1 BY R2.L (S);
   R0 = ROT R1 BY R2.L;
+  DIVS (R0, R1);
+  DIVQ (R0, R1);
+  DIVQ (R0, R0);
+  R0 <<= 1;
+  .rept 16
+  DIVQ (R0, R1);
+  .endr
+  R0 = R0.L (Z);
