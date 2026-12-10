@@ -94,7 +94,9 @@ private:
   void unary(const DataUnary &operation);
   void pointer_compute(const PointerCompute &operation);
   llvm::Value *half(llvm::Value *value, bool high);
+  void write_half(Register destination, llvm::Value *value, bool high);
   void halfword(const HalfwordArithmetic &operation);
+  void half_shift(const HalfwordShift &operation);
   void packed(const PackedArithmetic &operation);
   void rotate(const Rotate &operation);
   void status_bit(const StatusBit &operation);
@@ -393,15 +395,53 @@ llvm::Value *Lowering::half(llvm::Value *value, bool high) {
                               builder_.getInt16Ty());
 }
 
+void Lowering::write_half(Register destination, llvm::Value *value, bool high) {
+  auto *const extended = builder_.CreateZExt(value, builder_.getInt32Ty());
+  const auto shift = high ? 16U : 0U;
+  auto *const preserved = builder_.CreateAnd(read(destination), ~(low_mask << shift));
+  write(destination, builder_.CreateOr(preserved, builder_.CreateShl(extended, shift)));
+}
+
 void Lowering::halfword(const HalfwordArithmetic &operation) {
   auto *const result = arithmetic(half(read(operation.left), operation.left_high),
                                   half(read(operation.right), operation.right_high),
                                   operation.subtract,
                                   operation.saturate);
-  auto *const extended = builder_.CreateZExt(result, builder_.getInt32Ty());
-  const auto shift = operation.destination_high ? 16U : 0U;
-  auto *const preserved = builder_.CreateAnd(read(operation.destination), ~(low_mask << shift));
-  write(operation.destination, builder_.CreateOr(preserved, builder_.CreateShl(extended, shift)));
+  write_half(operation.destination, result, operation.destination_high);
+}
+
+void Lowering::half_shift(const HalfwordShift &operation) {
+  auto *const source = half(read(operation.source), operation.source_high);
+  constexpr auto halfword_bits = 16U;
+  const bool right = operation.amount < 0;
+  const auto magnitude = static_cast<unsigned>(right ? -operation.amount : operation.amount);
+  const auto amount = std::min(magnitude, halfword_bits);
+  auto *const extended = operation.arithmetic ? builder_.CreateSExt(source, builder_.getInt32Ty())
+                                              : builder_.CreateZExt(source, builder_.getInt32Ty());
+  llvm::Value *shifted = nullptr;
+  if (right) {
+    shifted = operation.arithmetic ? builder_.CreateAShr(extended, amount)
+                                   : builder_.CreateLShr(extended, amount);
+  } else {
+    shifted = builder_.CreateShl(extended, amount);
+  }
+  auto *result = builder_.CreateTrunc(shifted, builder_.getInt16Ty());
+  llvm::Value *overflow = builder_.getInt32(0);
+  if (!right && operation.arithmetic) {
+    auto *const over =
+        builder_.CreateICmpNE(shifted, builder_.CreateSExt(result, builder_.getInt32Ty()));
+    overflow = flag(over, overflow_flags | overflow_sticky);
+    if (operation.saturate) {
+      constexpr auto signed_min = 0x8000;
+      constexpr auto signed_max = 0x7fff;
+      auto *const limit = builder_.CreateSelect(
+          negative(source), builder_.getInt16(signed_min), builder_.getInt16(signed_max));
+      result = builder_.CreateSelect(over, limit, result);
+    }
+  }
+  update_status(zero_flag | negative_flag | overflow_flags,
+                builder_.CreateOr(nz(result), overflow));
+  write_half(operation.destination, result, operation.destination_high);
 }
 
 void Lowering::packed(const PackedArithmetic &operation) {
@@ -765,6 +805,8 @@ bool Lowering::effects(std::uint32_t address, const Instruction &decoded) {
     pointer_compute(*compute_pointer);
   } else if (const auto *half = std::get_if<HalfwordArithmetic>(&operation)) {
     halfword(*half);
+  } else if (const auto *halfword_shift = std::get_if<HalfwordShift>(&operation)) {
+    half_shift(*halfword_shift);
   } else if (const auto *lanes = std::get_if<PackedArithmetic>(&operation)) {
     packed(*lanes);
   } else if (const auto *rotation = std::get_if<Rotate>(&operation)) {

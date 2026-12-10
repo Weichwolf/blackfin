@@ -167,6 +167,17 @@ struct DataShift {
   bool operator==(const DataShift &) const = default;
 };
 
+struct HalfwordShift {
+  Register destination;
+  Register source;
+  std::int32_t amount;
+  bool destination_high;
+  bool source_high;
+  bool arithmetic;
+  bool saturate;
+  bool operator==(const HalfwordShift &) const = default;
+};
+
 enum class LogicalOperation : std::uint8_t {
   test_clear,
   test_set,
@@ -294,6 +305,7 @@ struct Instruction {
                StatusBit,
                ConditionTransfer,
                DataShift,
+               HalfwordShift,
                Store,
                Load,
                LoopSetup,
