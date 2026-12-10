@@ -243,6 +243,7 @@ struct FractionalMultiply {
   std::array<HalfwordProductLane, 2> lanes;
   bool fullword;
   bool truncate;
+  bool unsigned_operands;
 
   [[nodiscard]] Register result_register(unsigned index) const noexcept {
     return static_cast<Register>(static_cast<unsigned>(destination) + (fullword ? index : 0));

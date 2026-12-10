@@ -73,3 +73,8 @@
   DIVQ (R0, R1);
   .endr
   R0 = R0.L (Z);
+  R1 = R2.H * R0.L, R0 = R2.L * R0.L (FU);
+  R0 = R1.L * R2.L (FU);
+  R1 = R1.H * R2.L (FU);
+  R0.L = R1.L * R2.L (FU);
+  R0.H = R1.H * R2.L, R0.L = R1.L * R2.L (FU);

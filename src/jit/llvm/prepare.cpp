@@ -863,16 +863,20 @@ void Lowering::fractional_multiply(const FractionalMultiply &operation) {
   auto *const left_word = read(operation.left);
   auto *const right_word = read(operation.right);
   auto *result_word = operation.fullword ? nullptr : read(operation.destination);
+  const bool signed_operands = !operation.unsigned_operands;
+  auto *const wide = builder_.getInt64Ty();
   MacStatus status{.mask = 0, .bits = builder_.getInt32(0)};
   for (unsigned index = 0; index < operation.lanes.size(); ++index) {
     const auto &lane = operation.lanes[index];
     if (!lane.enabled) { continue; }
-    auto *const left = builder_.CreateSExt(half(left_word, lane.left_high), builder_.getInt64Ty());
+    auto *const left =
+        builder_.CreateIntCast(half(left_word, lane.left_high), wide, signed_operands);
     auto *const right =
-        builder_.CreateSExt(half(right_word, lane.right_high), builder_.getInt64Ty());
-    auto *const product = builder_.CreateShl(builder_.CreateMul(left, right), 1U);
+        builder_.CreateIntCast(half(right_word, lane.right_high), wide, signed_operands);
+    auto *product = builder_.CreateMul(left, right);
+    if (signed_operands) { product = builder_.CreateShl(product, 1U); }
     auto *const value =
-        mac_writeback(product, operation.fullword, true, status, operation.truncate);
+        mac_writeback(product, operation.fullword, signed_operands, status, operation.truncate);
     if (operation.fullword) {
       write(operation.result_register(index), value);
     } else {
