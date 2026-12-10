@@ -357,6 +357,13 @@ struct HalfwordShift {
   bool operator==(const HalfwordShift &) const = default;
 };
 
+struct PackedLogicalShift {
+  Register destination;
+  Register source;
+  std::int32_t amount;
+  bool operator==(const PackedLogicalShift &) const = default;
+};
+
 enum class LogicalOperation : std::uint8_t {
   test_clear,
   test_set,
@@ -505,6 +512,7 @@ struct Instruction {
                RegisterShift,
                DspWordShift,
                HalfwordShift,
+               PackedLogicalShift,
                Store,
                Load,
                LoopSetup,
