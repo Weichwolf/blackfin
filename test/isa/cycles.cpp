@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include "blackfin/core.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <span>
+
+namespace {
+
+using blackfin::ExecutionState;
+using blackfin::Register;
+using blackfin::Registers;
+
+constexpr auto entry = 0x1000U;
+constexpr auto timing_entry = 0x1100U;
+
+// GNU as 2.42, -mcpu=bf531, from cycles.s. Omit the alignment NOP.
+constexpr auto code = std::to_array<std::uint8_t>(
+    {0x80, 0x61, 0x49, 0x60, 0x39, 0x3c, 0x01, 0xe1, 0xfe, 0xff, 0x41, 0xe1, 0xff,
+     0xff, 0x31, 0x3c, 0x97, 0x31, 0x9e, 0x31, 0xa7, 0x31, 0x95, 0x61, 0x15, 0x3e,
+     0xae, 0x31, 0xb7, 0x31, 0xbe, 0x31, 0x10, 0x3e, 0x87, 0x31, 0x8e, 0x31});
+constexpr auto timing_code = std::to_array<std::uint8_t>({0x91,
+                                                          0x61,
+                                                          0x11,
+                                                          0x3e,
+                                                          0x09,
+                                                          0x02,
+                                                          0x02,
+                                                          0x18,
+                                                          0x00,
+                                                          0x00,
+                                                          0x02,
+                                                          0x14,
+                                                          0xc8,
+                                                          0x40,
+                                                          0x96,
+                                                          0x31});
+
+std::uint32_t reg(const Registers &registers, Register name) noexcept {
+  return registers.values[static_cast<std::size_t>(name)];
+}
+
+bool read_counter(const blackfin::NativeImage &image) {
+  blackfin::Core core;
+  static_cast<void>(core.install(image, 0));
+  core.reset(entry);
+  const auto wrap = core.run(12);
+  const auto registers = core.registers();
+  if (wrap.execution != ExecutionState::yielded || wrap.progress.instructions != 12 ||
+      wrap.progress.cycles != 12 || reg(registers, Register::cycles) != 0 ||
+      reg(registers, Register::cycles2) != 9 || registers.cycles_high != 10) {
+    return false;
+  }
+  const auto snapshot = core.save();
+  const auto finish = core.run(10);
+  const auto final = core.state();
+  const auto result = final.registers;
+  // Read latch, rollover and CCEN results from GNU BF531.
+  constexpr std::array expected_data{10U, 2U, 0U, 0xfffffffeU, 9U, 0xffffffffU, 9U, 1U};
+  for (std::size_t i = 0; i < expected_data.size(); ++i) {
+    if (result.values[i] != expected_data[i]) { return false; }
+  }
+  constexpr auto total_instructions = 17U;
+  if (finish.execution != ExecutionState::transfer || finish.progress.instructions != 5 ||
+      finish.progress.cycles != 5 || final.progress.instructions != total_instructions ||
+      final.progress.cycles != total_instructions || result.pc != entry + code.size() ||
+      reg(result, Register::cycles) != 2 || reg(result, Register::cycles2) != 10 ||
+      result.cycles_high != 10) {
+    return false;
+  }
+  core.restore(snapshot);
+  static_cast<void>(core.run(10));
+  return core.state() == final;
+}
+
+bool nominal_timing(const blackfin::NativeImage &image) {
+  blackfin::Core core;
+  static_cast<void>(core.install(image, 0));
+  core.reset(timing_entry);
+  const auto next = core.run(11);
+  constexpr auto measured_counter = 23U;
+  constexpr auto modeled_cycles = 25U;
+  return next.execution == ExecutionState::transfer && next.progress.instructions == 7 &&
+         next.progress.cycles == modeled_cycles &&
+         reg(core.registers(), Register::r2) == measured_counter &&
+         reg(core.registers(), Register::cycles) == measured_counter + 1;
+}
+
+}
+
+int main() {
+  const std::array spans{
+      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(code))},
+      blackfin::CodeSpan{.address = timing_entry, .bytes = std::as_bytes(std::span(timing_code))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image = blackfin::Core::compile({.identity = "cycle-counter", .variants = variants});
+  if (!image || !read_counter(*image) || !nominal_timing(*image)) {
+    std::cerr << "Blackfin cycle-counter test failed\n";
+    return EXIT_FAILURE;
+  }
+  return EXIT_SUCCESS;
+}

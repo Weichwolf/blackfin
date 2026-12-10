@@ -59,16 +59,20 @@ enum class Register : std::uint8_t {
   usp,
   syscfg,
   reti,
+  cycles,
+  cycles2,
 };
 
 struct Registers {
-  std::array<std::uint32_t, static_cast<std::size_t>(Register::reti) + 1> values = [] {
-    std::array<std::uint32_t, static_cast<std::size_t>(Register::reti) + 1> initial{};
+  std::array<std::uint32_t, static_cast<std::size_t>(Register::cycles2) + 1> values = [] {
+    std::array<std::uint32_t, static_cast<std::size_t>(Register::cycles2) + 1> initial{};
     constexpr auto reset_system_config = 0x30U;
     initial[static_cast<std::size_t>(Register::syscfg)] = reset_system_config;
     return initial;
   }();
   std::uint32_t pc{};
+  // Live high word of the cycle counter. CYCLES2 in values holds the read latch.
+  std::uint32_t cycles_high{};
   bool operator==(const Registers &) const = default;
 };
 
@@ -105,6 +109,8 @@ struct Fault {
 
 struct Progress {
   std::uint64_t instructions{};
+  // Nominal executed core cycles, independent of the guest's writable counter.
+  std::uint64_t cycles{};
   bool operator==(const Progress &) const = default;
 };
 
@@ -119,7 +125,7 @@ struct State {
 
 struct RunResult {
   ExecutionState execution;
-  // Completed instructions in this call. State holds the cumulative count.
+  // Progress in this call. State holds the cumulative counts.
   Progress progress;
   Fault fault;
 };

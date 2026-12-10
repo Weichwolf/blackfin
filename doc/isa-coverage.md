@@ -3,11 +3,11 @@
 | Family | Supported forms |
 | --- | --- |
 | Program control | `NOP`, `CSYNC`, `SSYNC`, `IDLE`, `RTS`, `RTI`, `CLI`, `STI`, `RAISE` for events 6–15, short and long PC-relative jumps, long calls, and direct pointer-indirect calls and jumps. |
-| Conditional control | Scalar data and pointer comparisons against a register or immediate, and branches on `CC` or `!CC`. The prediction bit is decoded. |
+| Conditional control | Scalar data and pointer comparisons against a register or immediate, and branches on `CC` or `!CC` with prediction-dependent nominal cycle costs. |
 | Hardware loops | Both loop units and all three `LSETUP` count forms. A call at a shared loop bottom takes its return address from the active loop unit. |
 | Short immediate loads | Sign-extended 7-bit assignments to data and pointer registers, including SP and FP. |
 | Long immediate loads | 16-bit signed or zero-extended assignments and low or high halfword writes to data, pointer and DAG registers. |
-| Register moves | Data, pointer and DAG registers. Data and pointer registers can also transfer to and from loop registers, `RETS`, `ASTAT`, `USP`, `SYSCFG` and `RETI`. |
+| Register moves | Data, pointer and DAG registers. Data and pointer registers can also transfer to and from loop registers, `RETS`, `ASTAT`, `USP`, `SYSCFG`, `RETI`, `CYCLES` and `CYCLES2`. |
 | Scalar arithmetic | Signed 7-bit immediate addition, scaled pointer sums and data-register addition followed by a left shift of one or two bits. Data addition updates `ASTAT`. |
 | Logical arithmetic | Immediate `BITSET` and logical left shift with their `ASTAT` effects. |
 | Scalar memory | Byte, halfword and word transfers through a pointer with optional post-increment or post-decrement. Immediate pointer and frame offsets, narrow load extension, and low and high halfword stores. DAG index transfers support words and register halves, with fixed or M-register post-modification and circular buffers. |

@@ -1,0 +1,32 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/* Assemble with GNU as -mcpu=bf531, then objcopy -O binary -j .text. */
+.text
+  R0 = 0x30;
+  R1 = 9;
+  CYCLES2 = R1;
+  R1.L = 0xfffe;
+  R1.H = 0xffff;
+  CYCLES = R1;
+  R2 = CYCLES2;
+  R3 = CYCLES;
+  R4 = CYCLES2;
+  R5 = 0x32;
+  SYSCFG = R5;
+  R5 = CYCLES;
+  R6 = CYCLES2;
+  R7 = CYCLES;
+  SYSCFG = R0;
+  R0 = CYCLES2;
+  R1 = CYCLES;
+
+.section .text.timing,"ax",@progbits
+  R1 = 0x32;
+  SYSCFG = R1;
+  CC = R1;
+  IF CC JUMP .Ltaken;
+  NOP;
+.Ltaken:
+  IF !CC JUMP .Ldone (BP);
+  R0 *= R1;
+.Ldone:
+  R2 = CYCLES;
