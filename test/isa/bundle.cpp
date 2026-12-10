@@ -141,11 +141,14 @@ bool run_bundles(const blackfin::NativeImage &image) {
     return false;
   }
   const auto quad = core.run(2);
+  constexpr auto quad_sum = 0x41223347U;
+  constexpr auto quad_difference = 0xe1223347U;
+  constexpr auto quad_status = 0x02002022U;
   expected.pc += bundle_size;
-  reg(expected, Register::r0) = 0x41223347U;
-  reg(expected, Register::r1) = 0xe1223347U;
+  reg(expected, Register::r0) = quad_sum;
+  reg(expected, Register::r1) = quad_difference;
   reg(expected, Register::r2) = addend;
-  reg(expected, Register::astat) = 0x02002022U;
+  reg(expected, Register::astat) = quad_status;
   return quad.execution == ExecutionState::transfer && quad.progress.instructions == 1 &&
          bus.next == expected_accesses.size() && core.registers() == expected;
 }

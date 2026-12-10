@@ -175,7 +175,7 @@ private:
   void packed(const PackedArithmetic &operation);
   void quad(const QuadArithmetic &operation);
   SaturationResult scaled_arithmetic(
-      llvm::Value *left, llvm::Value *right, bool subtract, PackedScale scale, bool saturate);
+      llvm::Value *left, llvm::Value *right, bool subtract, PackedScale scale, bool saturating);
   void clear_accumulators(const AccumulatorClear &operation);
   void load_accumulator(const AccumulatorLoad &operation);
   llvm::Value *read_accumulator(unsigned index);
