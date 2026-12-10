@@ -285,6 +285,7 @@ std::expected<Instruction, DecodeError> decode_fractional_multiply(std::uint16_t
                                                                    std::uint16_t suffix) noexcept {
   constexpr auto high_operation = 3U;
   constexpr auto truncate_bit = 0x0040U;
+  constexpr auto unsigned_bit = 0x0080U;
   const bool truncate = (prefix & truncate_bit) != 0;
   const bool fullword = (prefix & 8U) != 0;
   const auto destination = (suffix >> 6U) & data_register_mask;
@@ -305,12 +306,14 @@ std::expected<Instruction, DecodeError> decode_fractional_multiply(std::uint16_t
     return std::unexpected(DecodeError::invalid_encoding);
   }
   return Instruction{.size_bytes = word_bytes,
-                     .operation = FractionalMultiply{.destination = data_register(destination),
-                                                     .left = data_register(suffix >> 3U),
-                                                     .right = data_register(suffix),
-                                                     .lanes = lanes,
-                                                     .fullword = fullword,
-                                                     .truncate = truncate}};
+                     .operation =
+                         FractionalMultiply{.destination = data_register(destination),
+                                            .left = data_register(suffix >> 3U),
+                                            .right = data_register(suffix),
+                                            .lanes = lanes,
+                                            .fullword = fullword,
+                                            .truncate = truncate,
+                                            .unsigned_operands = (prefix & unsigned_bit) != 0}};
 }
 
 std::expected<Instruction, DecodeError> decode_accumulator_shift(std::uint16_t suffix) noexcept {
@@ -414,12 +417,14 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
   constexpr auto fractional_mac_form = 0xc000U;
   constexpr auto signed_multiply_form = 0xc200U;
   constexpr auto truncated_multiply_form = 0xc240U;
+  constexpr auto unsigned_multiply_form = 0xc280U;
   constexpr auto multi_nop = 0xc003U;
   const bool arithmetic = (prefix & arithmetic_mask) == arithmetic_form;
   const auto fractional_form = prefix & fractional_mode_mask;
   const bool fractional_mac = (prefix & fractional_mac_mask) == fractional_mac_form;
-  const bool fractional_multiply =
-      fractional_form == signed_multiply_form || fractional_form == truncated_multiply_form;
+  const bool fractional_multiply = fractional_form == signed_multiply_form ||
+                                   fractional_form == truncated_multiply_form ||
+                                   fractional_form == unsigned_multiply_form;
   const auto shift_form = prefix & shift_mask;
   if (!arithmetic && !fractional_mac && !fractional_multiply &&
       shift_form != immediate_word_shift && shift_form != immediate_half_shift &&
