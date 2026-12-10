@@ -190,7 +190,7 @@ decode_dsp_arithmetic(unsigned opcode, bool high, std::uint16_t suffix) noexcept
                                                 .source = left,
                                                 .operation = UnaryOperation::absolute}};
     }
-    if (mode <= 1U) {
+    if (mode <= 1) {
       return Instruction{.size_bytes = word_bytes,
                          .operation =
                              DataBinary{.destination = destination,
