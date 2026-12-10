@@ -10,10 +10,6 @@
 namespace blackfin {
 namespace {
 
-constexpr auto control_register = 0xffe03000U;
-constexpr auto period_register = 0xffe03004U;
-constexpr auto scale_register = 0xffe03008U;
-constexpr auto count_register = 0xffe0300cU;
 constexpr auto power = 1U;
 constexpr auto enable = 1U << 1U;
 constexpr auto autoreload = 1U << 2U;
@@ -36,7 +32,9 @@ std::uint32_t count_at(const CoreTimer &timer, std::uint64_t cycles) noexcept {
   return static_cast<std::uint32_t>((remaining + tick - 1U) / tick);
 }
 
-void write_control(CoreTimer &timer, std::uint64_t cycles, std::uint32_t value) noexcept {
+void write_control(State &state, std::uint32_t value) noexcept {
+  auto &timer = state.timer;
+  const auto cycles = state.progress.cycles;
   const bool was_enabled = (timer.control & running_mask) == running_mask;
   timer.control = (value & control_mask) | (timer.control & value & expired);
   const bool enabled = (timer.control & running_mask) == running_mask;
@@ -49,8 +47,10 @@ void write_control(CoreTimer &timer, std::uint64_t cycles, std::uint32_t value) 
   }
 }
 
-void write_scale(CoreTimer &timer, std::uint64_t cycles, std::uint8_t scale) noexcept {
+void write_scale(State &state, std::uint8_t scale) noexcept {
+  auto &timer = state.timer;
   if (scale == timer.scale) { return; }
+  const auto cycles = state.progress.cycles;
   const bool running = timer.deadline != CoreTimer::stopped;
   if (running) { timer.count = count_at(timer, cycles); }
   timer.scale = scale;
@@ -60,31 +60,29 @@ void write_scale(CoreTimer &timer, std::uint64_t cycles, std::uint8_t scale) noe
 }
 
 bool timer_address(std::uint32_t address) noexcept {
-  return address - control_register < 4U * sizeof(std::uint32_t);
+  return address - static_cast<std::uint32_t>(TimerRegister::control) < 4U * sizeof(std::uint32_t);
 }
 
 std::optional<std::uint32_t> read_timer(const State &state, std::uint32_t address) noexcept {
   const auto &timer = state.timer;
-  switch (address) {
-    case control_register: return timer.control;
-    case period_register: return timer.period;
-    case scale_register: return timer.scale;
-    case count_register: return count_at(timer, state.progress.cycles);
+  switch (static_cast<TimerRegister>(address)) {
+    case TimerRegister::control: return timer.control;
+    case TimerRegister::period: return timer.period;
+    case TimerRegister::scale: return timer.scale;
+    case TimerRegister::count: return count_at(timer, state.progress.cycles);
     default: return std::nullopt;
   }
 }
 
-bool write_timer(State &state, std::uint32_t address, std::uint32_t value) noexcept {
+bool write_timer(State &state, TimerRegister reg, std::uint32_t value) noexcept {
   auto &timer = state.timer;
-  switch (address) {
-    case control_register: write_control(timer, state.progress.cycles, value); return true;
-    case scale_register:
-      write_scale(timer, state.progress.cycles, static_cast<std::uint8_t>(value));
-      return true;
-    case period_register:
-    case count_register:
+  switch (reg) {
+    case TimerRegister::control: write_control(state, value); return true;
+    case TimerRegister::scale: write_scale(state, static_cast<std::uint8_t>(value)); return true;
+    case TimerRegister::period:
+    case TimerRegister::count:
       if (timer.deadline == CoreTimer::stopped) {
-        if (address == period_register || !timer.initialized) { timer.period = value; }
+        if (reg == TimerRegister::period || !timer.initialized) { timer.period = value; }
         timer.count = value;
         timer.initialized = true;
       }

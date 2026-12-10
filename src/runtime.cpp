@@ -72,7 +72,8 @@ Stop bus_write(Runtime &runtime,
   auto &events = runtime.state.events;
   if (timer_address(address)) {
     if (!supervisor(runtime.state)) { return Stop::illegal_supervisor_resource; }
-    return operation == BusOperation::write_word && write_timer(runtime.state, address, value)
+    return operation == BusOperation::write_word &&
+                   write_timer(runtime.state, static_cast<TimerRegister>(address), value)
                ? Stop::completed
                : Stop::bus_fault;
   }
