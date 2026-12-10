@@ -172,7 +172,7 @@ Core::Core(Memory memory, const Io *io) : impl_(std::make_unique<Impl>(memory, i
 Core::~Core() = default;
 
 std::string_view Core::compiler_identity() noexcept {
-  return "blackfin-llvm19-v1";
+  return "blackfin-llvm19-v2";
 }
 
 std::expected<NativeImage, PreparationError> Core::compile(const CodeImage &image,
@@ -265,6 +265,7 @@ RunResult Core::run(std::uint64_t instruction_budget) {
     return {.execution = state.execution, .progress = {}, .fault = state.fault};
   }
   auto remaining = instruction_budget;
+  const auto initial_cycles = state.progress.cycles;
   const auto bus = impl_->memory.bindings();
   state.execution = ExecutionState::yielded;
   while (remaining != 0 && impl_->yield == 0) {
@@ -287,7 +288,8 @@ RunResult Core::run(std::uint64_t instruction_budget) {
     break;
   }
   impl_->yield = 0;
-  const Progress completed{.instructions = instruction_budget - remaining};
+  const Progress completed{.instructions = instruction_budget - remaining,
+                           .cycles = state.progress.cycles - initial_cycles};
   state.progress.instructions += completed.instructions;
   return {.execution = state.execution, .progress = completed, .fault = state.fault};
 }

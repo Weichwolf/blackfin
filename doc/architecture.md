@@ -28,11 +28,19 @@ incremental instruction probing of machine images.
 
 `Core::run` executes up to the requested instruction count and dispatches among
 the installed spans. An uncovered destination returns as a transfer with its
-next guest PC. Progress counts retired instructions. A synchronous callback can
+next guest PC. Progress counts retired instructions and nominal core cycles.
+A synchronous callback can
 request a yield after the current instruction. `IDLE` returns a waiting state
 with its continuation PC. The board models wakeup before calling
 `resume_from_stop`. Snapshots capture CPU state and the selected image, with RAM
 under the memory owner's control. [LLVM ORCv2](https://releases.llvm.org/19.1.0/docs/ORCv2.html)
+
+The guest counter advances on instruction retirement while `SYSCFG.CCEN` is
+set. A read of `CYCLES` latches the high word for the next `CYCLES2` read.
+Guest writes to the counter leave `Progress::cycles` independent. Nominal
+cycle counts include branch prediction and modeled instruction latency.
+Cache and bus stalls, peripheral clock ratios and time spent waiting for an
+event require additional timing models. [Blackfin hardware reference, system configuration](https://www.analog.com/media/en/dsp-documentation/processor-manuals/ADSP-BF533_hwr_rev3.6.pdf#page=158)
 
 `Memory` describes borrowed byte-addressed RAM. The core checks alignment and
 window permissions before accessing RAM, and dispatches unmapped addresses to

@@ -49,10 +49,46 @@ constexpr auto high_carry_flag = 1U << 13U;
 constexpr auto overflow_flags = (1U << 24U) | (1U << 3U);
 constexpr auto overflow_sticky = 1U << 25U;
 constexpr auto condition_flag = 1U << 5U;
+constexpr auto cycle_counter_enable = 1U << 1U;
 constexpr auto entry_symbol = "blackfin_block";
 using Dispatch = decltype(&Runtime::dispatch);
-using NativeEntry = std::uint32_t (*)(
-    std::uint32_t *, std::uint32_t *, Runtime *, Dispatch, std::uint64_t *, const std::uint8_t *);
+using NativeEntry = std::uint32_t (*)(std::uint32_t *,
+                                      std::uint32_t *,
+                                      Runtime *,
+                                      Dispatch,
+                                      std::uint64_t *,
+                                      const std::uint8_t *,
+                                      std::uint32_t *,
+                                      std::uint64_t *);
+
+bool requires_supervisor(Register reg) noexcept {
+  return reg >= Register::usp && reg <= Register::reti;
+}
+
+std::uint32_t nominal_cycles(const Instruction &decoded) noexcept {
+  const auto &operation = decoded.operation;
+  if (std::holds_alternative<Branch>(operation)) { return 5; }
+  if (const auto *control = std::get_if<Control>(&operation)) {
+    switch (*control) {
+      case Control::return_subroutine:
+      case Control::return_interrupt: return 5;
+      case Control::core_sync:
+      case Control::system_sync: return 10;
+      default: return 1;
+    }
+  }
+  if (const auto *interrupt = std::get_if<InterruptControl>(&operation)) {
+    return interrupt->operation == InterruptOperation::disable ? 1U : 3U;
+  }
+  if (const auto *data = std::get_if<DataBinary>(&operation)) {
+    return data->operation == BinaryOperation::multiply ? 3U : 1U;
+  }
+  if (const auto *stack = std::get_if<StackRegisters>(&operation)) {
+    return stack->push ? 14U : 11U;
+  }
+  if (const auto *frame = std::get_if<StackFrame>(&operation)) { return frame->link ? 3U : 2U; }
+  return 1;
+}
 
 std::uint32_t sign_extend(std::uint16_t immediate) noexcept {
   return static_cast<std::uint32_t>(
@@ -79,6 +115,8 @@ private:
   llvm::Value *location(Register reg);
   llvm::Value *read(Register reg);
   void write(Register reg, llvm::Value *value);
+  void latch_cycle_high(Register source);
+  void advance_cycles(llvm::Value *elapsed);
   bool memory_slot(const MemorySlot &slot);
   bool parallel(std::uint32_t address,
                 const Instruction &decoded,
@@ -142,6 +180,8 @@ private:
   llvm::Value *dispatch_;
   llvm::Value *remaining_;
   llvm::Value *yield_;
+  llvm::Value *cycles_high_;
+  llvm::Value *elapsed_cycles_;
   llvm::BasicBlock *resume_;
   llvm::BasicBlock *exit_;
   llvm::BasicBlock *next_;
@@ -153,8 +193,8 @@ Lowering::Lowering(llvm::Module &module) : builder_(module.getContext()) {
   auto *const word = builder_.getInt32Ty();
   dispatch_type_ =
       llvm::FunctionType::get(builder_.getInt64Ty(), {pointer, word, word, word}, false);
-  auto *const entry_type =
-      llvm::FunctionType::get(word, {pointer, pointer, pointer, pointer, pointer, pointer}, false);
+  auto *const entry_type = llvm::FunctionType::get(
+      word, {pointer, pointer, pointer, pointer, pointer, pointer, pointer, pointer}, false);
   function_ =
       llvm::Function::Create(entry_type, llvm::Function::ExternalLinkage, entry_symbol, module);
   registers_ = function_->getArg(0);
@@ -163,6 +203,8 @@ Lowering::Lowering(llvm::Module &module) : builder_(module.getContext()) {
   dispatch_ = function_->getArg(3);
   remaining_ = function_->getArg(4);
   yield_ = function_->getArg(5);
+  cycles_high_ = function_->getArg(6);
+  elapsed_cycles_ = function_->getArg(7);
   const auto new_block = [&module, this](const char *name) {
     return llvm::BasicBlock::Create(module.getContext(), name, function_);
   };
@@ -193,6 +235,30 @@ void Lowering::write(Register reg, llvm::Value *value) {
   } else {
     builder_.CreateStore(value, location(reg));
   }
+}
+
+void Lowering::latch_cycle_high(Register source) {
+  if (source == Register::cycles) {
+    write(Register::cycles2, builder_.CreateLoad(builder_.getInt32Ty(), cycles_high_));
+  }
+}
+
+void Lowering::advance_cycles(llvm::Value *elapsed) {
+  auto *const total = builder_.CreateLoad(builder_.getInt64Ty(), elapsed_cycles_);
+  auto *const elapsed_wide = builder_.CreateZExt(elapsed, builder_.getInt64Ty());
+  builder_.CreateStore(builder_.CreateAdd(total, elapsed_wide), elapsed_cycles_);
+
+  auto *const config = read(Register::syscfg);
+  auto *const enabled = builder_.CreateIsNotNull(builder_.CreateAnd(config, cycle_counter_enable));
+  auto *const increment = builder_.CreateSelect(enabled, elapsed, builder_.getInt32(0));
+  auto *const low = read(Register::cycles);
+  auto *const next_low = builder_.CreateAdd(low, increment);
+  auto *const carry = builder_.CreateICmpULT(next_low, low);
+  auto *const high = builder_.CreateLoad(builder_.getInt32Ty(), cycles_high_);
+  auto *const next_high =
+      builder_.CreateAdd(high, builder_.CreateZExt(carry, builder_.getInt32Ty()));
+  write(Register::cycles, next_low);
+  builder_.CreateStore(next_high, cycles_high_);
 }
 
 void Lowering::load(const ImmediateLoad &operation) {
@@ -695,9 +761,10 @@ void Lowering::load(const Load &operation) {
 }
 
 void Lowering::push(const StackPush &operation) {
-  if (operation.source >= Register::usp) { runtime_call(RuntimeOperation::require_supervisor); }
+  if (requires_supervisor(operation.source)) { runtime_call(RuntimeOperation::require_supervisor); }
   auto *const destination = builder_.CreateSub(read(Register::sp), builder_.getInt32(4));
   store_at(destination, read(operation.source), StorePart::word);
+  latch_cycle_high(operation.source);
   builder_.CreateStore(destination, location(Register::sp));
   if (operation.source == Register::reti) { runtime_call(RuntimeOperation::unmask_after_push); }
 }
@@ -806,10 +873,11 @@ llvm::Value *Lowering::branch_target(std::uint32_t address, const Branch &operat
 }
 
 bool Lowering::move(const RegisterMove &operation) {
-  if (operation.source >= Register::usp || operation.destination >= Register::usp) {
+  if (requires_supervisor(operation.source) || requires_supervisor(operation.destination)) {
     runtime_call(RuntimeOperation::require_supervisor);
   }
   auto *value = read(operation.source);
+  latch_cycle_high(operation.source);
   if (operation.destination == Register::lt0 || operation.destination == Register::lt1) {
     value = builder_.CreateAnd(value, ~1U);
   }
@@ -820,7 +888,9 @@ bool Lowering::move(const RegisterMove &operation) {
                                                                      : builder_.CreateIsNull(cc);
     value = builder_.CreateSelect(taken, value, read(operation.destination));
   }
-  builder_.CreateStore(value, location(operation.destination));
+  auto *const destination =
+      operation.destination == Register::cycles2 ? cycles_high_ : location(operation.destination);
+  builder_.CreateStore(value, destination);
   return operation.destination == Register::syscfg;
 }
 
@@ -966,6 +1036,7 @@ void Lowering::instruction(std::uint32_t address, const Instruction &decoded) {
     builder_.CreateStore(fallthrough, location(Register::rets));
   }
   auto *next_pc = target == nullptr ? fallthrough : target;
+  llvm::Value *elapsed = builder_.getInt32(nominal_cycles(decoded));
   if (conditional != nullptr) {
     auto *const cc =
         builder_.CreateIsNotNull(builder_.CreateAnd(read(Register::astat), condition_flag));
@@ -973,7 +1044,13 @@ void Lowering::instruction(std::uint32_t address, const Instruction &decoded) {
     auto *const destination =
         builder_.getInt32(address + static_cast<std::uint32_t>(conditional->displacement));
     next_pc = builder_.CreateSelect(taken, destination, fallthrough);
+    constexpr auto mispredicted_cycles = 9U;
+    const auto taken_cycles = conditional->predict_taken ? 5U : mispredicted_cycles;
+    const auto skipped_cycles = conditional->predict_taken ? mispredicted_cycles : 1U;
+    elapsed = builder_.CreateSelect(
+        taken, builder_.getInt32(taken_cycles), builder_.getInt32(skipped_cycles));
   }
+  advance_cycles(elapsed);
   builder_.CreateStore(next_pc, pc_);
   builder_.CreateStore(builder_.CreateSub(remaining, builder_.getInt64(1)), remaining_);
   if (control != nullptr && *control == Control::idle) {
@@ -1110,7 +1187,9 @@ Stop PreparedBlock::run_from(State &state,
                                                   &runtime,
                                                   &Runtime::dispatch,
                                                   &remaining,
-                                                  &yield));
+                                                  &yield,
+                                                  &state.registers.cycles_high,
+                                                  &state.progress.cycles));
 }
 
 }

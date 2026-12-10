@@ -33,10 +33,16 @@ Register bank_register(Register first, unsigned index) noexcept {
 std::optional<Register> move_register(unsigned group, unsigned index) noexcept {
   constexpr auto dag_group_count = 4U;
   constexpr auto system_group = 6U;
-  constexpr std::array loop_registers{
-      Register::lc0, Register::lt0, Register::lb0, Register::lc1, Register::lt1, Register::lb1};
+  constexpr std::array system_registers{Register::lc0,
+                                        Register::lt0,
+                                        Register::lb0,
+                                        Register::lc1,
+                                        Register::lt1,
+                                        Register::lb1,
+                                        Register::cycles,
+                                        Register::cycles2};
   if (group < dag_group_count) { return static_cast<Register>((group * 8U) + index); }
-  if (group == system_group && index < loop_registers.size()) { return loop_registers[index]; }
+  if (group == system_group) { return system_registers[index]; }
   if (group == 4 && index == 6) { return Register::astat; }
   if (group == 4 && index == 7) { return Register::rets; }
   if (group == 7) {
