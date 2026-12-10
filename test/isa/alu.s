@@ -48,3 +48,5 @@
   R0 <<= R0;
   R0 = ABS R1;
   R0.L = ONES R1;
+  R0 = MIN(R0, R1);
+  R0 = MAX(R0, R1);

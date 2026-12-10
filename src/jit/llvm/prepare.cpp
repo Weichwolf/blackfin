@@ -461,6 +461,14 @@ void Lowering::binary(const DataBinary &operation) {
     case BinaryOperation::or_bits: result = builder_.CreateOr(left, right); break;
     case BinaryOperation::xor_bits: result = builder_.CreateXor(left, right); break;
     case BinaryOperation::multiply: result = builder_.CreateMul(left, right); break;
+    case BinaryOperation::minimum:
+    case BinaryOperation::maximum:
+      result = builder_.CreateBinaryIntrinsic(
+          kind == BinaryOperation::minimum ? llvm::Intrinsic::smin : llvm::Intrinsic::smax,
+          left,
+          right);
+      update_status(zero_flag | negative_flag | overflow_flags, nz(result));
+      break;
   }
   if (kind >= BinaryOperation::and_bits && kind <= BinaryOperation::xor_bits) {
     update_status(zero_flag | negative_flag | carry_flags | overflow_flags, nz(result));
