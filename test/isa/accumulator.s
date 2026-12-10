@@ -84,3 +84,9 @@ fixture_end:
   R0 = (A0 -= R1.H * R2.H) (IU);
   R1 = (A1 += R1.H * R2.H) (M, IU);
   R0.L = (A0 = R1.L * R2.L) (IU);
+
+.section .text.unsigned-truncated,"ax"
+  R0.H = R0.H * R1.H, R0.L = R0.L * R1.L (TFU) || P0 = [FP - 0x2c] || NOP;
+  R2.H = R3.L * R4.L (M, TFU);
+  R5.L = (A0 += R3.L * R4.L) (TFU);
+  R5.H = (A1 += R3.H * R4.H) (M, TFU);

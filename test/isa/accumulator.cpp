@@ -26,6 +26,7 @@ constexpr auto add_only_entry = 0x1700U;
 constexpr auto signbits_entry = 0x1800U;
 constexpr auto integer_mac_entry = 0x1900U;
 constexpr auto unsigned_integer_mac_entry = 0x1a00U;
+constexpr auto unsigned_truncated_entry = 0x1b00U;
 constexpr auto memory_address = 0x3f0400U;
 constexpr auto memory_word = 0x12345678U;
 constexpr std::array memory_bytes{
@@ -33,6 +34,9 @@ constexpr std::array memory_bytes{
 constexpr auto max_word = 0xffffffffU;
 constexpr auto max_extension = 0xffU;
 constexpr auto overflow_with_sticky = 0x03000008U;
+constexpr auto unsigned_truncated =
+    std::to_array<std::uint8_t>({0xc4, 0xca, 0x01, 0xe0, 0x58, 0xb9, 0x00, 0x00, 0xd4, 0xc2,
+                                 0x9c, 0x00, 0xc3, 0xc0, 0x5c, 0x29, 0xd5, 0xc0, 0x5c, 0xd9});
 
 // GNU as 2.42, -mcpu=bf531, from accumulator.s, excluding the alignment NOP.
 constexpr auto code = std::to_array<std::uint8_t>(
@@ -525,6 +529,49 @@ bool check_unsigned_integer_mac(const blackfin::NativeImage &image) {
   }
   return true;
 }
+
+bool check_unsigned_truncation(const blackfin::NativeImage &image) {
+  // GNU BF531 trace contains both the original bundle and the two MAC extractions.
+  constexpr auto frame_offset = 0x2cU;
+  constexpr auto lhs = 0x8001ffffU;
+  constexpr auto rhs = 0x7fff8000U;
+  constexpr auto preserved_half = 0x2468U;
+  constexpr auto mixed_lhs = 0x8000ffffU;
+  constexpr auto mixed_rhs = 0xffff8000U;
+  constexpr auto initial_a0 = 0x00010001U;
+  constexpr auto initial_a1 = 0xffff0000U;
+  constexpr auto initial_status = 0x012fU;
+  constexpr auto product = 0x3fff7fffU;
+  constexpr auto mixed_product = 0xffff2468U;
+  constexpr auto mac_result = 0x80008000U;
+  constexpr auto a0_result = 0x80008001U;
+  constexpr auto a1_result = 0x7fff8000U;
+  auto ram = memory_bytes;
+  blackfin::Core core(blackfin::Memory::window({.first = memory_address, .bytes = ram}));
+  Registers registers{.pc = unsigned_truncated_entry};
+  reg(registers, Register::fp) = memory_address + frame_offset;
+  reg(registers, Register::r0) = lhs;
+  reg(registers, Register::r1) = rhs;
+  reg(registers, Register::r2) = preserved_half;
+  reg(registers, Register::r3) = mixed_lhs;
+  reg(registers, Register::r4) = mixed_rhs;
+  reg(registers, Register::a0w) = initial_a0;
+  reg(registers, Register::a1w) = initial_a1;
+  reg(registers, Register::a1x) = max_extension;
+  reg(registers, Register::astat) = initial_status;
+  core.set_registers(registers);
+  static_cast<void>(core.install(image, 0));
+  const auto result = core.run(4);
+  registers.pc += unsigned_truncated.size();
+  reg(registers, Register::p0) = memory_word;
+  reg(registers, Register::r0) = product;
+  reg(registers, Register::r2) = mixed_product;
+  reg(registers, Register::r5) = mac_result;
+  reg(registers, Register::a0w) = a0_result;
+  reg(registers, Register::a1w) = a1_result;
+  reg(registers, Register::astat) = initial_status | overflow_with_sticky;
+  return result.progress.instructions == 4 && core.registers() == registers;
+}
 }
 
 int main() {
@@ -541,14 +588,16 @@ int main() {
       blackfin::CodeSpan{.address = integer_mac_entry,
                          .bytes = std::as_bytes(std::span(integer_mac))},
       blackfin::CodeSpan{.address = unsigned_integer_mac_entry,
-                         .bytes = std::as_bytes(std::span(unsigned_integer_mac))}};
+                         .bytes = std::as_bytes(std::span(unsigned_integer_mac))},
+      blackfin::CodeSpan{.address = unsigned_truncated_entry,
+                         .bytes = std::as_bytes(std::span(unsigned_truncated))}};
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
   const auto image = blackfin::Core::compile({.identity = "accumulator", .variants = variants});
   if (!image || !fullword_writeback(*image) || !bundle_execution(*image) ||
       !dual_and_limits(*image) || !parts_and_rounding(*image) || !mixed_arithmetic(*image) ||
       !signed_accumulator_limits(*image) || !add_without_extraction(*image) ||
       !redundant_sign_bits(*image) || !signed_integer_mac(*image) ||
-      !check_unsigned_integer_mac(*image)) {
+      !check_unsigned_integer_mac(*image) || !check_unsigned_truncation(*image)) {
     std::cerr << "Blackfin accumulator test failed\n";
     return EXIT_FAILURE;
   }
