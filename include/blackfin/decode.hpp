@@ -55,7 +55,14 @@ enum class Register : std::uint8_t {
   reti,
 };
 
-enum class Control : std::uint8_t { nop, return_subroutine, core_sync, return_interrupt };
+enum class Control : std::uint8_t {
+  nop,
+  return_subroutine,
+  core_sync,
+  return_interrupt,
+  system_sync,
+  idle,
+};
 
 enum class ImmediateWrite : std::uint8_t {
   low_half = 0,
@@ -84,6 +91,20 @@ struct PointerAdd {
   bool operator==(const PointerAdd &) const = default;
 };
 
+struct DataAdd {
+  Register destination;
+  std::int32_t immediate;
+  bool operator==(const DataAdd &) const = default;
+};
+
+struct PointerSum {
+  Register destination;
+  Register left;
+  Register right;
+  std::uint8_t shift;
+  bool operator==(const PointerSum &) const = default;
+};
+
 enum class LogicalOperation : std::uint8_t { set_bit, shift_left };
 
 struct LogicalImmediate {
@@ -107,7 +128,22 @@ struct StackPush {
   bool operator==(const StackPush &) const = default;
 };
 
-enum class StorePart : std::uint8_t { word, low_half, high_half };
+struct StackRegisters {
+  // Empty ranges begin at 8 for data registers or 6 for pointers.
+  std::uint8_t first_data;
+  std::uint8_t first_pointer;
+  bool push;
+  bool operator==(const StackRegisters &) const = default;
+};
+
+struct StackFrame {
+  std::uint32_t size;
+  bool link;
+  bool operator==(const StackFrame &) const = default;
+};
+
+enum class MemoryWidth : std::uint8_t { byte = 1, halfword = 2, word = 4 };
+enum class StorePart : std::uint8_t { word, low_half, high_half, low_byte };
 enum class PointerUpdate : std::uint8_t { none, increment, decrement };
 
 struct Store {
@@ -115,7 +151,33 @@ struct Store {
   Register source;
   StorePart part;
   PointerUpdate update{PointerUpdate::none};
+  std::int32_t displacement{};
   bool operator==(const Store &) const = default;
+};
+
+struct Load {
+  Register address;
+  Register destination;
+  MemoryWidth width;
+  bool sign_extend{};
+  PointerUpdate update{PointerUpdate::none};
+  std::int32_t displacement{};
+  bool operator==(const Load &) const = default;
+};
+
+enum class Comparison : std::uint8_t {
+  equal,
+  signed_less,
+  signed_at_most,
+  unsigned_less,
+  unsigned_at_most
+};
+
+struct Compare {
+  Register left;
+  std::variant<Register, std::int32_t> right;
+  Comparison operation;
+  bool operator==(const Compare &) const = default;
 };
 
 enum class LoopCount : std::uint8_t { keep, pointer, half_pointer };
@@ -136,18 +198,32 @@ struct Branch {
   bool operator==(const Branch &) const = default;
 };
 
+struct ConditionalBranch {
+  std::int32_t displacement;
+  bool when_set;
+  bool predict_taken;
+  bool operator==(const ConditionalBranch &) const = default;
+};
+
 struct Instruction {
   std::size_t size_bytes;
   std::variant<Control,
                ImmediateLoad,
                RegisterMove,
                PointerAdd,
+               DataAdd,
+               PointerSum,
                Store,
+               Load,
                LoopSetup,
                Branch,
+               ConditionalBranch,
+               Compare,
                LogicalImmediate,
                InterruptControl,
-               StackPush>
+               StackPush,
+               StackRegisters,
+               StackFrame>
       operation;
 
   bool operator==(const Instruction &) const = default;
