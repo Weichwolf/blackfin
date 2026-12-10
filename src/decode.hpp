@@ -194,6 +194,20 @@ struct PackedArithmetic {
   bool operator==(const PackedArithmetic &) const = default;
 };
 
+enum class PackedScale : std::uint8_t { none = 0, right = 2, left = 3 };
+
+struct QuadArithmetic {
+  Register sum_destination;
+  Register difference_destination;
+  Register left;
+  Register right;
+  PackedScale scale;
+  bool mixed;
+  bool saturate;
+  bool cross;
+  bool operator==(const QuadArithmetic &) const = default;
+};
+
 struct AccumulatorClear {
   std::uint8_t mask;
   bool operator==(const AccumulatorClear &) const = default;
@@ -474,6 +488,7 @@ struct Instruction {
                DagAdd,
                HalfwordArithmetic,
                PackedArithmetic,
+               QuadArithmetic,
                AccumulatorClear,
                AccumulatorLoad,
                AccumulatorShift,

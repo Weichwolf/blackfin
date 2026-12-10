@@ -30,11 +30,12 @@ constexpr auto old_rotate_destination = 0x98765432U;
 
 // GNU as 2.42, -mcpu=bf531, from bundle.s. The final alignment NOP is omitted.
 constexpr auto code = std::to_array<std::uint8_t>(
-    {0x04, 0xcc, 0x0a, 0x00, 0x02, 0x92, 0x03, 0x9d, 0x82, 0xce, 0x08, 0xc8, 0x0c, 0x93, 0x0d, 0x9d,
-     0x03, 0xc8, 0x00, 0x18, 0x09, 0x93, 0x01, 0x9d, 0x00, 0xcc, 0x35, 0x6e, 0x0c, 0x91, 0x00, 0x00,
-     0x82, 0xc6, 0xef, 0xc5, 0x00, 0x03, 0x80, 0xce, 0x03, 0x98, 0x04, 0x93, 0x00, 0x00, 0x07, 0xcc,
-     0x30, 0x88, 0x04, 0x93, 0x00, 0x00, 0x06, 0xce, 0x06, 0xc8, 0x04, 0x93, 0x00, 0x00, 0x0a, 0xce,
-     0x21, 0x82, 0x04, 0x91, 0x00, 0x00, 0x08, 0xcb, 0x21, 0x20, 0x04, 0x91, 0x00, 0x00});
+    {0x04, 0xcc, 0x0a, 0x00, 0x02, 0x92, 0x03, 0x9d, 0x82, 0xce, 0x08, 0xc8, 0x0c, 0x93, 0x0d,
+     0x9d, 0x03, 0xc8, 0x00, 0x18, 0x09, 0x93, 0x01, 0x9d, 0x00, 0xcc, 0x35, 0x6e, 0x0c, 0x91,
+     0x00, 0x00, 0x82, 0xc6, 0xef, 0xc5, 0x00, 0x03, 0x80, 0xce, 0x03, 0x98, 0x04, 0x93, 0x00,
+     0x00, 0x07, 0xcc, 0x30, 0x88, 0x04, 0x93, 0x00, 0x00, 0x06, 0xce, 0x06, 0xc8, 0x04, 0x93,
+     0x00, 0x00, 0x0a, 0xce, 0x21, 0x82, 0x04, 0x91, 0x00, 0x00, 0x08, 0xcb, 0x21, 0x20, 0x04,
+     0x91, 0x00, 0x00, 0x01, 0xcc, 0x0a, 0x02, 0x0a, 0x91, 0x00, 0x00});
 
 struct Access {
   bool write;
@@ -57,7 +58,8 @@ constexpr std::array expected_accesses{
     Access{.write = true, .address = p1, .value = 0x7fff1122U},
     Access{.write = true, .address = p1, .value = 0x7fffffffU},
     Access{.write = false, .address = p1, .value = old_rotate_destination},
-    Access{.write = false, .address = p1, .value = first_dag_word}};
+    Access{.write = false, .address = p1, .value = first_dag_word},
+    Access{.write = false, .address = p1, .value = addend}};
 
 struct Bus {
   std::size_t next{};
@@ -117,13 +119,13 @@ bool run_bundles(const blackfin::NativeImage &image) {
     return false;
   }
 
-  const auto remaining = core.run(12);
+  const auto remaining = core.run(10);
   auto expected = initial_registers();
   constexpr auto rotated_packed_result = 0x30000000U;
   constexpr auto deposited_result = 0x11223347U;
   constexpr auto multiplied_result = 0x10dd4fdeU;
   constexpr auto final_status = 0x02002020U;
-  expected.pc += code.size();
+  expected.pc += code.size() - bundle_size;
   reg(expected, Register::r0) = multiplied_result;
   reg(expected, Register::r1) = deposited_result;
   reg(expected, Register::r2) = rotated_packed_result;
@@ -133,9 +135,22 @@ bool run_bundles(const blackfin::NativeImage &image) {
   reg(expected, Register::r7) = 0x80000000U;
   reg(expected, Register::p0) = p1;
   reg(expected, Register::astat) = final_status;
-  return remaining.execution == ExecutionState::transfer && remaining.progress.instructions == 10 &&
-         core.progress().instructions == 11 && bus.next == expected_accesses.size() &&
-         core.registers() == expected;
+  if (remaining.execution != ExecutionState::yielded || remaining.progress.instructions != 10 ||
+      core.progress().instructions != 11 || bus.next != expected_accesses.size() - 1 ||
+      core.registers() != expected) {
+    return false;
+  }
+  const auto quad = core.run(2);
+  constexpr auto quad_sum = 0x41223347U;
+  constexpr auto quad_difference = 0xe1223347U;
+  constexpr auto quad_status = 0x02002022U;
+  expected.pc += bundle_size;
+  reg(expected, Register::r0) = quad_sum;
+  reg(expected, Register::r1) = quad_difference;
+  reg(expected, Register::r2) = addend;
+  reg(expected, Register::astat) = quad_status;
+  return quad.execution == ExecutionState::transfer && quad.progress.instructions == 1 &&
+         bus.next == expected_accesses.size() && core.registers() == expected;
 }
 
 bool reject_load(const blackfin::NativeImage &image) {
@@ -174,6 +189,19 @@ bool malformed_packets() noexcept {
          reject_packet(std::as_bytes(std::span(code)).first(4), blackfin::DecodeError::truncated);
 }
 
+bool malformed_quad_arithmetic() noexcept {
+  auto packet = code;
+  const auto quad = std::as_bytes(std::span(packet)).last(bundle_size);
+  const auto load_register = packet.size() - 4;
+  packet[load_register] = 0x08; // Load also writes the DSP sum destination, R0.
+  const auto duplicate_sum = reject_packet(quad, blackfin::DecodeError::invalid_encoding);
+  packet[load_register] = 0x09; // Load also writes the DSP difference destination, R1.
+  const auto duplicate_difference = reject_packet(quad, blackfin::DecodeError::invalid_encoding);
+  packet[load_register] = 0x0a;
+  packet[packet.size() - 5] = 0x00; // Both DSP results would write R0.
+  return duplicate_sum && duplicate_difference &&
+         reject_packet(quad, blackfin::DecodeError::invalid_encoding);
+}
 }
 
 int main() {
@@ -181,7 +209,8 @@ int main() {
       blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(code))}};
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
   const auto image = blackfin::Core::compile({.identity = "bundle", .variants = variants});
-  if (!image || !run_bundles(*image) || !reject_load(*image) || !malformed_packets()) {
+  if (!image || !run_bundles(*image) || !reject_load(*image) || !malformed_packets() ||
+      !malformed_quad_arithmetic()) {
     std::cerr << "Blackfin multi-issue instruction test failed\n";
     return EXIT_FAILURE;
   }

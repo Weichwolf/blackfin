@@ -173,6 +173,9 @@ private:
   void halfword(const HalfwordArithmetic &operation);
   void half_shift(const HalfwordShift &operation);
   void packed(const PackedArithmetic &operation);
+  void quad(const QuadArithmetic &operation);
+  SaturationResult scaled_arithmetic(
+      llvm::Value *left, llvm::Value *right, bool subtract, PackedScale scale, bool saturating);
   void clear_accumulators(const AccumulatorClear &operation);
   void load_accumulator(const AccumulatorLoad &operation);
   llvm::Value *read_accumulator(unsigned index);
@@ -770,6 +773,47 @@ void Lowering::packed(const PackedArithmetic &operation) {
   auto *const lower =
       builder_.CreateZExt(operation.cross ? high.value : low.value, builder_.getInt32Ty());
   write(operation.destination, builder_.CreateOr(builder_.CreateShl(upper, 16U), lower));
+}
+
+SaturationResult Lowering::scaled_arithmetic(
+    llvm::Value *left, llvm::Value *right, bool subtract, PackedScale scale, bool saturating) {
+  auto *result = subtract ? builder_.CreateSub(left, right) : builder_.CreateAdd(left, right);
+  if (scale == PackedScale::right) { result = builder_.CreateAShr(result, 1U); }
+  if (scale == PackedScale::left) { result = builder_.CreateShl(result, 1U); }
+  const auto clamped = saturate(result, 16, true);
+  return {.value = builder_.CreateTrunc(saturating ? clamped.value : result, builder_.getInt16Ty()),
+          .overflow = clamped.overflow};
+}
+
+void Lowering::quad(const QuadArithmetic &operation) {
+  auto *const left = read(operation.left);
+  auto *const right = read(operation.right);
+  auto *const wide = builder_.getInt64Ty();
+  auto *const left_high = builder_.CreateSExt(half(left, true), wide);
+  auto *const right_high = builder_.CreateSExt(half(right, true), wide);
+  auto *const left_low = builder_.CreateSExt(half(left, false), wide);
+  auto *const right_low = builder_.CreateSExt(half(right, false), wide);
+  const auto scale = operation.scale;
+  const auto saturating = operation.saturate;
+  const auto sum_high = scaled_arithmetic(left_high, right_high, false, scale, saturating);
+  const auto sum_low = scaled_arithmetic(left_low, right_low, operation.mixed, scale, saturating);
+  const auto diff_high = scaled_arithmetic(left_high, right_high, true, scale, saturating);
+  const auto diff_low = scaled_arithmetic(left_low, right_low, !operation.mixed, scale, saturating);
+
+  auto *const signs = builder_.CreateOr(builder_.CreateOr(nz(sum_high.value), nz(sum_low.value)),
+                                        builder_.CreateOr(nz(diff_high.value), nz(diff_low.value)));
+  auto *const overflow =
+      builder_.CreateOr(builder_.CreateOr(sum_high.overflow, sum_low.overflow),
+                        builder_.CreateOr(diff_high.overflow, diff_low.overflow));
+  update_status(zero_flag | negative_flag | overflow_flags,
+                builder_.CreateOr(signs, flag(overflow, overflow_flags | overflow_sticky)));
+
+  auto *const sum = builder_.CreateZExt(sum_low.value, builder_.getInt32Ty());
+  write(operation.sum_destination, replace_half(sum, true, sum_high.value));
+  auto *const upper = operation.cross ? diff_low.value : diff_high.value;
+  auto *const lower = operation.cross ? diff_high.value : diff_low.value;
+  auto *const difference = builder_.CreateZExt(lower, builder_.getInt32Ty());
+  write(operation.difference_destination, replace_half(difference, true, upper));
 }
 
 void Lowering::clear_accumulators(const AccumulatorClear &operation) {
@@ -1433,6 +1477,8 @@ bool Lowering::dsp_effects(const Instruction &decoded) {
     shift(*word_shift);
   } else if (const auto *lanes = std::get_if<PackedArithmetic>(&operation)) {
     packed(*lanes);
+  } else if (const auto *arithmetic = std::get_if<QuadArithmetic>(&operation)) {
+    quad(*arithmetic);
   } else if (const auto *clear = std::get_if<AccumulatorClear>(&operation)) {
     clear_accumulators(*clear);
   } else if (const auto *accumulator = std::get_if<AccumulatorLoad>(&operation)) {

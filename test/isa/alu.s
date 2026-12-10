@@ -87,3 +87,8 @@
   R0.L = R1.H * R2.H (IS);
   R0.H = R1.L * R2.L (IS);
   R1 = R1.H * R2.H (M, IS);
+  R0 = R1 +|+ R2, R1 = R1 -|- R2 (ASR);
+  R0 = R1 +|- R2, R1 = R1 -|+ R2 (SCO);
+  R0 = R1 +|+ R2, R1 = R1 -|- R2 (ASL);
+  R0 = R1 +|+ R2, R1 = R1 -|- R2 (S, ASL);
+  R0 = R1 +|+ R2, R1 = R1 -|- R2 (S, ASR);
