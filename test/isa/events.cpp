@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
+#include "blackfin/core.hpp"
+#include "blackfin/memory.hpp"
 #include "jit/llvm/prepare.hpp"
+#include "runtime.hpp"
 
 #include <array>
 #include <cstddef>
@@ -31,6 +34,22 @@ constexpr auto flags =
     std::to_array<std::uint8_t>({0x31, 0x38, 0x08, 0x4f, 0x16, 0x31, 0xf8, 0x4a, 0x1e, 0x31});
 constexpr auto raise = std::to_array<std::uint8_t>({0x9f, 0x00});
 constexpr auto push = std::to_array<std::uint8_t>({0x7b, 0x01});
+constexpr auto pop = std::to_array<std::uint8_t>({0x17,
+                                                  0x01,
+                                                  0x1e,
+                                                  0x01,
+                                                  0x19,
+                                                  0x01,
+                                                  0x10,
+                                                  0x01,
+                                                  0x20,
+                                                  0x01,
+                                                  0x26,
+                                                  0x01,
+                                                  0x34,
+                                                  0x01,
+                                                  0x3b,
+                                                  0x01});
 constexpr auto cli = std::to_array<std::uint8_t>({0x37, 0x00});
 constexpr auto rti = std::to_array<std::uint8_t>({0x11, 0x00});
 
@@ -115,11 +134,39 @@ bool check_interrupt_control_faults() {
          state.events.latched == irq15_bit && reg(state, Register::r7) == 0x801f;
 }
 
+bool check_interrupt_stack_restore() {
+  auto block = blackfin::PreparedBlock::prepare(entry, std::as_bytes(std::span(pop)));
+  if (!block) { return false; }
+  constexpr auto stack = 0x9800U;
+  constexpr auto astat = 0x0300106dU;
+  static constexpr std::array saved{
+      0xfffffff8U, 0x40U, 0x800000U, 0x800010U, 0xffffff80U, astat, 0x2001U, after_irq};
+  State state{.registers = {.pc = entry}};
+  state.events.active = irq15_bit;
+  reg(state, Register::sp) = stack;
+  if (block->run(state) != Stop::bus_fault || state.registers.pc != entry ||
+      reg(state, Register::sp) != stack || reg(state, Register::m3) != 0) {
+    return false;
+  }
+  const blackfin::Bus bus{.read = [](void *, auto width, auto address, auto &value) noexcept {
+    const auto index = (address - stack) / sizeof(std::uint32_t);
+    if (width != blackfin::MemoryWidth::word || index >= saved.size()) { return false; }
+    value = saved[index];
+    return true;
+  }};
+  return block->run(state, bus) == Stop::completed && state.registers.pc == entry + pop.size() &&
+         reg(state, Register::sp) == stack + sizeof(saved) &&
+         reg(state, Register::m3) == saved[0] && reg(state, Register::l2) == saved[1] &&
+         reg(state, Register::b1) == saved[2] && reg(state, Register::i0) == saved[3] &&
+         reg(state, Register::a0x) == 0x80U && reg(state, Register::astat) == astat &&
+         reg(state, Register::lt1) == 0x2000U && reg(state, Register::reti) == after_irq &&
+         state.events.active == (irq15_bit | interrupt_disable);
+}
 }
 
 int main() try {
   if (!check_reset_and_user_stacks() || !check_logical_flags() || !check_same_level_interrupt() ||
-      !check_interrupt_control_faults()) {
+      !check_interrupt_control_faults() || !check_interrupt_stack_restore()) {
     std::cerr << "Incorrect reset, flag, interrupt or supervisor stack behavior\n";
     return EXIT_FAILURE;
   }

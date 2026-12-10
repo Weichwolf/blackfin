@@ -190,6 +190,12 @@ decode_dsp_arithmetic(unsigned opcode, bool high, std::uint16_t suffix) noexcept
                                               .operation = UnaryOperation::absolute}};
   }
   if (opcode == 8U || opcode == 9U) { return decode_accumulator_alu(opcode, high, suffix); }
+  if (opcode == 10U && mode <= 1 && !high && !cross && !saturate) {
+    return Instruction{.size_bytes = word_bytes,
+                       .operation = DataUnary{.destination = destination,
+                                              .source = mode == 0 ? Register::a0x : Register::a1x,
+                                              .operation = UnaryOperation::move_low_half}};
+  }
   return std::unexpected(DecodeError::unsupported);
 }
 
@@ -688,6 +694,16 @@ std::expected<Instruction, DecodeError> decode_compare(std::uint16_t prefix) noe
           Compare{.left = left, .right = right, .operation = static_cast<Comparison>(operation)}};
 }
 
+std::expected<Instruction, DecodeError> decode_stack_register(std::uint16_t prefix) noexcept {
+  const auto group = (prefix >> 3U) & data_register_mask;
+  const bool push = (prefix & 0x0040U) != 0;
+  if (!push && group < 2U) { return std::unexpected(DecodeError::invalid_encoding); }
+  const auto reg = move_register(group, prefix & data_register_mask);
+  if (!reg) { return std::unexpected(DecodeError::unsupported); }
+  return Instruction{.size_bytes = halfword_bytes,
+                     .operation = StackRegister{.reg = *reg, .push = push}};
+}
+
 std::expected<Instruction, DecodeError> decode_stack_registers(std::uint16_t prefix) noexcept {
   constexpr auto data_enable = 0x0100U;
   constexpr auto pointer_enable = 0x0080U;
@@ -836,13 +852,9 @@ std::expected<Instruction, DecodeError> decode(std::span<const std::byte> bytes)
   constexpr auto register_move = 0x3000U;
   if ((prefix & register_move_mask) == register_move) { return decode_register_move(prefix); }
 
-  constexpr auto push_mask = 0xffc0U;
-  constexpr auto stack_push = 0x0140U;
-  if ((prefix & push_mask) == stack_push) {
-    const auto source = move_register((prefix >> 3U) & 7U, prefix & 7U);
-    if (!source) { return std::unexpected(DecodeError::unsupported); }
-    return Instruction{.size_bytes = halfword_bytes, .operation = StackPush{.source = *source}};
-  }
+  constexpr auto stack_register_mask = 0xff80U;
+  constexpr auto stack_register = 0x0100U;
+  if ((prefix & stack_register_mask) == stack_register) { return decode_stack_register(prefix); }
 
   constexpr auto conditional_move_mask = 0xfe00U;
   constexpr auto conditional_move = 0x0600U;

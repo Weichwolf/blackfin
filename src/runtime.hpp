@@ -51,6 +51,7 @@ enum class RuntimeOperation : std::uint8_t {
   read_byte,
   read_halfword,
   read_word,
+  mask_after_pop,
 };
 
 struct Runtime {

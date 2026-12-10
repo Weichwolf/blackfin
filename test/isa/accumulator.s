@@ -42,6 +42,9 @@ fixture_end:
   R3 = A1.X;
   R4 = A0.W;
   R5 = A1.W;
+  R0.L = A0.X;
+  A1.X = R1.L;
+  R1.L = A1.X;
 
 .section .text.saturate,"ax",@progbits
   A1 += R0.H * R1.H, A0 -= R0.L * R1.L (FU);

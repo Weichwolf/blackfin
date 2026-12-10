@@ -94,6 +94,7 @@ enum class UnaryOperation : std::uint8_t {
   invert,
   absolute,
   ones,
+  move_low_half,
 };
 
 struct DataUnary {
@@ -261,9 +262,10 @@ struct InterruptControl {
   bool operator==(const InterruptControl &) const = default;
 };
 
-struct StackPush {
-  Register source;
-  bool operator==(const StackPush &) const = default;
+struct StackRegister {
+  Register reg;
+  bool push;
+  bool operator==(const StackRegister &) const = default;
 };
 
 struct StackRegisters {
@@ -379,7 +381,7 @@ struct Instruction {
                Compare,
                LogicalImmediate,
                InterruptControl,
-               StackPush,
+               StackRegister,
                StackRegisters,
                StackFrame>
       operation;

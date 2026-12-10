@@ -143,6 +143,7 @@ private:
   void load(const Load &operation);
   void logical(const LogicalImmediate &operation);
   bool move(const RegisterMove &operation);
+  void write_register_move(Register destination, llvm::Value *value);
   bool control_effects(Control operation);
   bool stack_effects(const Instruction &decoded);
   bool dsp_effects(const Instruction &decoded);
@@ -185,7 +186,7 @@ private:
   llvm::Value *modified_index(Register reg, llvm::Value *position, llvm::Value *delta);
   void update_pointer(
       Register reg, llvm::Value *base, PointerUpdate action, MemoryWidth width, Register modifier);
-  void push(const StackPush &operation);
+  void stack_register(const StackRegister &operation);
   void stack_registers(const StackRegisters &operation);
   void stack_frame(const StackFrame &operation);
   void interrupt_control(const InterruptControl &operation);
@@ -470,9 +471,11 @@ void Lowering::binary(const DataBinary &operation) {
 void Lowering::unary(const DataUnary &operation) {
   auto *const source = read(operation.source);
   const auto kind = operation.operation;
-  if (kind == UnaryOperation::ones) {
-    auto *const count = builder_.CreateUnaryIntrinsic(llvm::Intrinsic::ctpop, source);
-    write_half(operation.destination, builder_.CreateTrunc(count, builder_.getInt16Ty()), false);
+  if (kind == UnaryOperation::ones || kind == UnaryOperation::move_low_half) {
+    auto *const value = kind == UnaryOperation::ones
+                            ? builder_.CreateUnaryIntrinsic(llvm::Intrinsic::ctpop, source)
+                            : source;
+    write_half(operation.destination, builder_.CreateTrunc(value, builder_.getInt16Ty()), false);
     return;
   }
   if (kind == UnaryOperation::absolute) {
@@ -951,13 +954,22 @@ void Lowering::load(const Load &operation) {
   update_pointer(operation.address, base, operation.update, operation.width, operation.modifier);
 }
 
-void Lowering::push(const StackPush &operation) {
-  if (requires_supervisor(operation.source)) { runtime_call(RuntimeOperation::require_supervisor); }
-  auto *const destination = builder_.CreateSub(read(Register::sp), builder_.getInt32(4));
-  store_at(destination, read(operation.source), StorePart::word);
-  latch_cycle_high(operation.source);
-  builder_.CreateStore(destination, location(Register::sp));
-  if (operation.source == Register::reti) { runtime_call(RuntimeOperation::unmask_after_push); }
+void Lowering::stack_register(const StackRegister &operation) {
+  const auto reg = operation.reg;
+  if (requires_supervisor(reg)) { runtime_call(RuntimeOperation::require_supervisor); }
+  auto *const sp = read(Register::sp);
+  auto *const word = builder_.getInt32(4);
+  if (operation.push) {
+    auto *const destination = builder_.CreateSub(sp, word);
+    store_at(destination, read(reg), StorePart::word);
+    latch_cycle_high(reg);
+    write(Register::sp, destination);
+    if (reg == Register::reti) { runtime_call(RuntimeOperation::unmask_after_push); }
+  } else {
+    write_register_move(reg, load_at(sp, MemoryWidth::word));
+    write(Register::sp, builder_.CreateAdd(sp, word));
+    if (reg == Register::reti) { runtime_call(RuntimeOperation::mask_after_pop); }
+  }
 }
 
 void Lowering::stack_registers(const StackRegisters &operation) {
@@ -1063,27 +1075,31 @@ llvm::Value *Lowering::branch_target(std::uint32_t address, const Branch &operat
   return read(std::get<Register>(operation.target));
 }
 
+void Lowering::write_register_move(Register destination, llvm::Value *value) {
+  if (destination == Register::lt0 || destination == Register::lt1) {
+    value = builder_.CreateAnd(value, ~1U);
+  }
+  if (destination == Register::astat) { value = builder_.CreateAnd(value, astat_mask); }
+  if (destination == Register::cycles2) {
+    builder_.CreateStore(value, cycles_high_);
+  } else {
+    write(destination, value);
+  }
+}
+
 bool Lowering::move(const RegisterMove &operation) {
   if (requires_supervisor(operation.source) || requires_supervisor(operation.destination)) {
     runtime_call(RuntimeOperation::require_supervisor);
   }
   auto *value = read(operation.source);
   latch_cycle_high(operation.source);
-  if (operation.destination == Register::lt0 || operation.destination == Register::lt1) {
-    value = builder_.CreateAnd(value, ~1U);
-  }
-  if (operation.destination == Register::astat) { value = builder_.CreateAnd(value, astat_mask); }
   if (operation.condition != MoveCondition::always) {
     auto *const cc = builder_.CreateAnd(read(Register::astat), condition_flag);
     auto *const taken = operation.condition == MoveCondition::if_set ? builder_.CreateIsNotNull(cc)
                                                                      : builder_.CreateIsNull(cc);
     value = builder_.CreateSelect(taken, value, read(operation.destination));
   }
-  if (operation.destination == Register::cycles2) {
-    builder_.CreateStore(value, cycles_high_);
-  } else {
-    write(operation.destination, value);
-  }
+  write_register_move(operation.destination, value);
   return operation.destination == Register::syscfg;
 }
 
@@ -1098,8 +1114,8 @@ bool Lowering::control_effects(Control operation) {
 
 bool Lowering::stack_effects(const Instruction &decoded) {
   const auto &operation = decoded.operation;
-  if (const auto *stack = std::get_if<StackPush>(&operation)) {
-    push(*stack);
+  if (const auto *stack = std::get_if<StackRegister>(&operation)) {
+    stack_register(*stack);
   } else if (const auto *registers = std::get_if<StackRegisters>(&operation)) {
     stack_registers(*registers);
   } else if (const auto *frame = std::get_if<StackFrame>(&operation)) {

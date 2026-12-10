@@ -155,6 +155,7 @@ Stop apply(Runtime &runtime,
     case RuntimeOperation::raise_interrupt: events.latched |= 1U << address; break;
     case RuntimeOperation::return_interrupt: return return_from_interrupt(state);
     case RuntimeOperation::unmask_after_push: events.active &= ~interrupt_disable; break;
+    case RuntimeOperation::mask_after_pop: events.active |= interrupt_disable; break;
     default: break;
   }
   return Stop::completed;

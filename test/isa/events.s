@@ -40,6 +40,16 @@ _start:
 .section .push,"ax"
   [--SP] = RETI;
 
+.section .pop,"ax"
+  M3 = [SP++];
+  L2 = [SP++];
+  B1 = [SP++];
+  I0 = [SP++];
+  A0.X = [SP++];
+  ASTAT = [SP++];
+  LT1 = [SP++];
+  RETI = [SP++];
+
 .section .cli,"ax"
   CLI R7;
 
