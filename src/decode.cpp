@@ -694,6 +694,16 @@ std::expected<Instruction, DecodeError> decode_compare(std::uint16_t prefix) noe
           Compare{.left = left, .right = right, .operation = static_cast<Comparison>(operation)}};
 }
 
+std::expected<Instruction, DecodeError> decode_stack_register(std::uint16_t prefix) noexcept {
+  const auto group = (prefix >> 3U) & data_register_mask;
+  const bool push = (prefix & 0x0040U) != 0;
+  if (!push && group < 2U) { return std::unexpected(DecodeError::invalid_encoding); }
+  const auto reg = move_register(group, prefix & data_register_mask);
+  if (!reg) { return std::unexpected(DecodeError::unsupported); }
+  return Instruction{.size_bytes = halfword_bytes,
+                     .operation = StackRegister{.reg = *reg, .push = push}};
+}
+
 std::expected<Instruction, DecodeError> decode_stack_registers(std::uint16_t prefix) noexcept {
   constexpr auto data_enable = 0x0100U;
   constexpr auto pointer_enable = 0x0080U;
@@ -844,15 +854,7 @@ std::expected<Instruction, DecodeError> decode(std::span<const std::byte> bytes)
 
   constexpr auto stack_register_mask = 0xff80U;
   constexpr auto stack_register = 0x0100U;
-  if ((prefix & stack_register_mask) == stack_register) {
-    const auto group = (prefix >> 3U) & data_register_mask;
-    const bool push = (prefix & 0x0040U) != 0;
-    if (!push && group < 2U) { return std::unexpected(DecodeError::invalid_encoding); }
-    const auto reg = move_register(group, prefix & data_register_mask);
-    if (!reg) { return std::unexpected(DecodeError::unsupported); }
-    return Instruction{.size_bytes = halfword_bytes,
-                       .operation = StackRegister{.reg = *reg, .push = push}};
-  }
+  if ((prefix & stack_register_mask) == stack_register) { return decode_stack_register(prefix); }
 
   constexpr auto conditional_move_mask = 0xfe00U;
   constexpr auto conditional_move = 0x0600U;

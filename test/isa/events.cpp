@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
+#include "blackfin/core.hpp"
+#include "blackfin/memory.hpp"
 #include "jit/llvm/prepare.hpp"
+#include "runtime.hpp"
 
 #include <array>
 #include <cstddef>
