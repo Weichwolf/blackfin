@@ -161,6 +161,8 @@ private:
   void unary(const DataUnary &operation);
   void dsp_negate(const DataUnary &operation, llvm::Value *source);
   void pack_halves(const PackHalves &operation);
+  void bit_field(const BitField &operation);
+  llvm::Value *field_mask(llvm::Value *length);
   void pointer_compute(const PointerCompute &operation);
   llvm::Value *half(llvm::Value *value, bool high);
   llvm::Value *replace_half(llvm::Value *word, bool high, llvm::Value *value);
@@ -535,6 +537,45 @@ void Lowering::pack_halves(const PackHalves &operation) {
   auto *const low = half(read(operation.low_source), operation.select_high_from_low);
   auto *const word = builder_.CreateZExt(low, builder_.getInt32Ty());
   write(operation.destination, replace_half(word, true, high));
+}
+
+llvm::Value *Lowering::field_mask(llvm::Value *length) {
+  auto *const one = builder_.getInt32(1);
+  return builder_.CreateSub(builder_.CreateShl(one, length), one);
+}
+
+void Lowering::bit_field(const BitField &operation) {
+  auto *const pattern = read(operation.pattern);
+  auto *const source = read(operation.source);
+  auto *const length = builder_.CreateAnd(pattern, word_bits - 1U);
+  auto *const position = builder_.CreateAnd(builder_.CreateLShr(pattern, 8U), word_bits - 1U);
+  auto *result_width = length;
+  llvm::Value *result = nullptr;
+  if (operation.deposit) {
+    auto *const width = builder_.CreateBinaryIntrinsic(
+        llvm::Intrinsic::umin, length, builder_.getInt32(halfword_bits));
+    auto *const mask = field_mask(width);
+    auto *const foreground = builder_.CreateAnd(builder_.CreateLShr(pattern, halfword_bits), mask);
+    auto *const preserve_mask = operation.sign_extend
+                                    ? field_mask(position)
+                                    : builder_.CreateNot(builder_.CreateShl(mask, position));
+    auto *const preserved = builder_.CreateAnd(source, preserve_mask);
+    result = builder_.CreateOr(preserved, builder_.CreateShl(foreground, position));
+    if (operation.sign_extend) {
+      result_width = builder_.CreateBinaryIntrinsic(
+          llvm::Intrinsic::umin, builder_.CreateAdd(width, position), builder_.getInt32(word_bits));
+    }
+  } else {
+    result = builder_.CreateAnd(builder_.CreateLShr(source, position), field_mask(length));
+  }
+  if (operation.sign_extend) {
+    // Both an empty field and a full word need no shift. The empty field is zero.
+    auto *const shift = builder_.CreateAnd(
+        builder_.CreateSub(builder_.getInt32(word_bits), result_width), word_bits - 1U);
+    result = builder_.CreateAShr(builder_.CreateShl(result, shift), shift);
+  }
+  update_status(zero_flag | negative_flag | carry_flags | overflow_flags, nz(result));
+  write(operation.destination, result);
 }
 
 void Lowering::unary(const DataUnary &operation) {
@@ -1328,6 +1369,8 @@ bool Lowering::dsp_effects(const Instruction &decoded) {
   const auto &operation = decoded.operation;
   if (const auto *pack = std::get_if<PackHalves>(&operation)) {
     pack_halves(*pack);
+  } else if (const auto *field = std::get_if<BitField>(&operation)) {
+    bit_field(*field);
   } else if (const auto *dag = std::get_if<DagAdd>(&operation)) {
     write(dag->index, modified_index(dag->index, read(dag->index), read(dag->modifier)));
   } else if (const auto *half = std::get_if<HalfwordArithmetic>(&operation)) {

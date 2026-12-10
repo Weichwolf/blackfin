@@ -78,3 +78,7 @@
   R1 = R1.H * R2.L (FU);
   R0.L = R1.L * R2.L (FU);
   R0.H = R1.H * R2.L, R0.L = R1.L * R2.L (FU);
+  R0 = DEPOSIT (R0, R1);
+  R0 = DEPOSIT (R0, R1) (X);
+  R0 = EXTRACT (R0, R1.L) (Z);
+  R0 = EXTRACT (R0, R1.L) (X);
