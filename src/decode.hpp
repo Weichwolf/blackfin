@@ -232,13 +232,15 @@ struct StackFrame {
 };
 
 enum class StorePart : std::uint8_t { word, low_half, high_half, low_byte };
-enum class PointerUpdate : std::uint8_t { none, increment, decrement };
+enum class LoadPart : std::uint8_t { word, low_half, high_half };
+enum class PointerUpdate : std::uint8_t { none, increment, decrement, modifier };
 
 struct Store {
   Register address;
   Register source;
   StorePart part;
   PointerUpdate update{PointerUpdate::none};
+  Register modifier{Register::m0};
   std::int32_t displacement{};
   bool operator==(const Store &) const = default;
 };
@@ -248,7 +250,9 @@ struct Load {
   Register destination;
   MemoryWidth width;
   bool sign_extend{};
+  LoadPart part{LoadPart::word};
   PointerUpdate update{PointerUpdate::none};
+  Register modifier{Register::m0};
   std::int32_t displacement{};
   bool operator==(const Load &) const = default;
 };
