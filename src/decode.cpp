@@ -401,6 +401,17 @@ std::expected<Instruction, DecodeError> decode_ones(std::uint16_t suffix) noexce
                                             .operation = UnaryOperation::ones}};
 }
 
+Instruction decode_bit_field(std::uint16_t suffix) noexcept {
+  constexpr auto deposit_bit = 0x8000U;
+  constexpr auto sign_extend_bit = 0x4000U;
+  return Instruction{.size_bytes = word_bytes,
+                     .operation = BitField{.destination = data_register(suffix >> 9U),
+                                           .source = data_register(suffix),
+                                           .pattern = data_register(suffix >> 3U),
+                                           .deposit = (suffix & deposit_bit) != 0,
+                                           .sign_extend = (suffix & sign_extend_bit) != 0}};
+}
+
 std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::byte> bytes,
                                                           std::uint16_t prefix) noexcept {
   constexpr auto arithmetic_mask = 0xffc0U;
@@ -412,6 +423,7 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
   constexpr auto immediate_half_shift = 0xc680U;
   constexpr auto pack_halves = 0xc604U;
   constexpr auto signbits_ones = 0xc606U;
+  constexpr auto bit_field = 0xc60aU;
   constexpr auto fractional_mode_mask = 0xfff0U;
   constexpr auto fractional_mac_mask = 0xff60U;
   constexpr auto fractional_mac_form = 0xc000U;
@@ -429,7 +441,7 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
   if (!arithmetic && !fractional_mac && !fractional_multiply &&
       shift_form != immediate_word_shift && shift_form != immediate_half_shift &&
       shift_form != immediate_accumulator_shift && prefix != signbits_ones &&
-      shift_form != register_word_shift && prefix != pack_halves) {
+      shift_form != register_word_shift && prefix != pack_halves && prefix != bit_field) {
     return std::unexpected(DecodeError::unsupported);
   }
   if (bytes.size() < word_bytes) { return std::unexpected(DecodeError::truncated); }
@@ -452,6 +464,7 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
   if (shift_form == immediate_half_shift) { return decode_dsp_half_shift(suffix); }
   if (shift_form == immediate_accumulator_shift) { return decode_accumulator_shift(suffix); }
   if (prefix == pack_halves) { return decode_pack_halves(suffix); }
+  if (prefix == bit_field) { return decode_bit_field(suffix); }
   return decode_ones(suffix);
 }
 

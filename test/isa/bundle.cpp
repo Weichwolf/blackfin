@@ -30,10 +30,11 @@ constexpr auto old_rotate_destination = 0x98765432U;
 
 // GNU as 2.42, -mcpu=bf531, from bundle.s. The final alignment NOP is omitted.
 constexpr auto code = std::to_array<std::uint8_t>(
-    {0x04, 0xcc, 0x0a, 0x00, 0x02, 0x92, 0x03, 0x9d, 0x82, 0xce, 0x08, 0xc8, 0x0c, 0x93, 0x0d, 0x9d,
-     0x03, 0xc8, 0x00, 0x18, 0x09, 0x93, 0x01, 0x9d, 0x00, 0xcc, 0x35, 0x6e, 0x0c, 0x91, 0x00, 0x00,
-     0x82, 0xc6, 0xef, 0xc5, 0x00, 0x03, 0x80, 0xce, 0x03, 0x98, 0x04, 0x93, 0x00, 0x00, 0x07, 0xcc,
-     0x30, 0x88, 0x04, 0x93, 0x00, 0x00, 0x06, 0xce, 0x06, 0xc8, 0x04, 0x93, 0x00, 0x00});
+    {0x04, 0xcc, 0x0a, 0x00, 0x02, 0x92, 0x03, 0x9d, 0x82, 0xce, 0x08, 0xc8, 0x0c, 0x93,
+     0x0d, 0x9d, 0x03, 0xc8, 0x00, 0x18, 0x09, 0x93, 0x01, 0x9d, 0x00, 0xcc, 0x35, 0x6e,
+     0x0c, 0x91, 0x00, 0x00, 0x82, 0xc6, 0xef, 0xc5, 0x00, 0x03, 0x80, 0xce, 0x03, 0x98,
+     0x04, 0x93, 0x00, 0x00, 0x07, 0xcc, 0x30, 0x88, 0x04, 0x93, 0x00, 0x00, 0x06, 0xce,
+     0x06, 0xc8, 0x04, 0x93, 0x00, 0x00, 0x0a, 0xce, 0x21, 0x82, 0x04, 0x91, 0x00, 0x00});
 
 struct Access {
   bool write;
@@ -42,8 +43,8 @@ struct Access {
   bool operator==(const Access &) const = default;
 };
 
-// The original packets use GNU BF531 bus traces. The final two check the
-// core's deferred DSP writes when a parallel store reads the destination.
+// The original packets use GNU BF531 bus traces. The later packets check that
+// DSP and memory slots read registers before either slot writes them.
 constexpr std::array expected_accesses{
     Access{.write = true, .address = p0, .value = 1},
     Access{.write = false, .address = i0, .value = first_dag_word},
@@ -54,7 +55,8 @@ constexpr std::array expected_accesses{
     Access{.write = false, .address = p1, .value = addend},
     Access{.write = true, .address = p1, .value = addend},
     Access{.write = true, .address = p1, .value = 0x7fff1122U},
-    Access{.write = true, .address = p1, .value = 0x7fffffffU}};
+    Access{.write = true, .address = p1, .value = 0x7fffffffU},
+    Access{.write = false, .address = p1, .value = old_rotate_destination}};
 
 struct Bus {
   std::size_t next{};
@@ -114,23 +116,23 @@ bool run_bundles(const blackfin::NativeImage &image) {
     return false;
   }
 
-  const auto remaining = core.run(10);
+  const auto remaining = core.run(11);
   auto expected = initial_registers();
   constexpr auto rotated_packed_result = 0x30000000U;
-  constexpr auto population_count_result = 0x7fff0002U;
-  constexpr auto final_status = 0x02003024U;
+  constexpr auto deposited_result = 0x11223347U;
+  constexpr auto final_status = 0x02002020U;
   expected.pc += code.size();
   reg(expected, Register::r0) = 0x80000000U;
-  reg(expected, Register::r1) = first_dag_word;
+  reg(expected, Register::r1) = deposited_result;
   reg(expected, Register::r2) = rotated_packed_result;
   reg(expected, Register::r3) = first_dag_word;
-  reg(expected, Register::r4) = population_count_result;
+  reg(expected, Register::r4) = old_rotate_destination;
   reg(expected, Register::r5) = second_dag_word;
   reg(expected, Register::r7) = 0x80000000U;
   reg(expected, Register::p0) = p1;
   reg(expected, Register::astat) = final_status;
-  return remaining.execution == ExecutionState::transfer && remaining.progress.instructions == 8 &&
-         core.progress().instructions == 9 && bus.next == expected_accesses.size() &&
+  return remaining.execution == ExecutionState::transfer && remaining.progress.instructions == 9 &&
+         core.progress().instructions == 10 && bus.next == expected_accesses.size() &&
          core.registers() == expected;
 }
 

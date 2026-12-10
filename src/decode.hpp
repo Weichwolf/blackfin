@@ -147,6 +147,15 @@ struct PackHalves {
   bool operator==(const PackHalves &) const = default;
 };
 
+struct BitField {
+  Register destination;
+  Register source;
+  Register pattern;
+  bool deposit;
+  bool sign_extend;
+  bool operator==(const BitField &) const = default;
+};
+
 struct DagAdd {
   Register index;
   Register modifier;
@@ -445,6 +454,7 @@ struct Instruction {
                DataUnary,
                PointerCompute,
                PackHalves,
+               BitField,
                DagAdd,
                HalfwordArithmetic,
                PackedArithmetic,
