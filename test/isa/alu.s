@@ -94,3 +94,5 @@
   R0 = R1 +|+ R2, R1 = R1 -|- R2 (S, ASR);
   R0.L = R1.L * R2.L (IU);
   R0.H = R1.H * R2.H (M), R0.L = R1.L * R2.L (IU);
+  R0 = -R1 (V);
+  R0 = -R0 (V);

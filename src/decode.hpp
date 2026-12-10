@@ -113,6 +113,7 @@ enum class UnaryOperation : std::uint8_t {
   move_low_half,
   dsp_negate,
   dsp_saturating_negate,
+  vector_negate,
 };
 
 struct DataUnary {

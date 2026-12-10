@@ -254,6 +254,14 @@ decode_dsp_arithmetic(unsigned opcode, bool high, std::uint16_t suffix) noexcept
                                               .source = mode == 0 ? Register::a0x : Register::a1x,
                                               .operation = UnaryOperation::move_low_half}};
   }
+  if (opcode == 15U && mode == 3U && !high && !cross && !saturate) {
+    constexpr auto reserved = 0x01c7U;
+    if ((suffix & reserved) != 0) { return std::unexpected(DecodeError::invalid_encoding); }
+    return Instruction{.size_bytes = word_bytes,
+                       .operation = DataUnary{.destination = destination,
+                                              .source = left,
+                                              .operation = UnaryOperation::vector_negate}};
+  }
   return std::unexpected(DecodeError::unsupported);
 }
 

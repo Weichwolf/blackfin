@@ -172,6 +172,7 @@ private:
   void unary(const DataUnary &operation);
   void count_sign_bits(const SignBits &operation);
   void dsp_negate(const DataUnary &operation, llvm::Value *source);
+  void vector_negate(const DataUnary &operation, llvm::Value *source);
   void pack_halves(const PackHalves &operation);
   void bit_field(const BitField &operation);
   llvm::Value *field_mask(llvm::Value *length);
@@ -622,6 +623,10 @@ void Lowering::bit_field(const BitField &operation) {
 void Lowering::unary(const DataUnary &operation) {
   auto *const source = read(operation.source);
   const auto kind = operation.operation;
+  if (kind == UnaryOperation::vector_negate) {
+    vector_negate(operation, source);
+    return;
+  }
   if (kind == UnaryOperation::dsp_negate || kind == UnaryOperation::dsp_saturating_negate) {
     dsp_negate(operation, source);
     return;
@@ -664,6 +669,21 @@ void Lowering::unary(const DataUnary &operation) {
     update_status(zero_flag | negative_flag | carry_flags | overflow_flags, nz(result));
   }
   write(operation.destination, result);
+}
+
+void Lowering::vector_negate(const DataUnary &operation, llvm::Value *source) {
+  auto *const zero = builder_.getInt16(0);
+  const auto high = compute_arithmetic(zero, half(source, true), true, true);
+  const auto low = compute_arithmetic(zero, half(source, false), true, true);
+  // Vector negate combines both carries in AC0 and preserves AC1 (see pp. 19-46/19-47).
+  auto *const carry = flag(builder_.CreateOr(high.carry, low.carry), carry_flags);
+  auto *const overflow =
+      flag(builder_.CreateOr(high.overflow, low.overflow), overflow_flags | overflow_sticky);
+  auto *const signs = builder_.CreateOr(nz(high.value), nz(low.value));
+  update_status(zero_flag | negative_flag | carry_flags | overflow_flags,
+                builder_.CreateOr(signs, builder_.CreateOr(carry, overflow)));
+  auto *const lower = builder_.CreateZExt(low.value, builder_.getInt32Ty());
+  write(operation.destination, replace_half(lower, true, high.value));
 }
 
 void Lowering::count_sign_bits(const SignBits &operation) {
