@@ -272,6 +272,13 @@ RunResult Core::run(std::uint64_t instruction_budget) {
     const auto address = state.registers.pc;
     const auto *span = impl_->installed == nullptr ? nullptr : impl_->installed->find(address);
     if (span == nullptr) {
+      const auto pending = service_interrupts(state);
+      if (pending != Stop::completed) {
+        state.fault = {.reason = fault_reason(pending), .address = address};
+        state.execution = ExecutionState::fault;
+        break;
+      }
+      if (state.registers.pc != address) { continue; }
       state.execution = ExecutionState::transfer;
       break;
     }
