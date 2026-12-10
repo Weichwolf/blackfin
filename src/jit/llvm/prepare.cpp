@@ -123,6 +123,15 @@ struct MacStatus {
   llvm::Value *bits;
 };
 
+constexpr bool integer_multiply(MultiplyMode mode) noexcept {
+  return mode == MultiplyMode::signed_integer || mode == MultiplyMode::unsigned_integer;
+}
+
+constexpr bool signed_multiply(MultiplyMode mode, bool mixed) noexcept {
+  return mixed ||
+         (mode != MultiplyMode::unsigned_fractional && mode != MultiplyMode::unsigned_integer);
+}
+
 constexpr std::array accumulator_words{Register::a0w, Register::a1w};
 constexpr std::array accumulator_extensions{Register::a0x, Register::a1x};
 
@@ -189,8 +198,8 @@ private:
                               const std::array<llvm::Value *, 2> &sources,
                               unsigned index,
                               MacStatus &status);
-  llvm::Value *
-  product_writeback(llvm::Value *value, bool fullword, MultiplyMode mode, MacStatus &status);
+  llvm::Value *product_writeback(
+      llvm::Value *value, bool fullword, MultiplyMode mode, bool mixed, MacStatus &status);
   void multiply_accumulate(const DspMac &operation);
   void multiply(const DspMultiply &operation);
   void rotate(const Rotate &operation);
@@ -910,12 +919,12 @@ void Lowering::add_accumulators(const AccumulatorAdd &operation) {
 llvm::Value *Lowering::multiply_halves(const std::array<llvm::Value *, 2> &halves,
                                        MultiplyMode mode,
                                        bool mixed) {
-  const bool signed_operands = mode != MultiplyMode::unsigned_fractional;
+  const bool signed_operands = signed_multiply(mode, mixed);
   auto *const wide = builder_.getInt64Ty();
   auto *const left = builder_.CreateIntCast(halves[0], wide, signed_operands);
   auto *const right = builder_.CreateIntCast(halves[1], wide, signed_operands && !mixed);
   auto *const product = builder_.CreateMul(left, right);
-  const bool shift = signed_operands && !mixed && mode != MultiplyMode::signed_integer;
+  const bool shift = signed_operands && !mixed && !integer_multiply(mode);
   // The doubled positive boundary product fits in the 40-bit accumulator.
   return shift ? builder_.CreateShl(product, 1U) : product;
 }
@@ -924,7 +933,7 @@ llvm::Value *Lowering::mac_accumulate(const MacLane &lane,
                                       const std::array<llvm::Value *, 2> &sources,
                                       unsigned index,
                                       MacStatus &status) {
-  const bool signed_result = lane.mode != MultiplyMode::unsigned_fractional;
+  const bool signed_result = signed_multiply(lane.mode, lane.mixed);
   auto *const bits = read_accumulator(index);
   auto *const wide = builder_.getInt64Ty();
   auto *const accumulator =
@@ -950,11 +959,9 @@ llvm::Value *Lowering::mac_accumulate(const MacLane &lane,
   return bounded.value;
 }
 
-llvm::Value *Lowering::product_writeback(llvm::Value *value,
-                                         bool fullword,
-                                         MultiplyMode mode,
-                                         MacStatus &status) {
-  const bool narrow_fraction = !fullword && mode != MultiplyMode::signed_integer;
+llvm::Value *Lowering::product_writeback(
+    llvm::Value *value, bool fullword, MultiplyMode mode, bool mixed, MacStatus &status) {
+  const bool narrow_fraction = !fullword && !integer_multiply(mode);
   if (narrow_fraction && mode != MultiplyMode::truncated_fractional) {
     auto *const bias =
         builder_.CreateIsNotNull(builder_.CreateAnd(read(Register::astat), biased_rounding));
@@ -965,7 +972,7 @@ llvm::Value *Lowering::product_writeback(llvm::Value *value,
     value = builder_.CreateAdd(value, adjustment);
   }
   if (narrow_fraction) { value = builder_.CreateAShr(value, halfword_bits); }
-  const bool signed_result = mode != MultiplyMode::unsigned_fractional;
+  const bool signed_result = signed_multiply(mode, mixed);
   const auto bounded = saturate(value, fullword ? word_bits : halfword_bits, signed_result);
   status.mask |= overflow_flags;
   status.bits =
@@ -984,7 +991,8 @@ void Lowering::multiply_accumulate(const DspMac &operation) {
     if (lane.operation == MacOperation::read && !lane.writeback) { continue; }
     auto *const accumulator = mac_accumulate(lane, sources, index, status);
     if (!lane.writeback) { continue; }
-    auto *const value = product_writeback(accumulator, operation.fullword, lane.mode, status);
+    auto *const value =
+        product_writeback(accumulator, operation.fullword, lane.mode, lane.mixed, status);
     if (lane.operation == MacOperation::read) {
       status.mask |= zero_flag | negative_flag;
       status.bits = builder_.CreateOr(status.bits, nz(value));
@@ -1009,9 +1017,10 @@ void Lowering::multiply(const DspMultiply &operation) {
     const auto &lane = operation.lanes[index];
     if (!lane.enabled) { continue; }
     const std::array halves{half(left_word, lane.left_high), half(right_word, lane.right_high)};
-    auto *const product =
-        multiply_halves(halves, operation.mode, operation.mixed_high && index != 0);
-    auto *const value = product_writeback(product, operation.fullword, operation.mode, status);
+    const bool mixed = operation.mixed_high && index != 0;
+    auto *const product = multiply_halves(halves, operation.mode, mixed);
+    auto *const value =
+        product_writeback(product, operation.fullword, operation.mode, mixed, status);
     if (operation.fullword) {
       write(operation.result_register(index), value);
     } else {

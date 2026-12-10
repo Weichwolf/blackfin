@@ -78,3 +78,9 @@ fixture_end:
   R0 = (A0 += R2.L * R1.L) (IS);
   A1 = R1.H * R2.H (M), A0 = R1.L * R2.L (IS);
   R3.H = (A1 += R1.H * R2.H) (IS);
+
+.section .text.unsigned-integer-mac,"ax"
+  R0 = (A0 += R2.H * R2.H) (IU);
+  R0 = (A0 -= R1.H * R2.H) (IU);
+  R1 = (A1 += R1.H * R2.H) (M, IU);
+  R0.L = (A0 = R1.L * R2.L) (IU);

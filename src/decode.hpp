@@ -241,6 +241,7 @@ enum class MultiplyMode : std::uint8_t {
   truncated_fractional = 2,
   unsigned_fractional = 4,
   signed_integer = 8,
+  unsigned_integer = 12,
 };
 
 struct MacLane {
