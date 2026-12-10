@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+
+#include "blackfin/memory.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+
+namespace blackfin {
+
+enum class Register : std::uint8_t {
+  r0,
+  r1,
+  r2,
+  r3,
+  r4,
+  r5,
+  r6,
+  r7,
+  p0,
+  p1,
+  p2,
+  p3,
+  p4,
+  p5,
+  sp,
+  fp,
+  i0,
+  i1,
+  i2,
+  i3,
+  m0,
+  m1,
+  m2,
+  m3,
+  b0,
+  b1,
+  b2,
+  b3,
+  l0,
+  l1,
+  l2,
+  l3,
+  lc0,
+  lc1,
+  lt0,
+  lt1,
+  lb0,
+  lb1,
+  rets,
+  astat,
+  usp,
+  syscfg,
+  reti,
+};
+
+struct Registers {
+  std::array<std::uint32_t, static_cast<std::size_t>(Register::reti) + 1> values = [] {
+    std::array<std::uint32_t, static_cast<std::size_t>(Register::reti) + 1> initial{};
+    constexpr auto reset_system_config = 0x30U;
+    initial[static_cast<std::size_t>(Register::syscfg)] = reset_system_config;
+    return initial;
+  }();
+  std::uint32_t pc{};
+  bool operator==(const Registers &) const = default;
+};
+
+struct CoreEvents {
+  static constexpr std::uint32_t reset_mask = 0x1f;
+  static constexpr std::uint32_t reset_active = 0x12;
+
+  std::array<std::uint32_t, 16> vectors{};
+  std::uint32_t override_to_reset{};
+  std::uint32_t mask{reset_mask};
+  std::uint32_t active{reset_active};
+  std::uint32_t latched{};
+  std::uint32_t supervisor_sp{};
+  bool operator==(const CoreEvents &) const = default;
+};
+
+enum class ExecutionState : std::uint8_t { ready, waiting, yielded, transfer, fault };
+
+enum class FaultReason : std::uint8_t {
+  none,
+  memory,
+  misaligned_load,
+  misaligned_store,
+  misaligned_target,
+  illegal_supervisor_resource,
+  unprepared_entry,
+};
+
+struct Fault {
+  FaultReason reason{FaultReason::none};
+  std::uint32_t address{};
+  bool operator==(const Fault &) const = default;
+};
+
+struct Progress {
+  std::uint64_t instructions{};
+  bool operator==(const Progress &) const = default;
+};
+
+struct State {
+  Registers registers{};
+  CoreEvents events{};
+  Progress progress{};
+  ExecutionState execution{ExecutionState::ready};
+  Fault fault{};
+  bool operator==(const State &) const = default;
+};
+
+struct RunResult {
+  ExecutionState execution;
+  // Completed instructions in this call. State holds the cumulative count.
+  Progress progress;
+  Fault fault;
+};
+
+struct CodeSpan {
+  std::uint32_t address;
+  std::span<const std::byte> bytes;
+};
+
+struct CodeVariant {
+  std::uint32_t id;
+  std::span<const CodeSpan> spans;
+};
+
+struct CodeImage {
+  std::string_view identity;
+  std::span<const CodeVariant> variants;
+};
+
+enum class CodeSelection : std::uint8_t { complete_spans, basic_blocks };
+
+struct CompileOptions {
+  CodeSelection selection{CodeSelection::complete_spans};
+  // In basic-block mode, build from each span's first address, preserving
+  // encoded control-flow and stopping before an unsupported instruction.
+  std::size_t block_instruction_limit{64};
+  std::optional<std::uint32_t> stop_before;
+};
+
+struct PreparationError {
+  std::uint32_t address;
+  std::string detail;
+};
+
+struct PreparationReport {
+  std::string identity;
+  std::uint64_t native_bytes{};
+};
+
+class NativeImage {
+public:
+  NativeImage() = default;
+  [[nodiscard]] PreparationReport report() const;
+
+private:
+  struct Impl;
+  std::shared_ptr<const Impl> impl_;
+  friend class Core;
+};
+
+class Snapshot {
+public:
+  Snapshot() = default;
+
+private:
+  State state_;
+  NativeImage image_;
+  std::uint32_t variant_{};
+  friend class Core;
+};
+
+// One owner thread. Compile performs all native preparation before install.
+// Invoke mutators while stopped. A synchronous Io callback can request_yield.
+class Core {
+public:
+  explicit Core(Memory memory = Memory::external(), const Io *io = nullptr);
+  ~Core();
+  Core(const Core &) = delete;
+  Core &operator=(const Core &) = delete;
+  Core(Core &&) = delete;
+  Core &operator=(Core &&) = delete;
+
+  [[nodiscard]] static std::string_view compiler_identity() noexcept;
+  [[nodiscard]] static std::expected<NativeImage, PreparationError>
+  compile(const CodeImage &image, const CompileOptions &options = {});
+  [[nodiscard]] PreparationReport install(const NativeImage &image, std::uint32_t variant);
+
+  [[nodiscard]] const State &state() const noexcept;
+  [[nodiscard]] Registers registers() const noexcept;
+  [[nodiscard]] Progress progress() const noexcept;
+  void set_registers(const Registers &registers) noexcept;
+  void set_memory(Memory memory);
+  [[nodiscard]] Snapshot save() const;
+  // Restore CPU state and the prepared variant. Memory belongs to the caller.
+  void restore(const Snapshot &snapshot);
+  void reset(std::uint32_t address = 0) noexcept;
+
+  [[nodiscard]] RunResult run(std::uint64_t instruction_budget);
+  void request_yield() noexcept;
+  void resume_from_stop() noexcept;
+  void latch_interrupt(std::uint8_t source) noexcept;
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+}

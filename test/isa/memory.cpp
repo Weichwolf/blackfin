@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-#include "blackfin/decode.hpp"
-#include "blackfin/execution.hpp"
+#include "decode.hpp"
+#include "jit/llvm/prepare.hpp"
 
 #include <array>
 #include <cstddef>
@@ -72,7 +72,7 @@ struct Memory {
 };
 
 std::uint32_t &reg(State &state, Register name) noexcept {
-  return state.registers[static_cast<std::size_t>(name)];
+  return state.registers.values[static_cast<std::size_t>(name)];
 }
 
 bool scalar_transfers() {
@@ -82,12 +82,12 @@ bool scalar_transfers() {
   const bool initialized = memory.put(0x8001, 1, 0x80) && memory.put(0x8002, 2, 0x80ab) &&
                            memory.put(0x8004, 4, 0x8100) && memory.put(0x8008, 4, 0x12670035) &&
                            memory.put(0x8010, 4, 0x31415926);
-  State state{.pc = entry};
+  State state{.registers = {.pc = entry}};
   reg(state, Register::p0) = 0x8001;
   reg(state, Register::p2) = 3;
   reg(state, Register::fp) = 0x8018;
-  if (!initialized || block->run(state, memory.bus()) != Stop::idle || state.pc != entry + 0x28 ||
-      memory.reads != 6 || memory.fences != 1) {
+  if (!initialized || block->run(state, memory.bus()) != Stop::idle ||
+      state.registers.pc != entry + 0x28 || memory.reads != 6 || memory.fences != 1) {
     return false;
   }
   std::uint32_t byte{};
@@ -107,23 +107,23 @@ bool load_faults() {
   auto block = blackfin::PreparedBlock::prepare(entry, instruction);
   if (!block) { return false; }
   Memory memory;
-  State state{.pc = entry};
+  State state{.registers = {.pc = entry}};
   reg(state, Register::p0) = base + 1;
   reg(state, Register::r1) = 0x10000;
   if (block->run(state, memory.bus()) != Stop::misaligned_load || memory.reads != 0 ||
-      state.pc != entry || reg(state, Register::p0) != base + 1) {
+      state.registers.pc != entry || reg(state, Register::p0) != base + 1) {
     return false;
   }
   reg(state, Register::p0) = entry;
   return block->run(state, memory.bus()) == Stop::bus_fault && memory.reads == 1 &&
-         state.pc == entry && reg(state, Register::p0) == entry &&
+         state.registers.pc == entry && reg(state, Register::p0) == entry &&
          reg(state, Register::r1) == 0x10000;
 }
 
 bool stack_frames() {
   auto block = blackfin::PreparedBlock::prepare(entry, std::as_bytes(std::span(frames)));
   if (!block) { return false; }
-  State state{.pc = entry};
+  State state{.registers = {.pc = entry}};
   Memory memory;
   constexpr auto stack = 0x8280U;
   constexpr auto saved_frame = 0x8290U;
@@ -135,11 +135,12 @@ bool stack_frames() {
   reg(state, Register::r7) = 0x3040;
   reg(state, Register::p4) = 0x8090;
   reg(state, Register::p5) = 0x8094;
-  return block->run(state, memory.bus()) == Stop::completed && state.pc == entry + frames.size() &&
-         memory.reads == 6 && reg(state, Register::sp) == stack &&
-         reg(state, Register::fp) == saved_frame && reg(state, Register::rets) == saved_return &&
-         reg(state, Register::r6) == 0x1020 && reg(state, Register::r7) == 0x3040 &&
-         reg(state, Register::p4) == 0x8090 && reg(state, Register::p5) == 0x8094;
+  return block->run(state, memory.bus()) == Stop::completed &&
+         state.registers.pc == entry + frames.size() && memory.reads == 6 &&
+         reg(state, Register::sp) == stack && reg(state, Register::fp) == saved_frame &&
+         reg(state, Register::rets) == saved_return && reg(state, Register::r6) == 0x1020 &&
+         reg(state, Register::r7) == 0x3040 && reg(state, Register::p4) == 0x8090 &&
+         reg(state, Register::p5) == 0x8094;
 }
 
 }

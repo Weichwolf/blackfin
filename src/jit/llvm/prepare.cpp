@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
-#include "blackfin/execution.hpp"
+#include "jit/llvm/prepare.hpp"
 
-#include "blackfin/decode.hpp"
+#include "blackfin/core.hpp"
+#include "blackfin/memory.hpp"
+#include "decode.hpp"
 #include "runtime.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +32,7 @@
 #include <string>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace blackfin {
 namespace {
@@ -44,7 +48,8 @@ constexpr auto overflow_sticky = 1U << 25U;
 constexpr auto condition_flag = 1U << 5U;
 constexpr auto entry_symbol = "blackfin_block";
 using Dispatch = decltype(&Runtime::dispatch);
-using NativeEntry = std::uint32_t (*)(std::uint32_t *, std::uint32_t *, Runtime *, Dispatch);
+using NativeEntry = std::uint32_t (*)(
+    std::uint32_t *, std::uint32_t *, Runtime *, Dispatch, std::uint64_t *, const std::uint8_t *);
 
 std::uint32_t sign_extend(std::uint16_t immediate) noexcept {
   return static_cast<std::uint32_t>(
@@ -106,6 +111,8 @@ private:
   llvm::Value *pc_;
   llvm::Value *runtime_;
   llvm::Value *dispatch_;
+  llvm::Value *remaining_;
+  llvm::Value *yield_;
   llvm::BasicBlock *resume_;
   llvm::BasicBlock *exit_;
   llvm::BasicBlock *next_;
@@ -118,13 +125,15 @@ Lowering::Lowering(llvm::Module &module) : builder_(module.getContext()) {
   dispatch_type_ =
       llvm::FunctionType::get(builder_.getInt64Ty(), {pointer, word, word, word}, false);
   auto *const entry_type =
-      llvm::FunctionType::get(word, {pointer, pointer, pointer, pointer}, false);
+      llvm::FunctionType::get(word, {pointer, pointer, pointer, pointer, pointer, pointer}, false);
   function_ =
       llvm::Function::Create(entry_type, llvm::Function::ExternalLinkage, entry_symbol, module);
   registers_ = function_->getArg(0);
   pc_ = function_->getArg(1);
   runtime_ = function_->getArg(2);
   dispatch_ = function_->getArg(3);
+  remaining_ = function_->getArg(4);
+  yield_ = function_->getArg(5);
   const auto new_block = [&module, this](const char *name) {
     return llvm::BasicBlock::Create(module.getContext(), name, function_);
   };
@@ -133,7 +142,7 @@ Lowering::Lowering(llvm::Module &module) : builder_(module.getContext()) {
   next_ = new_block("guest");
   exit_ = new_block("exit");
   builder_.SetInsertPoint(entry);
-  builder_.CreateBr(next_);
+  builder_.CreateBr(resume_);
   builder_.SetInsertPoint(resume_);
   targets_ = builder_.CreateSwitch(builder_.CreateLoad(word, pc_), exit_);
   builder_.SetInsertPoint(exit_);
@@ -682,6 +691,11 @@ void Lowering::instruction(std::uint32_t address, const Instruction &decoded) {
   builder_.SetInsertPoint(next_);
   next_ = llvm::BasicBlock::Create(builder_.getContext(), "guest", function_, exit_);
 
+  auto *const remaining = builder_.CreateLoad(builder_.getInt64Ty(), remaining_);
+  auto *const yield = builder_.CreateLoad(builder_.getInt8Ty(), yield_);
+  fail_if(builder_.CreateOr(builder_.CreateIsNull(remaining), builder_.CreateIsNotNull(yield)),
+          Stop::yielded);
+
   const auto sequential = address + static_cast<std::uint32_t>(decoded.size_bytes);
   const auto *branch = std::get_if<Branch>(&decoded.operation);
   const auto *control = std::get_if<Control>(&decoded.operation);
@@ -714,6 +728,7 @@ void Lowering::instruction(std::uint32_t address, const Instruction &decoded) {
     next_pc = builder_.CreateSelect(taken, destination, fallthrough);
   }
   builder_.CreateStore(next_pc, pc_);
+  builder_.CreateStore(builder_.CreateSub(remaining, builder_.getInt64(1)), remaining_);
   if (control != nullptr && *control == Control::idle) {
     builder_.CreateRet(builder_.getInt32(static_cast<std::uint32_t>(Stop::idle)));
     return;
@@ -753,7 +768,8 @@ const char *decode_error(DecodeError error) noexcept {
 struct PreparedBlock::Implementation {
   std::unique_ptr<llvm::orc::LLJIT> loader;
   NativeEntry entry;
-  std::uint32_t address;
+  std::vector<std::uint32_t> entries;
+  std::uint64_t native_size;
 };
 
 PreparedBlock::PreparedBlock(std::unique_ptr<Implementation> implementation) noexcept
@@ -783,10 +799,12 @@ PreparedBlock::prepare(std::uint32_t address, std::span<const std::byte> bytes) 
   module.setTargetTriple(host->getTargetTriple().str());
   module.setDataLayout((*machine)->createDataLayout());
   Lowering lowering(module);
+  std::vector<std::uint32_t> entries;
   auto pc = address;
   while (!bytes.empty()) {
     const auto decoded = decode(bytes);
     if (!decoded) { return preparation_error(pc, decode_error(decoded.error())); }
+    entries.push_back(pc);
     lowering.instruction(pc, *decoded);
     bytes = bytes.subspan(decoded->size_bytes);
     pc += static_cast<std::uint32_t>(decoded->size_bytes);
@@ -799,6 +817,7 @@ PreparedBlock::prepare(std::uint32_t address, std::span<const std::byte> bytes) 
 
   auto object = llvm::orc::SimpleCompiler(**machine)(module);
   if (!object) { return preparation_error(address, llvm::toString(object.takeError())); }
+  const auto native_size = (*object)->getBufferSize();
   auto loader = llvm::orc::LLJITBuilder().setJITTargetMachineBuilder(std::move(*host)).create();
   if (!loader) { return preparation_error(address, llvm::toString(loader.takeError())); }
   if (auto error = (*loader)->addObjectFile(std::move(*object))) {
@@ -806,17 +825,45 @@ PreparedBlock::prepare(std::uint32_t address, std::span<const std::byte> bytes) 
   }
   auto entry = (*loader)->lookup(entry_symbol);
   if (!entry) { return preparation_error(address, llvm::toString(entry.takeError())); }
-  return PreparedBlock(std::make_unique<Implementation>(Implementation{
-      .loader = std::move(*loader), .entry = entry->toPtr<NativeEntry>(), .address = address}));
+  return PreparedBlock(
+      std::make_unique<Implementation>(Implementation{.loader = std::move(*loader),
+                                                      .entry = entry->toPtr<NativeEntry>(),
+                                                      .entries = std::move(entries),
+                                                      .native_size = native_size}));
 }
 
 Stop PreparedBlock::run(State &state, const Bus &bus) const noexcept {
-  if (!implementation_ || state.pc != implementation_->address) { return Stop::wrong_entry; }
+  if (!implementation_ || state.registers.pc != implementation_->entries.front()) {
+    return Stop::wrong_entry;
+  }
+  auto remaining = std::numeric_limits<std::uint64_t>::max();
+  return run_from(state, bus, remaining, 0);
+}
+
+bool PreparedBlock::contains(std::uint32_t address) const noexcept {
+  return implementation_ && std::binary_search(implementation_->entries.begin(),
+                                               implementation_->entries.end(),
+                                               address);
+}
+
+std::uint64_t PreparedBlock::native_size() const noexcept {
+  return implementation_->native_size;
+}
+
+Stop PreparedBlock::run_from(State &state,
+                             const Bus &bus,
+                             std::uint64_t &remaining,
+                             const std::uint8_t &yield) const noexcept {
+  const auto address = state.registers.pc;
   const auto pending = service_interrupts(state);
-  if (pending != Stop::completed || state.pc != implementation_->address) { return pending; }
+  if (pending != Stop::completed || state.registers.pc != address) { return pending; }
   Runtime runtime{.state = state, .bus = bus};
-  return static_cast<Stop>(
-      implementation_->entry(state.registers.data(), &state.pc, &runtime, &Runtime::dispatch));
+  return static_cast<Stop>(implementation_->entry(state.registers.values.data(),
+                                                  &state.registers.pc,
+                                                  &runtime,
+                                                  &Runtime::dispatch,
+                                                  &remaining,
+                                                  &yield));
 }
 
 }

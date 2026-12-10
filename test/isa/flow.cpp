@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-#include "blackfin/decode.hpp"
-#include "blackfin/execution.hpp"
+#include "decode.hpp"
+#include "jit/llvm/prepare.hpp"
 
 #include <array>
 #include <cstddef>
@@ -57,19 +57,19 @@ struct Recorder {
 };
 
 std::uint32_t &reg(State &state, Register name) noexcept {
-  return state.registers[static_cast<std::size_t>(name)];
+  return state.registers.values[static_cast<std::size_t>(name)];
 }
 
 bool check_nested_loops() {
   const auto code = std::as_bytes(std::span(fixture));
   auto block = blackfin::PreparedBlock::prepare(entry, code);
   if (!block) { return false; }
-  State state{.pc = entry};
+  State state{.registers = {.pc = entry}};
   reg(state, Register::p0) = memory;
   reg(state, Register::r0) = payload;
   Recorder recorder;
   const blackfin::Bus bus{.context = &recorder, .access = Recorder::access};
-  return block->run(state, bus) == Stop::completed && state.pc == entry + code.size() &&
+  return block->run(state, bus) == Stop::completed && state.registers.pc == entry + code.size() &&
          recorder.writes == expected && recorder.count == expected.size() &&
          reg(state, Register::p0) == expected.back().address && reg(state, Register::lc0) == 0 &&
          reg(state, Register::lc1) == 0 &&
@@ -82,7 +82,7 @@ bool check_rejected_loop_store() {
   const auto code = std::as_bytes(std::span(fixture)).subspan(store_offset, 2);
   auto block = blackfin::PreparedBlock::prepare(entry, code);
   if (!block) { return false; }
-  State state{.pc = entry};
+  State state{.registers = {.pc = entry}};
   reg(state, Register::p0) = memory;
   reg(state, Register::r0) = payload;
   reg(state, Register::lc0) = 3;
@@ -90,20 +90,20 @@ bool check_rejected_loop_store() {
   reg(state, Register::lt0) = entry;
   Recorder recorder{.limit = 1};
   const blackfin::Bus bus{.context = &recorder, .access = Recorder::access};
-  return block->run(state, bus) == Stop::bus_fault && state.pc == entry && recorder.count == 1 &&
-         recorder.writes[0] == expected[0] && reg(state, Register::p0) == memory + 4 &&
-         reg(state, Register::lc0) == 2;
+  return block->run(state, bus) == Stop::bus_fault && state.registers.pc == entry &&
+         recorder.count == 1 && recorder.writes[0] == expected[0] &&
+         reg(state, Register::p0) == memory + 4 && reg(state, Register::lc0) == 2;
 }
 
 bool check_return_exit() {
   const auto code = std::as_bytes(std::span(fixture)).subspan(return_offset, 2);
   auto block = blackfin::PreparedBlock::prepare(entry, code);
   if (!block) { return false; }
-  State state{.pc = entry};
+  State state{.registers = {.pc = entry}};
   reg(state, Register::rets) = memory | 1;
-  if (block->run(state) != Stop::misaligned_target || state.pc != entry) { return false; }
+  if (block->run(state) != Stop::misaligned_target || state.registers.pc != entry) { return false; }
   reg(state, Register::rets) = memory;
-  return block->run(state) == Stop::completed && state.pc == memory;
+  return block->run(state) == Stop::completed && state.registers.pc == memory;
 }
 
 bool check_disabled_loop() {
@@ -111,12 +111,12 @@ bool check_disabled_loop() {
       std::to_array<std::uint8_t>({0x08, 0x3c, 0x89, 0x31, 0x82, 0xe0, 0x02, 0x00, 0x00, 0x92});
   auto block = blackfin::PreparedBlock::prepare(entry, std::as_bytes(std::span(code)));
   if (!block) { return false; }
-  State state{.pc = entry};
+  State state{.registers = {.pc = entry}};
   reg(state, Register::p0) = memory;
   reg(state, Register::r0) = memory | 1;
   Recorder recorder;
   const blackfin::Bus bus{.context = &recorder, .access = Recorder::access};
-  return block->run(state, bus) == Stop::completed && state.pc == entry + code.size() &&
+  return block->run(state, bus) == Stop::completed && state.registers.pc == entry + code.size() &&
          recorder.count == 1 && reg(state, Register::r1) == memory &&
          reg(state, Register::lc0) == 0 && reg(state, Register::lt0) == entry + 8;
 }

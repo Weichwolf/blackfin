@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-#include "blackfin/decode.hpp"
-#include "blackfin/execution.hpp"
+#include "decode.hpp"
+#include "jit/llvm/prepare.hpp"
 
 #include <array>
 #include <cstddef>
@@ -132,14 +132,14 @@ constexpr std::array tests{
 };
 
 std::uint32_t &reg(State &state, Register name) noexcept {
-  return state.registers[static_cast<std::size_t>(name)];
+  return state.registers.values[static_cast<std::size_t>(name)];
 }
 
 bool check(const Test &test) {
   auto block = blackfin::PreparedBlock::prepare(
       entry, std::as_bytes(std::span(code)).subspan(test.offset, test.size));
   if (!block) { return false; }
-  State state{.pc = entry};
+  State state{.registers = {.pc = entry}};
   reg(state, Register::r0) = r0;
   reg(state, Register::r1) = test.r1;
   reg(state, Register::r2) = test.r2;
@@ -149,7 +149,7 @@ bool check(const Test &test) {
   const auto stop = block->run(state, {});
   const auto result = reg(state, test.pointer ? Register::p0 : Register::r0);
   const auto flags = reg(state, Register::astat);
-  if (stop != Stop::completed || state.pc != entry + test.size || result != test.result ||
+  if (stop != Stop::completed || state.registers.pc != entry + test.size || result != test.result ||
       flags != test.flags) {
     std::cerr << std::hex << "ALU instruction at fixture offset 0x" << test.offset
               << " returned value 0x" << result << " and ASTAT 0x" << flags << " (expected 0x"

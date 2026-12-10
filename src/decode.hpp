@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
+#include "blackfin/core.hpp"
+#include "blackfin/memory.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -8,52 +11,6 @@
 #include <variant>
 
 namespace blackfin {
-
-enum class Register : std::uint8_t {
-  r0,
-  r1,
-  r2,
-  r3,
-  r4,
-  r5,
-  r6,
-  r7,
-  p0,
-  p1,
-  p2,
-  p3,
-  p4,
-  p5,
-  sp,
-  fp,
-  i0,
-  i1,
-  i2,
-  i3,
-  m0,
-  m1,
-  m2,
-  m3,
-  b0,
-  b1,
-  b2,
-  b3,
-  l0,
-  l1,
-  l2,
-  l3,
-  lc0,
-  lc1,
-  lt0,
-  lt1,
-  lb0,
-  lb1,
-  rets,
-  astat,
-  usp,
-  syscfg,
-  reti,
-};
 
 enum class Control : std::uint8_t {
   nop,
@@ -218,7 +175,6 @@ struct StackFrame {
   bool operator==(const StackFrame &) const = default;
 };
 
-enum class MemoryWidth : std::uint8_t { byte = 1, halfword = 2, word = 4 };
 enum class StorePart : std::uint8_t { word, low_half, high_half, low_byte };
 enum class PointerUpdate : std::uint8_t { none, increment, decrement };
 

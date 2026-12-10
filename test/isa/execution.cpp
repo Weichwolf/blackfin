@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-#include "blackfin/execution.hpp"
-
-#include "blackfin/decode.hpp"
+#include "decode.hpp"
+#include "jit/llvm/prepare.hpp"
 
 #include <array>
 #include <cstddef>
@@ -53,7 +52,7 @@ struct Recorder {
 };
 
 std::uint32_t &reg(blackfin::State &state, Register name) noexcept {
-  return state.registers[static_cast<std::size_t>(name)];
+  return state.registers.values[static_cast<std::size_t>(name)];
 }
 
 }
@@ -66,10 +65,10 @@ int main() try {
     return EXIT_FAILURE;
   }
 
-  blackfin::State state{.pc = entry};
+  blackfin::State state{.registers = {.pc = entry}};
   Recorder recorder;
   const blackfin::Bus bus{.context = &recorder, .access = Recorder::access};
-  if (prepared->run(state, bus) != Stop::completed || state.pc != entry + bytes.size() ||
+  if (prepared->run(state, bus) != Stop::completed || state.registers.pc != entry + bytes.size() ||
       recorder.accepted != expected.size() || recorder.accesses != expected ||
       reg(state, Register::p2) != expected[1].address ||
       reg(state, Register::lc0) != expected[2].value ||
@@ -77,15 +76,15 @@ int main() try {
     std::cerr << "Wrong startup register or bus result\n";
     return EXIT_FAILURE;
   }
-  if (prepared->run(state, bus) != Stop::wrong_entry || state.pc != entry + bytes.size() ||
-      recorder.accepted != expected.size()) {
+  if (prepared->run(state, bus) != Stop::wrong_entry ||
+      state.registers.pc != entry + bytes.size() || recorder.accepted != expected.size()) {
     std::cerr << "Block executed at the wrong guest PC\n";
     return EXIT_FAILURE;
   }
 
-  state = {.pc = entry};
+  state = {.registers = {.pc = entry}};
   recorder = {.maximum = 1};
-  if (prepared->run(state, bus) != Stop::bus_fault || state.pc != entry + 0xe ||
+  if (prepared->run(state, bus) != Stop::bus_fault || state.registers.pc != entry + 0xe ||
       recorder.accepted != 1 || reg(state, Register::p2) != expected[1].address ||
       reg(state, Register::lc0) != 0) {
     std::cerr << "Bus failure did not preserve the fault PC and preceding effects\n";
@@ -95,11 +94,11 @@ int main() try {
   constexpr std::size_t store_offset = 0xa;
   auto unaligned =
       blackfin::PreparedBlock::prepare(entry + store_offset, bytes.subspan(store_offset, 2));
-  state = {.pc = entry + store_offset};
+  state = {.registers = {.pc = entry + store_offset}};
   reg(state, Register::p2) = 3;
   recorder = {};
   if (!unaligned || unaligned->run(state, bus) != Stop::misaligned_store ||
-      state.pc != entry + store_offset || recorder.accepted != 0) {
+      state.registers.pc != entry + store_offset || recorder.accepted != 0) {
     std::cerr << "Misaligned word reached the bus\n";
     return EXIT_FAILURE;
   }

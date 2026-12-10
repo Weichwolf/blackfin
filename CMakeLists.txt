@@ -12,13 +12,19 @@ option(BLACKFIN_BUILD_TESTING "Build Blackfin instruction tests" ${PROJECT_IS_TO
 option(BLACKFIN_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-add_library(blackfin_core STATIC src/decode.cpp src/execution.cpp src/runtime.cpp)
+add_library(blackfin_core STATIC
+  src/core.cpp
+  src/decode.cpp
+  src/memory.cpp
+  src/runtime.cpp
+  src/jit/llvm/prepare.cpp)
 add_library(blackfin::core ALIAS blackfin_core)
 set_target_properties(blackfin_core PROPERTIES EXPORT_NAME core CXX_EXTENSIONS OFF)
 target_compile_features(blackfin_core PUBLIC cxx_std_23)
 target_include_directories(blackfin_core PUBLIC
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
   "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+target_include_directories(blackfin_core PRIVATE src)
 target_include_directories(blackfin_core SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
 llvm_map_components_to_libnames(blackfin_llvm Core OrcJIT native nativecodegen)
 target_link_libraries(blackfin_core PRIVATE ${blackfin_llvm})
@@ -34,7 +40,7 @@ configure_package_config_file(cmake/blackfinConfig.cmake.in
 write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/blackfinConfigVersion.cmake"
   COMPATIBILITY SameMajorVersion)
 install(TARGETS blackfin_core EXPORT blackfinTargets ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
-install(FILES include/blackfin/decode.hpp include/blackfin/execution.hpp
+install(FILES include/blackfin/core.hpp include/blackfin/memory.hpp
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/blackfin")
 install(FILES LICENSE THIRD_PARTY.txt DESTINATION "${CMAKE_INSTALL_DATADIR}/blackfin")
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/blackfinConfig.cmake"
@@ -43,12 +49,13 @@ install(EXPORT blackfinTargets NAMESPACE blackfin:: DESTINATION "${package_dir}"
 
 if(BLACKFIN_BUILD_TESTING)
   enable_testing()
-  foreach(suite IN ITEMS decode execution flow events memory alu)
+  foreach(suite IN ITEMS decode execution flow events memory alu core)
     add_executable(blackfin_${suite}_test test/isa/${suite}.cpp)
     set_target_properties(blackfin_${suite}_test PROPERTIES CXX_EXTENSIONS OFF)
+    target_include_directories(blackfin_${suite}_test PRIVATE src)
     target_link_libraries(blackfin_${suite}_test PRIVATE blackfin::core)
     target_compile_options(blackfin_${suite}_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror)
     add_test(NAME isa.${suite} COMMAND blackfin_${suite}_test)
   endforeach()
-  set_tests_properties(isa.flow isa.events isa.memory isa.alu PROPERTIES TIMEOUT 10)
+  set_tests_properties(isa.flow isa.events isa.memory isa.alu isa.core PROPERTIES TIMEOUT 10)
 endif()

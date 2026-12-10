@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+
+#include "blackfin/memory.hpp"
+#include "runtime.hpp"
+
+namespace blackfin {
+
+class MemoryBus {
+public:
+  explicit MemoryBus(Memory memory, const Io *io) noexcept : memory_(memory), io_(io) {}
+
+  [[nodiscard]] Bus bindings() noexcept;
+
+  void set_memory(Memory memory) noexcept { memory_ = memory; }
+
+private:
+  [[nodiscard]] const Ram *find(std::uint32_t address, MemoryWidth width) const noexcept;
+  [[nodiscard]] bool
+  read(MemoryWidth width, std::uint32_t address, std::uint32_t &value) const noexcept;
+  [[nodiscard]] bool
+  write(MemoryWidth width, std::uint32_t address, std::uint32_t value) const noexcept;
+  [[nodiscard]] bool
+  access(BusOperation operation, std::uint32_t address, std::uint32_t value) const noexcept;
+
+  Memory memory_;
+  const Io *io_;
+};
+
+}

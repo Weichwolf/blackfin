@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include "blackfin/memory.hpp"
+
+#include "memory_bus.hpp"
+#include "runtime.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <stdexcept>
+#include <utility>
+
+namespace blackfin {
+namespace {
+
+constexpr auto address_space = std::uint64_t{1} << 32U;
+constexpr auto byte_bits = 8U;
+
+std::uint64_t end_of(const Ram &region) noexcept {
+  return std::uint64_t{region.first} + region.bytes.size();
+}
+
+void validate(const Ram &region) {
+  if (region.bytes.empty() || region.bytes.size() > address_space - region.first) {
+    throw std::invalid_argument("Blackfin RAM window is empty or exceeds its address space");
+  }
+}
+
+}
+
+Memory Memory::unified(std::span<std::byte> bytes) {
+  return window({.bytes = bytes});
+}
+
+Memory Memory::window(Ram ram) {
+  validate(ram);
+  return Memory(ram);
+}
+
+Memory Memory::mapped(std::span<const Ram> regions) {
+  if (regions.empty()) { throw std::invalid_argument("Blackfin mapped memory requires windows"); }
+  for (std::size_t index = 0; index < regions.size(); ++index) {
+    const auto &region = regions[index];
+    validate(region);
+    for (const auto &prior : regions.first(index)) {
+      if (region.first < end_of(prior) && prior.first < end_of(region)) {
+        throw std::invalid_argument("Blackfin RAM windows overlap");
+      }
+    }
+  }
+  return Memory(regions);
+}
+
+std::span<const Ram> Memory::regions() const noexcept {
+  if (!regions_.empty()) { return regions_; }
+  if (ram_.bytes.empty()) { return {}; }
+  return {&ram_, 1};
+}
+
+const Ram *MemoryBus::find(std::uint32_t address, MemoryWidth width) const noexcept {
+  const auto end = std::uint64_t{address} + static_cast<std::size_t>(width);
+  for (const auto &region : memory_.regions()) {
+    if (address < end_of(region) && region.first < end) { return &region; }
+  }
+  return nullptr;
+}
+
+bool MemoryBus::read(MemoryWidth width,
+                     std::uint32_t address,
+                     std::uint32_t &value) const noexcept {
+  const auto *region = find(address, width);
+  if (region == nullptr) {
+    return io_ != nullptr && io_->read != nullptr && io_->read(io_->owner, address, width, value);
+  }
+  if (!region->readable || address < region->first) { return false; }
+  const auto offset = static_cast<std::size_t>(address - region->first);
+  const auto size = static_cast<std::size_t>(width);
+  if (size > region->bytes.size() - offset) { return false; }
+  value = 0;
+  unsigned shift{};
+  for (const auto byte : region->bytes.subspan(offset, size)) {
+    value |= std::to_integer<std::uint32_t>(byte) << shift;
+    shift += byte_bits;
+  }
+  return true;
+}
+
+bool MemoryBus::write(MemoryWidth width,
+                      std::uint32_t address,
+                      std::uint32_t value) const noexcept {
+  const auto *region = find(address, width);
+  if (region == nullptr) {
+    return io_ != nullptr && io_->write != nullptr && io_->write(io_->owner, address, width, value);
+  }
+  if (!region->writable || address < region->first) { return false; }
+  const auto offset = static_cast<std::size_t>(address - region->first);
+  const auto size = static_cast<std::size_t>(width);
+  if (size > region->bytes.size() - offset) { return false; }
+  for (auto &byte : region->bytes.subspan(offset, size)) {
+    byte = static_cast<std::byte>(value);
+    value >>= byte_bits;
+  }
+  return true;
+}
+
+bool MemoryBus::access(BusOperation operation,
+                       std::uint32_t address,
+                       std::uint32_t value) const noexcept {
+  switch (operation) {
+    case BusOperation::write_byte: return write(MemoryWidth::byte, address, value);
+    case BusOperation::write_halfword: return write(MemoryWidth::halfword, address, value);
+    case BusOperation::write_word: return write(MemoryWidth::word, address, value);
+    case BusOperation::core_sync:
+    case BusOperation::system_sync:
+      return io_ == nullptr || io_->synchronize == nullptr ||
+             io_->synchronize(io_->owner,
+                              operation == BusOperation::core_sync ? Synchronization::core
+                                                                   : Synchronization::system);
+  }
+  std::unreachable();
+}
+
+Bus MemoryBus::bindings() noexcept {
+  return {
+      .context = this,
+      .access =
+          [](void *owner, auto operation, auto address, auto value) noexcept {
+            return static_cast<MemoryBus *>(owner)->access(operation, address, value);
+          },
+      .read =
+          [](void *owner, MemoryWidth width, std::uint32_t address, std::uint32_t &value) noexcept {
+            return static_cast<MemoryBus *>(owner)->read(width, address, value);
+          }};
+}
+
+}

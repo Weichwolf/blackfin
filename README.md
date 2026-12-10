@@ -1,7 +1,7 @@
 # blackfin
 
 Independent Blackfin core, initially targeting the Analog Devices ADSP-BF531.
-The project follows the standalone library layout of `sharc` and `dsp56300`.
+The project follows the standalone core layout used by Blofeld and Lead A1.
 The library decodes an initial scalar instruction subset and prepares guest
 instruction ranges as host-native code. [Architecture](doc/architecture.md) · [ISA coverage](doc/isa-coverage.md) ·
 [Objective](OBJECTIVE.md) · [License](LICENSE)
@@ -15,7 +15,8 @@ ctest --preset strict
 ```
 
 The library target is `blackfin::core` in a source checkout or after installation
-with CMake. Native execution was tested on Linux x86-64. macOS ARM64 is a target
-platform. See [reference sources](doc/references.md) for the manuals and the
-independent assembler used to verify the instruction encodings.
+with CMake. Its public headers are `blackfin/core.hpp` and `blackfin/memory.hpp`.
+Native execution was tested on Linux x86-64. macOS ARM64 is a target platform.
+See [reference sources](doc/references.md) for the manuals and the independent
+assembler used to verify the instruction encodings.
 Independent C++23 and LLVM 19 core for Analog Devices Blackfin

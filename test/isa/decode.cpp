@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-#include "blackfin/decode.hpp"
+#include "decode.hpp"
 
 #include <array>
 #include <cstddef>
