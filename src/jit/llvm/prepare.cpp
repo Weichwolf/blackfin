@@ -170,6 +170,7 @@ private:
   void status_bit(const StatusBit &operation);
   void condition_transfer(const ConditionTransfer &operation);
   void shift(const DataShift &operation);
+  void shift(const RegisterShift &operation);
   ArithmeticResult
   compute_arithmetic(llvm::Value *left, llvm::Value *right, bool subtract, bool saturate);
   llvm::Value *arithmetic(llvm::Value *left, llvm::Value *right, bool subtract, bool saturate);
@@ -783,6 +784,28 @@ void Lowering::shift(const DataShift &operation) {
   write(operation.destination, result);
 }
 
+void Lowering::shift(const RegisterShift &operation) {
+  auto *const count = read(operation.magnitude);
+  auto *const width = builder_.getInt32(word_bits);
+  auto *const amount = builder_.CreateSelect(builder_.CreateICmpULT(count, width), count, width);
+  auto *const wide_amount = builder_.CreateZExt(amount, builder_.getInt64Ty());
+  auto *const operand = read(operation.destination);
+  const bool arithmetic = operation.mode == RegisterShiftMode::arithmetic_right;
+  auto *const wide = arithmetic ? builder_.CreateSExt(operand, builder_.getInt64Ty())
+                                : builder_.CreateZExt(operand, builder_.getInt64Ty());
+  llvm::Value *shifted = nullptr;
+  switch (operation.mode) {
+    case RegisterShiftMode::arithmetic_right:
+      shifted = builder_.CreateAShr(wide, wide_amount);
+      break;
+    case RegisterShiftMode::logical_right: shifted = builder_.CreateLShr(wide, wide_amount); break;
+    case RegisterShiftMode::logical_left: shifted = builder_.CreateShl(wide, wide_amount); break;
+  }
+  auto *const result = builder_.CreateTrunc(shifted, builder_.getInt32Ty());
+  update_status(zero_flag | negative_flag | overflow_flags, nz(result));
+  write(operation.destination, result);
+}
+
 llvm::BasicBlock *Lowering::fault_block(llvm::Value *condition) {
   auto *const failure = llvm::BasicBlock::Create(builder_.getContext(), "fault", function_);
   auto *const continuation = llvm::BasicBlock::Create(builder_.getContext(), "continue", function_);
@@ -1116,6 +1139,8 @@ bool Lowering::effects(std::uint32_t address, const Instruction &decoded) {
     condition_transfer(*condition);
   } else if (const auto *data_shift = std::get_if<DataShift>(&operation)) {
     shift(*data_shift);
+  } else if (const auto *register_shift = std::get_if<RegisterShift>(&operation)) {
+    shift(*register_shift);
   } else if (const auto *sum = std::get_if<PointerSum>(&operation)) {
     auto *const right = builder_.CreateShl(read(sum->right), sum->shift);
     builder_.CreateStore(builder_.CreateAdd(read(sum->left), right), location(sum->destination));

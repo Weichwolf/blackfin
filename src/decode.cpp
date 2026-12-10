@@ -426,6 +426,13 @@ std::expected<Instruction, DecodeError> decode_register_alu(std::uint16_t prefix
   constexpr auto data_mask = 0xfc00U;
   constexpr auto data_form = 0x4000U;
   if ((prefix & data_mask) == data_form) {
+    if (opcode <= static_cast<unsigned>(RegisterShiftMode::logical_left)) {
+      return Instruction{.size_bytes = halfword_bytes,
+                         .operation =
+                             RegisterShift{.destination = destination,
+                                           .magnitude = source,
+                                           .mode = static_cast<RegisterShiftMode>(opcode)}};
+    }
     if (opcode == 3U) {
       return Instruction{.size_bytes = halfword_bytes,
                          .operation = DataBinary{.destination = destination,

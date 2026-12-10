@@ -9,7 +9,7 @@
 | Long immediate loads | 16-bit signed or zero-extended assignments and low or high halfword writes to data, pointer and DAG registers. |
 | Register moves | Data, pointer and DAG registers. Data and pointer registers can also transfer to and from loop registers, `RETS`, `ASTAT`, `USP`, `SYSCFG`, `RETI`, `CYCLES` and `CYCLES2`. |
 | Scalar arithmetic | Signed 7-bit immediate addition, scaled pointer sums and data-register addition followed by a left shift of one or two bits. Data addition updates `ASTAT`. |
-| Logical arithmetic | Immediate `BITSET` and logical left shift with their `ASTAT` effects. |
+| Logical arithmetic | Immediate bit test, set, clear and toggle. Scalar logical left, logical right and arithmetic right shifts with immediate or full 32-bit register magnitudes and their `ASTAT` effects. |
 | Scalar memory | Byte, halfword and word transfers through a pointer with optional post-increment or post-decrement. Immediate pointer and frame offsets, narrow load extension, and low and high halfword stores. DAG index transfers support words and register halves, with fixed or M-register post-modification and circular buffers. |
 | Stack | `LINK`, `UNLINK`, pushes of a single supported register including `RETI`, and pushes or pops of data and pointer ranges. |
 | DSP arithmetic | Word, halfword and packed 16-bit addition and subtraction with optional signed saturation, packed result exchange, immediate word and halfword shifts, and rotation through `CC`. |

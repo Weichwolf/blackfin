@@ -212,6 +212,15 @@ struct DataShift {
   bool operator==(const DataShift &) const = default;
 };
 
+enum class RegisterShiftMode : std::uint8_t { arithmetic_right, logical_right, logical_left };
+
+struct RegisterShift {
+  Register destination;
+  Register magnitude;
+  RegisterShiftMode mode;
+  bool operator==(const RegisterShift &) const = default;
+};
+
 struct HalfwordShift {
   Register destination;
   Register source;
@@ -358,6 +367,7 @@ struct Instruction {
                StatusBit,
                ConditionTransfer,
                DataShift,
+               RegisterShift,
                HalfwordShift,
                Store,
                Load,
