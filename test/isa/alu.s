@@ -50,3 +50,6 @@
   R0.L = ONES R1;
   R0 = MIN(R0, R1);
   R0 = MAX(R0, R1);
+  R0.L = R0.L * R1.L (T);
+  R0.H = R0.H * R1.L (T);
+  R0.H = R0.L * R1.H, R0.L = R0.H * R1.L (T);
