@@ -73,8 +73,10 @@ bottom saves the effective continuation in `RETS`. [Blackfin hardware reference,
 `State` starts in the reset handler, with the reset event and the global
 interrupt mask set. The core owns the event vector window and handles access to
 `EVT_OVERRIDE`, `IMASK`, `IPEND` (read-only) and `ILAT` internally. It services
-pending events 6–15 at the start of `run` and after instructions that can change
-interrupt eligibility or invoke the bus. Consumers can latch an event in
+pending events 6–15 when execution starts and after instructions that can change
+interrupt eligibility or invoke the bus. An eligible interrupt can redirect
+execution to its handler before the interrupted address has prepared code.
+Consumers can latch an event in
 `Core::latch_interrupt` before entering prepared code or from a synchronous I/O
 callback. `RTI` and interrupt entry switch the user and supervisor stack aliases
 on mode changes. A successful `RETI` push unmasks interrupts after the store.

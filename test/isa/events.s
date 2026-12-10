@@ -42,3 +42,25 @@ _start:
 
 .section .cli,"ax"
   CLI R7;
+
+.section .external,"ax"
+  P0.L = 0x2028;
+  P0.H = 0xffe0;
+  R0 = 0x1040 (Z);
+  [P0] = R0;
+  R0 = 0x400 (Z);
+  STI R0;
+  P0.L = 0x1030;
+  P0.H = 0;
+  RETI = P0;
+  RTI;
+.org 0x30
+  IDLE;
+  R0 += 1;
+  JUMP.S .Lexternal_done;
+.org 0x40
+  R2 += 1;
+  RTI;
+.org 0x48
+.Lexternal_done:
+  NOP;

@@ -32,6 +32,13 @@ constexpr std::array second{std::uint8_t{0x09},
                             std::uint8_t{0x08},
                             std::uint8_t{0x64}};
 constexpr std::array infinite{std::uint8_t{0x00}, std::uint8_t{0x20}}; // JUMP.S to self.
+// GNU as 2.42, -mcpu=bf531, from the .external section of events.s.
+constexpr auto external_event = std::to_array<std::uint8_t>(
+    {0x08, 0xe1, 0x28, 0x20, 0x48, 0xe1, 0xe0, 0xff, 0x80, 0xe1, 0x40, 0x10, 0x00, 0x93, 0x80,
+     0xe1, 0x00, 0x04, 0x40, 0x00, 0x08, 0xe1, 0x30, 0x10, 0x48, 0xe1, 0x00, 0x00, 0x58, 0x3e,
+     0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+     0x00, 0x00, 0x00, 0x20, 0x00, 0x08, 0x64, 0x0a, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+     0x00, 0x00, 0x00, 0x00, 0x0a, 0x64, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
 
 struct Peripheral {
   blackfin::Core *core{};
@@ -145,10 +152,59 @@ bool check_memory_fault_and_rebind() {
   return core.run(1).execution == ExecutionState::yielded && peripheral.reads == 1;
 }
 
+bool check_external_interrupt_before_resuming() {
+  constexpr auto interrupted = 0x1032U;
+  constexpr auto handler_entry = 0x1040U;
+  constexpr auto handler_return = 0x1042U;
+  constexpr auto handler_size = 4U;
+  constexpr auto event = 10U;
+  constexpr auto event_bit = 1U << event;
+  const auto code = std::as_bytes(std::span(external_event));
+  const std::array spans{blackfin::CodeSpan{.address = entry, .bytes = code}};
+  const std::array handler{blackfin::CodeSpan{
+      .address = handler_entry, .bytes = code.subspan(handler_entry - entry, handler_size)}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans},
+                            blackfin::CodeVariant{.id = 1, .spans = handler}};
+  const auto image =
+      blackfin::Core::compile({.identity = "external-interrupt", .variants = variants});
+  if (!image) { return false; }
+  blackfin::Core core;
+  core.reset(entry);
+  static_cast<void>(core.install(*image, 0));
+  if (core.run(16).execution != ExecutionState::waiting || core.registers().pc != interrupted) {
+    return false;
+  }
+  core.latch_interrupt(event);
+  if (core.run(1).execution != ExecutionState::waiting) { return false; }
+  core.resume_from_stop();
+  if (core.run(0).progress.instructions != 0 || core.state().events.latched != event_bit ||
+      core.registers().pc != interrupted) {
+    return false;
+  }
+
+  static_cast<void>(core.install(*image, 1));
+  const auto dispatched = core.run(1);
+  auto registers = core.registers();
+  if (dispatched.progress.instructions != 1 || registers.pc != handler_return ||
+      reg(registers, Register::reti) != interrupted || reg(registers, Register::r0) != event_bit ||
+      reg(registers, Register::r2) != 1 || core.state().events.latched != 0) {
+    return false;
+  }
+  if (core.run(1).progress.instructions != 1 || core.registers().pc != interrupted) {
+    return false;
+  }
+  static_cast<void>(core.install(*image, 0));
+  const auto retired = core.run(1);
+  registers = core.registers();
+  return retired.progress.instructions == 1 && registers.pc == interrupted + 2 &&
+         reg(registers, Register::r0) == event_bit + 1 && reg(registers, Register::r2) == 1;
+}
+
 }
 
 int main() try {
-  if (!run_image() || !reject_invalid_memory() || !check_memory_fault_and_rebind()) {
+  if (!run_image() || !reject_invalid_memory() || !check_memory_fault_and_rebind() ||
+      !check_external_interrupt_before_resuming()) {
     std::cerr << "Blackfin public Core or Memory contract failed\n";
     return EXIT_FAILURE;
   }
