@@ -352,6 +352,23 @@ std::expected<Instruction, DecodeError> decode_dsp_shift(std::uint16_t suffix) n
                                             .check_overflow = true}};
 }
 
+Instruction decode_dsp_word_register_shift(std::uint16_t suffix) noexcept {
+  const auto destination = data_register(suffix >> 9U);
+  const auto source = data_register(suffix);
+  const auto count = data_register(suffix >> 3U);
+  const auto mode = suffix >> 14U;
+  if (mode == 3) {
+    return Instruction{.size_bytes = word_bytes,
+                       .operation =
+                           Rotate{.destination = destination, .source = source, .amount = count}};
+  }
+  return Instruction{.size_bytes = word_bytes,
+                     .operation = DspWordShift{.destination = destination,
+                                               .source = source,
+                                               .count = count,
+                                               .mode = static_cast<DspWordShiftMode>(mode)}};
+}
+
 std::expected<Instruction, DecodeError> decode_dsp_half_shift(std::uint16_t suffix) noexcept {
   const auto mode = suffix >> 14U;
   if (mode == 3) { return std::unexpected(DecodeError::invalid_encoding); }
@@ -385,7 +402,8 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
                                                           std::uint16_t prefix) noexcept {
   constexpr auto arithmetic_mask = 0xffc0U;
   constexpr auto arithmetic_form = 0xc400U;
-  constexpr auto immediate_shift_mask = 0xff9fU;
+  constexpr auto shift_mask = 0xff9fU;
+  constexpr auto register_word_shift = 0xc602U;
   constexpr auto immediate_word_shift = 0xc682U;
   constexpr auto immediate_accumulator_shift = 0xc683U;
   constexpr auto immediate_half_shift = 0xc680U;
@@ -402,11 +420,11 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
   const bool fractional_mac = (prefix & fractional_mac_mask) == fractional_mac_form;
   const bool fractional_multiply =
       fractional_form == signed_multiply_form || fractional_form == truncated_multiply_form;
-  const auto shift_form = prefix & immediate_shift_mask;
+  const auto shift_form = prefix & shift_mask;
   if (!arithmetic && !fractional_mac && !fractional_multiply &&
       shift_form != immediate_word_shift && shift_form != immediate_half_shift &&
       shift_form != immediate_accumulator_shift && prefix != signbits_ones &&
-      prefix != pack_halves) {
+      shift_form != register_word_shift && prefix != pack_halves) {
     return std::unexpected(DecodeError::unsupported);
   }
   if (bytes.size() < word_bytes) { return std::unexpected(DecodeError::truncated); }
@@ -424,6 +442,7 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
   }
   if (fractional_mac) { return decode_fractional_mac(prefix, suffix); }
   if (fractional_multiply) { return decode_fractional_multiply(prefix, suffix); }
+  if (shift_form == register_word_shift) { return decode_dsp_word_register_shift(suffix); }
   if (shift_form == immediate_word_shift) { return decode_dsp_shift(suffix); }
   if (shift_form == immediate_half_shift) { return decode_dsp_half_shift(suffix); }
   if (shift_form == immediate_accumulator_shift) { return decode_accumulator_shift(suffix); }

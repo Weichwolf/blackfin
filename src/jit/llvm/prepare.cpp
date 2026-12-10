@@ -189,6 +189,8 @@ private:
   void condition_transfer(const ConditionTransfer &operation);
   void shift(const DataShift &operation);
   void shift(const RegisterShift &operation);
+  void shift(const DspWordShift &operation);
+  llvm::Value *signed_shift_count(Register source);
   ArithmeticResult
   compute_arithmetic(llvm::Value *left, llvm::Value *right, bool subtract, bool saturate);
   llvm::Value *arithmetic(llvm::Value *left, llvm::Value *right, bool subtract, bool saturate);
@@ -860,20 +862,21 @@ void Lowering::fractional_multiply(const FractionalMultiply &operation) {
 
 void Lowering::rotate(const Rotate &operation) {
   auto *const source = read(operation.source);
-  if (operation.amount == 0) {
-    write(operation.destination, source);
-    return;
-  }
-  constexpr auto rotation_bits = 33;
-  const auto count = static_cast<unsigned>(operation.amount < 0 ? operation.amount + rotation_bits
-                                                                : operation.amount);
+  constexpr auto rotation_bits = word_bits + 1U;
+  const auto *const immediate = std::get_if<std::int32_t>(&operation.amount);
+  auto *const amount = immediate != nullptr
+                           ? builder_.getInt64(static_cast<std::uint64_t>(*immediate))
+                           : signed_shift_count(std::get<Register>(operation.amount));
+  auto *const width = builder_.getInt64(rotation_bits);
+  auto *const count = builder_.CreateSelect(
+      builder_.CreateIsNeg(amount), builder_.CreateAdd(amount, width), amount);
   auto *const cc =
       builder_.CreateIsNotNull(builder_.CreateAnd(read(Register::astat), condition_flag));
   auto *const wide = builder_.CreateOr(
       builder_.CreateZExt(source, builder_.getInt64Ty()),
       builder_.CreateShl(builder_.CreateZExt(cc, builder_.getInt64Ty()), word_bits));
-  auto *const wrapped = builder_.CreateOr(builder_.CreateShl(wide, count),
-                                          builder_.CreateLShr(wide, rotation_bits - count));
+  auto *const wrapped = builder_.CreateOr(
+      builder_.CreateShl(wide, count), builder_.CreateLShr(wide, builder_.CreateSub(width, count)));
   auto *const next_cc =
       builder_.CreateIsNotNull(builder_.CreateAnd(wrapped, std::uint64_t{1} << word_bits));
   update_status(condition_flag, flag(next_cc, condition_flag));
@@ -962,6 +965,37 @@ void Lowering::shift(const RegisterShift &operation) {
   }
   auto *const result = builder_.CreateTrunc(shifted, builder_.getInt32Ty());
   update_status(zero_flag | negative_flag | overflow_flags, nz(result));
+  write(operation.destination, result);
+}
+
+llvm::Value *Lowering::signed_shift_count(Register source) {
+  constexpr auto shift_count_bits = 6U;
+  return builder_.CreateSExt(
+      builder_.CreateTrunc(read(source), builder_.getIntNTy(shift_count_bits)),
+      builder_.getInt64Ty());
+}
+
+void Lowering::shift(const DspWordShift &operation) {
+  auto *const source = read(operation.source);
+  auto *const count = signed_shift_count(operation.count);
+  auto *const right = builder_.CreateIsNeg(count);
+  auto *const zero = builder_.getInt64(0);
+  auto *const left_count = builder_.CreateSelect(right, zero, count);
+  auto *const right_count = builder_.CreateSelect(right, builder_.CreateNeg(count), zero);
+  auto *const signed_source = builder_.CreateSExt(source, builder_.getInt64Ty());
+  auto *const shifted_left = builder_.CreateShl(signed_source, left_count);
+  const auto bounded = saturate(shifted_left, word_bits, true);
+  auto *const left =
+      operation.mode == DspWordShiftMode::saturating_arithmetic ? bounded.value : shifted_left;
+  auto *const shifted_right =
+      operation.mode == DspWordShiftMode::logical
+          ? builder_.CreateLShr(builder_.CreateZExt(source, builder_.getInt64Ty()), right_count)
+          : builder_.CreateAShr(signed_source, right_count);
+  auto *const result = builder_.CreateTrunc(builder_.CreateSelect(right, shifted_right, left),
+                                            builder_.getInt32Ty());
+  auto *const overflow = flag(bounded.overflow, overflow_flags | overflow_sticky);
+  update_status(zero_flag | negative_flag | overflow_flags,
+                builder_.CreateOr(nz(result), overflow));
   write(operation.destination, result);
 }
 
@@ -1273,6 +1307,8 @@ bool Lowering::dsp_effects(const Instruction &decoded) {
     halfword(*half);
   } else if (const auto *halfword_shift = std::get_if<HalfwordShift>(&operation)) {
     half_shift(*halfword_shift);
+  } else if (const auto *word_shift = std::get_if<DspWordShift>(&operation)) {
+    shift(*word_shift);
   } else if (const auto *lanes = std::get_if<PackedArithmetic>(&operation)) {
     packed(*lanes);
   } else if (const auto *clear = std::get_if<AccumulatorClear>(&operation)) {

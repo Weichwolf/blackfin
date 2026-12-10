@@ -60,3 +60,8 @@
   R0 = PACK(R1.L, R0.H);
   R0 = -R1 (NS);
   R0 = -R1 (S);
+  R1 = LSHIFT R0 BY R2.L;
+  R0 = LSHIFT R1 BY R0.L;
+  R0 = ASHIFT R1 BY R2.L;
+  R0 = ASHIFT R1 BY R2.L (S);
+  R0 = ROT R1 BY R2.L;
