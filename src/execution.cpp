@@ -71,6 +71,14 @@ private:
   bool control_effects(Control operation);
   void compare(const Compare &operation);
   void add(const DataAdd &operation);
+  void binary(const DataBinary &operation);
+  void unary(const DataUnary &operation);
+  void pointer_compute(const PointerCompute &operation);
+  void halfword(const HalfwordArithmetic &operation);
+  void shift(const DataShift &operation);
+  llvm::Value *arithmetic(llvm::Value *left, llvm::Value *right, bool subtract, bool saturate);
+  llvm::Value *negative(llvm::Value *value);
+  llvm::Value *nz(llvm::Value *value);
   llvm::Value *flag(llvm::Value *condition, std::uint32_t bits);
   void update_status(std::uint32_t mask, llvm::Value *bits);
   void store(const Store &operation);
@@ -165,15 +173,43 @@ void Lowering::load(const ImmediateLoad &operation) {
 }
 
 void Lowering::logical(const LogicalImmediate &operation) {
+  const auto kind = operation.operation;
+  if (kind >= LogicalOperation::arithmetic_right) {
+    const auto amount = static_cast<std::int32_t>(operation.immediate);
+    shift(DataShift{.destination = operation.destination,
+                    .source = operation.destination,
+                    .amount = kind == LogicalOperation::shift_left ? amount : -amount,
+                    .arithmetic_right = kind == LogicalOperation::arithmetic_right,
+                    .check_overflow = false});
+    return;
+  }
   auto *const operand = read(operation.destination);
-  const bool bit_set = operation.operation == LogicalOperation::set_bit;
-  auto *const result = bit_set ? builder_.CreateOr(operand, 1U << operation.immediate)
-                               : builder_.CreateShl(operand, operation.immediate);
-  const auto cleared = zero_flag | negative_flag | overflow_flags | (bit_set ? carry_flags : 0U);
-  auto *const negative = flag(builder_.CreateICmpSLT(result, builder_.getInt32(0)), negative_flag);
-  auto *const zero = flag(builder_.CreateIsNull(result), zero_flag);
-  update_status(cleared, builder_.CreateOr(negative, zero));
+  const auto mask = 1U << operation.immediate;
+  if (kind == LogicalOperation::test_clear || kind == LogicalOperation::test_set) {
+    auto *const bits = builder_.CreateAnd(operand, mask);
+    auto *const condition = kind == LogicalOperation::test_clear ? builder_.CreateIsNull(bits)
+                                                                 : builder_.CreateIsNotNull(bits);
+    update_status(condition_flag, flag(condition, condition_flag));
+    return;
+  }
+  llvm::Value *result = nullptr;
+  switch (kind) {
+    case LogicalOperation::set_bit: result = builder_.CreateOr(operand, mask); break;
+    case LogicalOperation::toggle_bit: result = builder_.CreateXor(operand, mask); break;
+    case LogicalOperation::clear_bit: result = builder_.CreateAnd(operand, ~mask); break;
+    default: std::unreachable();
+  }
+  update_status(zero_flag | negative_flag | overflow_flags | carry_flags, nz(result));
   builder_.CreateStore(result, location(operation.destination));
+}
+
+llvm::Value *Lowering::negative(llvm::Value *value) {
+  return builder_.CreateICmpSLT(value, llvm::ConstantInt::get(value->getType(), 0));
+}
+
+llvm::Value *Lowering::nz(llvm::Value *value) {
+  return builder_.CreateOr(flag(negative(value), negative_flag),
+                           flag(builder_.CreateIsNull(value), zero_flag));
 }
 
 llvm::Value *Lowering::flag(llvm::Value *condition, std::uint32_t bits) {
@@ -218,18 +254,137 @@ void Lowering::compare(const Compare &operation) {
 void Lowering::add(const DataAdd &operation) {
   auto *const left = read(operation.destination);
   auto *const right = builder_.getInt32(static_cast<std::uint32_t>(operation.immediate));
-  auto *const result = builder_.CreateAdd(left, right);
+  builder_.CreateStore(arithmetic(left, right, false, false), location(operation.destination));
+}
+
+llvm::Value *
+Lowering::arithmetic(llvm::Value *left, llvm::Value *right, bool subtract, bool saturate) {
+  auto *result = subtract ? builder_.CreateSub(left, right) : builder_.CreateAdd(left, right);
   auto *const from_left = builder_.CreateXor(left, result);
-  auto *const from_right = builder_.CreateXor(right, result);
-  auto *const changed_sign = builder_.CreateAnd(from_left, from_right);
-  auto *const overflow = flag(builder_.CreateICmpSLT(changed_sign, builder_.getInt32(0)),
-                              overflow_flags | overflow_sticky);
-  auto *const negative = flag(builder_.CreateICmpSLT(result, builder_.getInt32(0)), negative_flag);
-  auto *const zero = flag(builder_.CreateIsNull(result), zero_flag);
-  auto *const carry = flag(builder_.CreateICmpULT(result, left), carry_flags);
-  update_status(
-      zero_flag | negative_flag | carry_flags | overflow_flags,
-      builder_.CreateOr(builder_.CreateOr(zero, negative), builder_.CreateOr(carry, overflow)));
+  auto *const other_sign = builder_.CreateXor(right, subtract ? left : result);
+  auto *const overflowed = negative(builder_.CreateAnd(from_left, other_sign));
+  auto *const overflow = flag(overflowed, overflow_flags | overflow_sticky);
+  auto *const carry =
+      flag(subtract ? builder_.CreateICmpUGE(left, right) : builder_.CreateICmpULT(result, left),
+           carry_flags);
+  if (saturate) {
+    const auto width = left->getType()->getIntegerBitWidth();
+    const auto limit = 1U << (width - 1U);
+    auto *const saturated = builder_.CreateSelect(
+        negative(left), builder_.getIntN(width, limit), builder_.getIntN(width, limit - 1U));
+    result = builder_.CreateSelect(overflowed, saturated, result);
+  }
+  update_status(zero_flag | negative_flag | carry_flags | overflow_flags,
+                builder_.CreateOr(nz(result), builder_.CreateOr(carry, overflow)));
+  return result;
+}
+
+void Lowering::binary(const DataBinary &operation) {
+  auto *const left = read(operation.left);
+  auto *const right = read(operation.right);
+  const auto kind = operation.operation;
+  llvm::Value *result = nullptr;
+  switch (kind) {
+    case BinaryOperation::add:
+    case BinaryOperation::subtract:
+      result = arithmetic(left, right, kind == BinaryOperation::subtract, false);
+      break;
+    case BinaryOperation::and_bits: result = builder_.CreateAnd(left, right); break;
+    case BinaryOperation::or_bits: result = builder_.CreateOr(left, right); break;
+    case BinaryOperation::xor_bits: result = builder_.CreateXor(left, right); break;
+    case BinaryOperation::multiply: result = builder_.CreateMul(left, right); break;
+  }
+  if (kind >= BinaryOperation::and_bits && kind <= BinaryOperation::xor_bits) {
+    update_status(zero_flag | negative_flag | carry_flags | overflow_flags, nz(result));
+  }
+  builder_.CreateStore(result, location(operation.destination));
+}
+
+void Lowering::unary(const DataUnary &operation) {
+  auto *const source = read(operation.source);
+  const auto kind = operation.operation;
+  llvm::Value *result = nullptr;
+  if (kind == UnaryOperation::negate) {
+    result = arithmetic(builder_.getInt32(0), source, true, false);
+  } else {
+    if (kind == UnaryOperation::invert) {
+      result = builder_.CreateNot(source);
+    } else {
+      const bool byte =
+          kind == UnaryOperation::signed_byte || kind == UnaryOperation::unsigned_byte;
+      const bool sign = kind == UnaryOperation::signed_byte || kind == UnaryOperation::signed_half;
+      auto *const narrowed =
+          builder_.CreateTrunc(source, byte ? builder_.getInt8Ty() : builder_.getInt16Ty());
+      result = sign ? builder_.CreateSExt(narrowed, builder_.getInt32Ty())
+                    : builder_.CreateZExt(narrowed, builder_.getInt32Ty());
+    }
+    update_status(zero_flag | negative_flag | carry_flags | overflow_flags, nz(result));
+  }
+  builder_.CreateStore(result, location(operation.destination));
+}
+
+void Lowering::pointer_compute(const PointerCompute &operation) {
+  auto *const source = read(operation.source);
+  llvm::Value *result = nullptr;
+  switch (operation.operation) {
+    case PointerOperation::subtract:
+      result = builder_.CreateSub(read(operation.destination), source);
+      break;
+    case PointerOperation::left_two: result = builder_.CreateShl(source, 2U); break;
+    case PointerOperation::right_two: result = builder_.CreateLShr(source, 2U); break;
+    case PointerOperation::right_one: result = builder_.CreateLShr(source, 1U); break;
+    case PointerOperation::sum_left_one:
+    case PointerOperation::sum_left_two:
+      result = builder_.CreateShl(builder_.CreateAdd(read(operation.destination), source),
+                                  operation.operation == PointerOperation::sum_left_one ? 1U : 2U);
+      break;
+  }
+  builder_.CreateStore(result, location(operation.destination));
+}
+
+void Lowering::halfword(const HalfwordArithmetic &operation) {
+  const auto operand = [this](Register reg, bool high) {
+    auto *const value = read(reg);
+    return builder_.CreateTrunc(high ? builder_.CreateLShr(value, 16U) : value,
+                                builder_.getInt16Ty());
+  };
+  auto *const result = arithmetic(operand(operation.left, operation.left_high),
+                                  operand(operation.right, operation.right_high),
+                                  operation.subtract,
+                                  operation.saturate);
+  auto *const extended = builder_.CreateZExt(result, builder_.getInt32Ty());
+  const auto shift = operation.destination_high ? 16U : 0U;
+  auto *const preserved = builder_.CreateAnd(read(operation.destination), ~(low_mask << shift));
+  builder_.CreateStore(builder_.CreateOr(preserved, builder_.CreateShl(extended, shift)),
+                       location(operation.destination));
+}
+
+void Lowering::shift(const DataShift &operation) {
+  auto *const source = read(operation.source);
+  llvm::Value *result = nullptr;
+  llvm::Value *overflow = builder_.getInt32(0);
+  if (operation.amount >= 0) {
+    const auto amount = static_cast<unsigned>(operation.amount);
+    // Calculate the discarded bits in a wider value, including a full-width shift.
+    auto *const wide =
+        builder_.CreateShl(builder_.CreateZExt(source, builder_.getInt64Ty()), amount);
+    result = builder_.CreateTrunc(wide, builder_.getInt32Ty());
+    if (operation.check_overflow) {
+      auto *const discarded = builder_.CreateLShr(wide, 32U);
+      auto *const ones =
+          builder_.CreateICmpEQ(discarded, builder_.getInt64((std::uint64_t{1} << amount) - 1U));
+      auto *const sign_extension = builder_.CreateAnd(ones, negative(result));
+      overflow = flag(builder_.CreateAnd(builder_.CreateIsNotNull(discarded),
+                                         builder_.CreateNot(sign_extension)),
+                      overflow_flags | overflow_sticky);
+    }
+  } else {
+    const auto amount = static_cast<unsigned>(-operation.amount);
+    result = operation.arithmetic_right ? builder_.CreateAShr(source, amount)
+                                        : builder_.CreateLShr(source, amount);
+  }
+  update_status(zero_flag | negative_flag | overflow_flags,
+                builder_.CreateOr(nz(result), overflow));
   builder_.CreateStore(result, location(operation.destination));
 }
 
@@ -440,7 +595,6 @@ llvm::Value *Lowering::branch_target(std::uint32_t address, const Branch &operat
 }
 
 bool Lowering::move(const RegisterMove &operation) {
-
   if (operation.source >= Register::usp || operation.destination >= Register::usp) {
     runtime_call(RuntimeOperation::require_supervisor);
   }
@@ -449,6 +603,12 @@ bool Lowering::move(const RegisterMove &operation) {
     value = builder_.CreateAnd(value, ~1U);
   }
   if (operation.destination == Register::astat) { value = builder_.CreateAnd(value, astat_mask); }
+  if (operation.condition != MoveCondition::always) {
+    auto *const cc = builder_.CreateAnd(read(Register::astat), condition_flag);
+    auto *const taken = operation.condition == MoveCondition::if_set ? builder_.CreateIsNotNull(cc)
+                                                                     : builder_.CreateIsNull(cc);
+    value = builder_.CreateSelect(taken, value, read(operation.destination));
+  }
   builder_.CreateStore(value, location(operation.destination));
   return operation.destination == Register::syscfg;
 }
@@ -474,6 +634,16 @@ bool Lowering::effects(std::uint32_t address, const Instruction &decoded) {
                          location(pointer->destination));
   } else if (const auto *data = std::get_if<DataAdd>(&operation)) {
     add(*data);
+  } else if (const auto *compute = std::get_if<DataBinary>(&operation)) {
+    binary(*compute);
+  } else if (const auto *extend = std::get_if<DataUnary>(&operation)) {
+    unary(*extend);
+  } else if (const auto *compute_pointer = std::get_if<PointerCompute>(&operation)) {
+    pointer_compute(*compute_pointer);
+  } else if (const auto *half = std::get_if<HalfwordArithmetic>(&operation)) {
+    halfword(*half);
+  } else if (const auto *data_shift = std::get_if<DataShift>(&operation)) {
+    shift(*data_shift);
   } else if (const auto *sum = std::get_if<PointerSum>(&operation)) {
     auto *const right = builder_.CreateShl(read(sum->right), sum->shift);
     builder_.CreateStore(builder_.CreateAdd(read(sum->left), right), location(sum->destination));

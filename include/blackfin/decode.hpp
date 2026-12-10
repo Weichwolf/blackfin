@@ -79,9 +79,12 @@ struct ImmediateLoad {
   bool operator==(const ImmediateLoad &) const = default;
 };
 
+enum class MoveCondition : std::uint8_t { always, if_clear, if_set };
+
 struct RegisterMove {
   Register destination;
   Register source;
+  MoveCondition condition{MoveCondition::always};
   bool operator==(const RegisterMove &) const = default;
 };
 
@@ -105,7 +108,80 @@ struct PointerSum {
   bool operator==(const PointerSum &) const = default;
 };
 
-enum class LogicalOperation : std::uint8_t { set_bit, shift_left };
+enum class BinaryOperation : std::uint8_t { add, subtract, and_bits, or_bits, xor_bits, multiply };
+
+struct DataBinary {
+  Register destination;
+  Register left;
+  Register right;
+  BinaryOperation operation;
+  bool operator==(const DataBinary &) const = default;
+};
+
+enum class UnaryOperation : std::uint8_t {
+  signed_half = 10,
+  unsigned_half,
+  signed_byte,
+  unsigned_byte,
+  negate,
+  invert
+};
+
+struct DataUnary {
+  Register destination;
+  Register source;
+  UnaryOperation operation;
+  bool operator==(const DataUnary &) const = default;
+};
+
+enum class PointerOperation : std::uint8_t {
+  subtract = 0,
+  left_two = 1,
+  right_two = 3,
+  right_one = 4,
+  sum_left_one = 6,
+  sum_left_two = 7
+};
+
+struct PointerCompute {
+  Register destination;
+  Register source;
+  PointerOperation operation;
+  bool operator==(const PointerCompute &) const = default;
+};
+
+struct HalfwordArithmetic {
+  Register destination;
+  Register left;
+  Register right;
+  bool destination_high;
+  bool left_high;
+  bool right_high;
+  bool subtract;
+  bool saturate;
+  bool operator==(const HalfwordArithmetic &) const = default;
+};
+
+struct DataShift {
+  Register destination;
+  Register source;
+  // Positive amounts shift left and negative amounts shift right.
+  std::int32_t amount;
+  bool arithmetic_right;
+  bool check_overflow;
+  bool operator==(const DataShift &) const = default;
+};
+
+enum class LogicalOperation : std::uint8_t {
+  test_clear,
+  test_set,
+  set_bit,
+  toggle_bit,
+  clear_bit,
+  arithmetic_right,
+  logical_right,
+  shift_left
+};
 
 struct LogicalImmediate {
   Register destination;
@@ -213,6 +289,11 @@ struct Instruction {
                PointerAdd,
                DataAdd,
                PointerSum,
+               DataBinary,
+               DataUnary,
+               PointerCompute,
+               HalfwordArithmetic,
+               DataShift,
                Store,
                Load,
                LoopSetup,
