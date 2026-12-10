@@ -184,6 +184,7 @@ private:
   void write_half(Register destination, llvm::Value *value, bool high);
   void halfword(const HalfwordArithmetic &operation);
   void half_shift(const HalfwordShift &operation);
+  void packed_shift(const PackedLogicalShift &operation);
   void packed(const PackedArithmetic &operation);
   void quad(const QuadArithmetic &operation);
   SaturationResult scaled_arithmetic(
@@ -783,6 +784,21 @@ void Lowering::half_shift(const HalfwordShift &operation) {
   update_status(zero_flag | negative_flag | overflow_flags,
                 builder_.CreateOr(nz(result), overflow));
   write_half(operation.destination, result, operation.destination_high);
+}
+
+void Lowering::packed_shift(const PackedLogicalShift &operation) {
+  auto *const source = read(operation.source);
+  const auto shifted_half = [&](bool high) {
+    auto *const lane = half(source, high);
+    return operation.amount < 0
+               ? builder_.CreateLShr(lane, static_cast<unsigned>(-operation.amount))
+               : builder_.CreateShl(lane, static_cast<unsigned>(operation.amount));
+  };
+  auto *const low = shifted_half(false);
+  auto *const high = shifted_half(true);
+  write(operation.destination,
+        replace_half(builder_.CreateZExt(low, builder_.getInt32Ty()), true, high));
+  update_status(zero_flag | negative_flag | overflow_flags, builder_.CreateOr(nz(low), nz(high)));
 }
 
 void Lowering::packed(const PackedArithmetic &operation) {
@@ -1505,6 +1521,8 @@ bool Lowering::dsp_effects(const Instruction &decoded) {
     halfword(*half);
   } else if (const auto *halfword_shift = std::get_if<HalfwordShift>(&operation)) {
     half_shift(*halfword_shift);
+  } else if (const auto *vector_shift = std::get_if<PackedLogicalShift>(&operation)) {
+    packed_shift(*vector_shift);
   } else if (const auto *word_shift = std::get_if<DspWordShift>(&operation)) {
     shift(*word_shift);
   } else if (const auto *lanes = std::get_if<PackedArithmetic>(&operation)) {

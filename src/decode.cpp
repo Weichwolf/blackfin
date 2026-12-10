@@ -423,6 +423,23 @@ std::expected<Instruction, DecodeError> decode_dsp_half_shift(std::uint16_t suff
                                        .saturate = mode == 1}};
 }
 
+std::expected<Instruction, DecodeError> decode_packed_logical_shift(std::uint16_t suffix) noexcept {
+  constexpr auto logical_mode = 2U;
+  if ((suffix >> 14U) != logical_mode) { return std::unexpected(DecodeError::unsupported); }
+  constexpr auto reserved = 0x3000U;
+  constexpr auto amount_mask = 0x3fU;
+  constexpr auto sign = 0x20U;
+  constexpr auto limit = 15;
+  const auto amount = signed_field((suffix >> 3U) & amount_mask, sign);
+  if ((suffix & reserved) != 0 || amount < -limit || amount > limit) {
+    return std::unexpected(DecodeError::invalid_encoding);
+  }
+  return Instruction{.size_bytes = word_bytes,
+                     .operation = PackedLogicalShift{.destination = data_register(suffix >> 9U),
+                                                     .source = data_register(suffix),
+                                                     .amount = amount}};
+}
+
 std::expected<Instruction, DecodeError> decode_bit_count(std::uint16_t suffix,
                                                          bool accumulator_form) noexcept {
   constexpr auto reserved_mask = 0x01c0U;
@@ -466,6 +483,7 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
   constexpr auto immediate_word_shift = 0xc682U;
   constexpr auto immediate_accumulator_shift = 0xc683U;
   constexpr auto immediate_half_shift = 0xc680U;
+  constexpr auto immediate_packed_shift = 0xc681U;
   constexpr auto pack_halves = 0xc604U;
   constexpr auto data_signbits = 0xc605U;
   constexpr auto accumulator_signbits_ones = 0xc606U;
@@ -486,9 +504,10 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
       family == multiply_family && (shared_mode || mode == MultiplyMode::truncated_fractional);
   const auto shift_form = prefix & shift_mask;
   if (!arithmetic && !mac && !multiply && shift_form != immediate_word_shift &&
-      shift_form != immediate_half_shift && shift_form != immediate_accumulator_shift &&
-      prefix != data_signbits && prefix != accumulator_signbits_ones &&
-      shift_form != register_word_shift && prefix != pack_halves && prefix != bit_field) {
+      shift_form != immediate_half_shift && shift_form != immediate_packed_shift &&
+      shift_form != immediate_accumulator_shift && prefix != data_signbits &&
+      prefix != accumulator_signbits_ones && shift_form != register_word_shift &&
+      prefix != pack_halves && prefix != bit_field) {
     return std::unexpected(DecodeError::unsupported);
   }
   if (bytes.size() < word_bytes) { return std::unexpected(DecodeError::truncated); }
@@ -509,6 +528,7 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
   if (shift_form == register_word_shift) { return decode_dsp_word_register_shift(suffix); }
   if (shift_form == immediate_word_shift) { return decode_dsp_shift(suffix); }
   if (shift_form == immediate_half_shift) { return decode_dsp_half_shift(suffix); }
+  if (shift_form == immediate_packed_shift) { return decode_packed_logical_shift(suffix); }
   if (shift_form == immediate_accumulator_shift) { return decode_accumulator_shift(suffix); }
   if (prefix == pack_halves) { return decode_pack_halves(suffix); }
   if (prefix == bit_field) { return decode_bit_field(suffix); }
