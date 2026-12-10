@@ -120,11 +120,15 @@ int main() try {
   constexpr std::array aliased_post_load{std::byte{0x40}, std::byte{0x90}};
   constexpr std::array signed_store{std::byte{0x40}, std::byte{0x96}};
   constexpr std::array truncated_indexed_load{std::byte{0x42}, std::byte{0xe5}};
+  constexpr std::array reserved_condition_operation{std::byte{0x10}, std::byte{0x02}};
+  constexpr std::array reserved_condition_invert_operand{std::byte{0x19}, std::byte{0x02}};
   if (!rejects(reserved, DecodeError::invalid_encoding) ||
       !rejects(unsupported, DecodeError::unsupported) ||
       !rejects(sti_reserved, DecodeError::invalid_encoding) ||
       !rejects(aliased_post_load, DecodeError::invalid_encoding) ||
       !rejects(signed_store, DecodeError::invalid_encoding) ||
+      !rejects(reserved_condition_operation, DecodeError::invalid_encoding) ||
+      !rejects(reserved_condition_invert_operand, DecodeError::invalid_encoding) ||
       !rejects(truncated_indexed_load, DecodeError::truncated)) {
     std::cerr << "Reserved or unsupported instruction did not report its expected error\n";
     return EXIT_FAILURE;

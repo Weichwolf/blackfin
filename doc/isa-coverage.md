@@ -13,7 +13,7 @@
 | Scalar memory | Byte, halfword and word transfers through a pointer with optional post-increment or post-decrement. Immediate pointer and frame offsets, narrow load extension, low and high halfword stores, and word transfers through an unchanged DAG index. |
 | Stack | `LINK`, `UNLINK`, pushes of a single supported register including `RETI`, and pushes or pops of data and pointer ranges. |
 | DSP arithmetic | Word, halfword and packed 16-bit addition and subtraction with optional signed saturation, packed result exchange, immediate word shifts and rotation through `CC`. |
-| Status bit transfer | Copy, AND, OR and XOR between `CC` and `ASTAT` bits. |
+| Status bit transfer | Copy, AND, OR and XOR between `CC` and `ASTAT` bits. Read `CC` into a data register, write `CC` from a zero or nonzero data register, and invert `CC`. |
 | Parallel issue | A supported DSP arithmetic or shift instruction or `MNOP`, followed by a supported memory transfer or `NOP` in each slot. Group 2 accepts only fixed-index DAG word transfers or `NOP`. |
 
 The decoder consumes one supported instruction from the start of a byte span.

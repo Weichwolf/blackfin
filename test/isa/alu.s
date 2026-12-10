@@ -32,3 +32,6 @@
   IF CC P0 = R1;
   IF !CC R0 = P1;
   IF !CC R0 = P1;
+  R0 = CC;
+  CC = R1;
+  CC = !CC;
