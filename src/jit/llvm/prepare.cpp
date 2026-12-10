@@ -48,6 +48,11 @@ constexpr auto carry_flags = (1U << 12U) | (1U << 2U);
 constexpr auto high_carry_flag = 1U << 13U;
 constexpr auto overflow_flags = (1U << 24U) | (1U << 3U);
 constexpr auto overflow_sticky = 1U << 25U;
+constexpr auto accumulator_0_overflow = 1U << 16U;
+constexpr auto biased_rounding = 1U << 8U;
+constexpr auto word_bits = 32U;
+constexpr auto halfword_bits = 16U;
+constexpr auto accumulator_bits = 40U;
 constexpr auto condition_flag = 1U << 5U;
 constexpr auto cycle_counter_enable = 1U << 1U;
 constexpr auto entry_symbol = "blackfin_block";
@@ -105,6 +110,18 @@ struct ArithmeticResult {
   llvm::Value *overflow;
 };
 
+struct MacStatus {
+  std::uint32_t mask;
+  llvm::Value *bits;
+};
+
+constexpr std::array accumulator_words{Register::a0w, Register::a1w};
+constexpr std::array accumulator_extensions{Register::a0x, Register::a1x};
+
+bool accumulator_extension(Register reg) noexcept {
+  return reg == Register::a0x || reg == Register::a1x;
+}
+
 class Lowering {
 public:
   explicit Lowering(llvm::Module &module);
@@ -127,6 +144,7 @@ private:
   bool move(const RegisterMove &operation);
   bool control_effects(Control operation);
   bool stack_effects(const Instruction &decoded);
+  bool dsp_effects(const Instruction &decoded);
   void compare(const Compare &operation);
   void add(const DataAdd &operation);
   void add_shift(const DataAddShift &operation);
@@ -134,10 +152,20 @@ private:
   void unary(const DataUnary &operation);
   void pointer_compute(const PointerCompute &operation);
   llvm::Value *half(llvm::Value *value, bool high);
+  llvm::Value *replace_half(llvm::Value *word, bool high, llvm::Value *value);
   void write_half(Register destination, llvm::Value *value, bool high);
   void halfword(const HalfwordArithmetic &operation);
   void half_shift(const HalfwordShift &operation);
   void packed(const PackedArithmetic &operation);
+  void clear_accumulators(const AccumulatorClear &operation);
+  void load_accumulator(const AccumulatorLoad &operation);
+  llvm::Value *read_accumulator(unsigned index);
+  llvm::Value *mac_accumulate(const MacLane &lane,
+                              const std::array<llvm::Value *, 2> &sources,
+                              unsigned index,
+                              MacStatus &status);
+  llvm::Value *mac_writeback(llvm::Value *value, bool fullword, MacStatus &status);
+  void fractional_mac(const FractionalMac &operation);
   void rotate(const Rotate &operation);
   void status_bit(const StatusBit &operation);
   void condition_transfer(const ConditionTransfer &operation);
@@ -226,10 +254,16 @@ llvm::Value *Lowering::location(Register reg) {
 }
 
 llvm::Value *Lowering::read(Register reg) {
-  return builder_.CreateLoad(builder_.getInt32Ty(), location(reg));
+  auto *const value = builder_.CreateLoad(builder_.getInt32Ty(), location(reg));
+  if (accumulator_extension(reg)) {
+    return builder_.CreateSExt(builder_.CreateTrunc(value, builder_.getInt8Ty()),
+                               builder_.getInt32Ty());
+  }
+  return value;
 }
 
 void Lowering::write(Register reg, llvm::Value *value) {
+  if (accumulator_extension(reg)) { value = builder_.CreateAnd(value, byte_mask); }
   if (pending_writes_) {
     pending_writes_->emplace_back(reg, value);
   } else {
@@ -479,10 +513,14 @@ llvm::Value *Lowering::half(llvm::Value *value, bool high) {
 }
 
 void Lowering::write_half(Register destination, llvm::Value *value, bool high) {
+  write(destination, replace_half(read(destination), high, value));
+}
+
+llvm::Value *Lowering::replace_half(llvm::Value *word, bool high, llvm::Value *value) {
   auto *const extended = builder_.CreateZExt(value, builder_.getInt32Ty());
-  const auto shift = high ? 16U : 0U;
-  auto *const preserved = builder_.CreateAnd(read(destination), ~(low_mask << shift));
-  write(destination, builder_.CreateOr(preserved, builder_.CreateShl(extended, shift)));
+  const auto shift = high ? halfword_bits : 0U;
+  auto *const preserved = builder_.CreateAnd(word, ~(low_mask << shift));
+  return builder_.CreateOr(preserved, builder_.CreateShl(extended, shift));
 }
 
 void Lowering::halfword(const HalfwordArithmetic &operation) {
@@ -495,7 +533,6 @@ void Lowering::halfword(const HalfwordArithmetic &operation) {
 
 void Lowering::half_shift(const HalfwordShift &operation) {
   auto *const source = half(read(operation.source), operation.source_high);
-  constexpr auto halfword_bits = 16U;
   const bool right = operation.amount < 0;
   const auto magnitude = static_cast<unsigned>(right ? -operation.amount : operation.amount);
   const auto amount = std::min(magnitude, halfword_bits);
@@ -548,13 +585,125 @@ void Lowering::packed(const PackedArithmetic &operation) {
   write(operation.destination, builder_.CreateOr(builder_.CreateShl(upper, 16U), lower));
 }
 
+void Lowering::clear_accumulators(const AccumulatorClear &operation) {
+  for (unsigned index = 0; index < accumulator_words.size(); ++index) {
+    if ((operation.mask & (1U << index)) == 0) { continue; }
+    write(accumulator_words[index], builder_.getInt32(0));
+    write(accumulator_extensions[index], builder_.getInt32(0));
+  }
+}
+
+void Lowering::load_accumulator(const AccumulatorLoad &operation) {
+  auto *const value = read(operation.source);
+  const auto word = accumulator_words[operation.index];
+  const auto extension = accumulator_extensions[operation.index];
+  switch (operation.part) {
+    case AccumulatorPart::low_half:
+    case AccumulatorPart::high_half: {
+      const bool high = operation.part == AccumulatorPart::high_half;
+      write_half(word, half(value, high), high);
+      break;
+    }
+    case AccumulatorPart::extension: write(extension, value); break;
+    case AccumulatorPart::sign_extended_word:
+      write(word, value);
+      write(extension, builder_.CreateAShr(value, word_bits - 1U));
+      break;
+  }
+}
+
+llvm::Value *Lowering::read_accumulator(unsigned index) {
+  auto *const word = builder_.CreateZExt(read(accumulator_words[index]), builder_.getInt64Ty());
+  auto *const extension = builder_.CreateAnd(read(accumulator_extensions[index]), byte_mask);
+  auto *const high = builder_.CreateZExt(extension, builder_.getInt64Ty());
+  return builder_.CreateOr(builder_.CreateShl(high, word_bits), word);
+}
+
+llvm::Value *Lowering::mac_accumulate(const MacLane &lane,
+                                      const std::array<llvm::Value *, 2> &sources,
+                                      unsigned index,
+                                      MacStatus &status) {
+  if (lane.operation == MacOperation::read) { return read_accumulator(index); }
+  auto *const left = builder_.CreateZExt(half(sources[0], lane.left_high), builder_.getInt64Ty());
+  auto *const right = builder_.CreateZExt(half(sources[1], lane.right_high), builder_.getInt64Ty());
+  auto *const product = builder_.CreateMul(left, right);
+  auto *sum = product;
+  if (lane.operation != MacOperation::assign) {
+    auto *const old = read_accumulator(index);
+    sum = lane.operation == MacOperation::add ? builder_.CreateAdd(old, product)
+                                              : builder_.CreateSub(old, product);
+  }
+  auto *const zero = builder_.getInt64(0);
+  auto *const maximum = builder_.getInt64((std::uint64_t{1} << accumulator_bits) - 1U);
+  auto *const below = builder_.CreateICmpSLT(sum, zero);
+  auto *const above = builder_.CreateICmpUGT(sum, maximum);
+  auto *const saturated = builder_.CreateOr(below, above);
+  auto *const bounded =
+      builder_.CreateSelect(below, zero, builder_.CreateSelect(above, maximum, sum));
+  write(accumulator_words[index], builder_.CreateTrunc(bounded, builder_.getInt32Ty()));
+  write(accumulator_extensions[index],
+        builder_.CreateTrunc(builder_.CreateLShr(bounded, word_bits), builder_.getInt32Ty()));
+
+  const auto overflow = accumulator_0_overflow << (2U * index);
+  status.mask |= overflow;
+  status.bits = builder_.CreateOr(status.bits, flag(saturated, overflow | (overflow << 1U)));
+  if (lane.writeback) {
+    status.bits = builder_.CreateOr(status.bits, flag(saturated, overflow_flags | overflow_sticky));
+  }
+  return bounded;
+}
+
+llvm::Value *Lowering::mac_writeback(llvm::Value *value, bool fullword, MacStatus &status) {
+  if (!fullword) {
+    auto *const bias =
+        builder_.CreateIsNotNull(builder_.CreateAnd(read(Register::astat), biased_rounding));
+    auto *const odd = builder_.CreateAnd(builder_.CreateLShr(value, halfword_bits), 1U);
+    auto *const round_up = builder_.CreateOr(odd, builder_.CreateZExt(bias, builder_.getInt64Ty()));
+    constexpr auto halfway = 1U << (halfword_bits - 1U);
+    auto *const adjustment = builder_.CreateAdd(round_up, builder_.getInt64(halfway - 1U));
+    auto *const rounded = builder_.CreateAdd(value, adjustment);
+    value = builder_.CreateLShr(rounded, halfword_bits);
+  }
+  auto *const max = builder_.getInt64(fullword ? 0xffffffffU : low_mask);
+  auto *const overflow = builder_.CreateICmpUGT(value, max);
+  status.mask |= overflow_flags;
+  status.bits = builder_.CreateOr(status.bits, flag(overflow, overflow_flags | overflow_sticky));
+  return builder_.CreateTrunc(builder_.CreateSelect(overflow, max, value),
+                              fullword ? builder_.getInt32Ty() : builder_.getInt16Ty());
+}
+
+void Lowering::fractional_mac(const FractionalMac &operation) {
+  const std::array sources{read(operation.left), read(operation.right)};
+  MacStatus status{.mask = 0, .bits = builder_.getInt32(0)};
+  auto *result_word = operation.fullword ? nullptr : read(operation.destination);
+  bool wrote_half = false;
+  for (unsigned index = 0; index < operation.lanes.size(); ++index) {
+    const auto &lane = operation.lanes[index];
+    if (lane.operation == MacOperation::read && !lane.writeback) { continue; }
+    auto *const accumulator = mac_accumulate(lane, sources, index, status);
+    if (!lane.writeback) { continue; }
+    auto *const value = mac_writeback(accumulator, operation.fullword, status);
+    if (lane.operation == MacOperation::read) {
+      status.mask |= zero_flag | negative_flag;
+      status.bits = builder_.CreateOr(status.bits, nz(value));
+    }
+    if (operation.fullword) {
+      write(operation.result_register(index), value);
+    } else {
+      result_word = replace_half(result_word, index != 0, value);
+      wrote_half = true;
+    }
+  }
+  if (wrote_half) { write(operation.destination, result_word); }
+  update_status(status.mask, status.bits);
+}
+
 void Lowering::rotate(const Rotate &operation) {
   auto *const source = read(operation.source);
   if (operation.amount == 0) {
     write(operation.destination, source);
     return;
   }
-  constexpr auto word_bits = 32U;
   constexpr auto rotation_bits = 33;
   const auto count = static_cast<unsigned>(operation.amount < 0 ? operation.amount + rotation_bits
                                                                 : operation.amount);
@@ -888,9 +1037,11 @@ bool Lowering::move(const RegisterMove &operation) {
                                                                      : builder_.CreateIsNull(cc);
     value = builder_.CreateSelect(taken, value, read(operation.destination));
   }
-  auto *const destination =
-      operation.destination == Register::cycles2 ? cycles_high_ : location(operation.destination);
-  builder_.CreateStore(value, destination);
+  if (operation.destination == Register::cycles2) {
+    builder_.CreateStore(value, cycles_high_);
+  } else {
+    write(operation.destination, value);
+  }
   return operation.destination == Register::syscfg;
 }
 
@@ -917,6 +1068,28 @@ bool Lowering::stack_effects(const Instruction &decoded) {
   return true;
 }
 
+bool Lowering::dsp_effects(const Instruction &decoded) {
+  const auto &operation = decoded.operation;
+  if (const auto *half = std::get_if<HalfwordArithmetic>(&operation)) {
+    halfword(*half);
+  } else if (const auto *halfword_shift = std::get_if<HalfwordShift>(&operation)) {
+    half_shift(*halfword_shift);
+  } else if (const auto *lanes = std::get_if<PackedArithmetic>(&operation)) {
+    packed(*lanes);
+  } else if (const auto *clear = std::get_if<AccumulatorClear>(&operation)) {
+    clear_accumulators(*clear);
+  } else if (const auto *accumulator = std::get_if<AccumulatorLoad>(&operation)) {
+    load_accumulator(*accumulator);
+  } else if (const auto *mac = std::get_if<FractionalMac>(&operation)) {
+    fractional_mac(*mac);
+  } else if (const auto *rotation = std::get_if<Rotate>(&operation)) {
+    rotate(*rotation);
+  } else {
+    return false;
+  }
+  return true;
+}
+
 bool Lowering::effects(std::uint32_t address, const Instruction &decoded) {
   const auto &operation = decoded.operation;
   if (const auto *immediate = std::get_if<ImmediateLoad>(&operation)) {
@@ -937,14 +1110,6 @@ bool Lowering::effects(std::uint32_t address, const Instruction &decoded) {
     unary(*extend);
   } else if (const auto *compute_pointer = std::get_if<PointerCompute>(&operation)) {
     pointer_compute(*compute_pointer);
-  } else if (const auto *half = std::get_if<HalfwordArithmetic>(&operation)) {
-    halfword(*half);
-  } else if (const auto *halfword_shift = std::get_if<HalfwordShift>(&operation)) {
-    half_shift(*halfword_shift);
-  } else if (const auto *lanes = std::get_if<PackedArithmetic>(&operation)) {
-    packed(*lanes);
-  } else if (const auto *rotation = std::get_if<Rotate>(&operation)) {
-    rotate(*rotation);
   } else if (const auto *status = std::get_if<StatusBit>(&operation)) {
     status_bit(*status);
   } else if (const auto *condition = std::get_if<ConditionTransfer>(&operation)) {
@@ -972,6 +1137,7 @@ bool Lowering::effects(std::uint32_t address, const Instruction &decoded) {
   } else if (const auto *control = std::get_if<Control>(&operation)) {
     return control_effects(*control);
   } else {
+    if (dsp_effects(decoded)) { return false; }
     return stack_effects(decoded);
   }
   return false;

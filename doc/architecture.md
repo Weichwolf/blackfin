@@ -54,6 +54,12 @@ Memory callbacks run in slot order. The core commits the bundle's register
 writes and advances the PC after both slots succeed, then checks for pending
 interrupts. Progress counts one retired instruction per bundle.
 
+Both 40-bit accumulators expose their word and eight-bit extension components
+in snapshots. Guest moves sign-extend the extension on reads. The unsigned
+fractional MAC saturates the stored accumulator separately from its data
+register result. Halfword extraction rounds according to `ASTAT.RND_MOD`.
+[Blackfin programming reference, rounding and multipliers](https://www.analog.com/media/en/dsp-documentation/processor-manuals/Blackfin_pgr_rev2.2.pdf#page=98)
+
 DAG loads and stores use the current I-register for the transfer. Fixed
 post-increments and post-decrements use the transfer width, and M-register
 post-modification uses its signed byte displacement. The matching B-register

@@ -61,11 +61,16 @@ enum class Register : std::uint8_t {
   reti,
   cycles,
   cycles2,
+  a0x,
+  a0w,
+  a1x,
+  a1w,
 };
 
 struct Registers {
-  std::array<std::uint32_t, static_cast<std::size_t>(Register::cycles2) + 1> values = [] {
-    std::array<std::uint32_t, static_cast<std::size_t>(Register::cycles2) + 1> initial{};
+  // Accumulator extensions hold their raw eight bits. Guest moves sign-extend them.
+  std::array<std::uint32_t, static_cast<std::size_t>(Register::a1w) + 1> values = [] {
+    std::array<std::uint32_t, static_cast<std::size_t>(Register::a1w) + 1> initial{};
     constexpr auto reset_system_config = 0x30U;
     initial[static_cast<std::size_t>(Register::syscfg)] = reset_system_config;
     return initial;

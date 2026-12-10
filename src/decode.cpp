@@ -43,8 +43,17 @@ std::optional<Register> move_register(unsigned group, unsigned index) noexcept {
                                         Register::cycles2};
   if (group < dag_group_count) { return static_cast<Register>((group * 8U) + index); }
   if (group == system_group) { return system_registers[index]; }
-  if (group == 4 && index == 6) { return Register::astat; }
-  if (group == 4 && index == 7) { return Register::rets; }
+  if (group == 4) {
+    switch (index) {
+      case 0: return Register::a0x;
+      case 1: return Register::a0w;
+      case 2: return Register::a1x;
+      case 3: return Register::a1w;
+      case 6: return Register::astat;
+      case 7: return Register::rets;
+      default: break;
+    }
+  }
   if (group == 7) {
     switch (index) {
       case 0: return Register::usp;
@@ -112,6 +121,31 @@ Register data_register(unsigned bits) noexcept {
 }
 
 std::expected<Instruction, DecodeError>
+decode_accumulator_alu(unsigned opcode, bool high, std::uint16_t suffix) noexcept {
+  constexpr auto clear_opcode = 8U;
+  constexpr auto cross_bit = 0x1000U;
+  constexpr auto saturate_bit = 0x2000U;
+  const auto mode = static_cast<unsigned>(suffix >> 14U);
+  const bool saturate = (suffix & saturate_bit) != 0;
+  if ((suffix & cross_bit) != 0) { return std::unexpected(DecodeError::unsupported); }
+  if (opcode == clear_opcode) {
+    if (high || saturate || mode == 3) { return std::unexpected(DecodeError::unsupported); }
+    const auto mask = static_cast<std::uint8_t>(mode == 2 ? 3U : 1U << mode);
+    return Instruction{.size_bytes = word_bytes, .operation = AccumulatorClear{.mask = mask}};
+  }
+  const bool extension = (mode & 1U) != 0;
+  if ((extension && (saturate || high)) || (saturate && high)) {
+    return std::unexpected(DecodeError::unsupported);
+  }
+  auto part = high ? AccumulatorPart::high_half : AccumulatorPart::low_half;
+  if (saturate) { part = AccumulatorPart::sign_extended_word; }
+  if (extension) { part = AccumulatorPart::extension; }
+  return Instruction{.size_bytes = word_bytes,
+                     .operation = AccumulatorLoad{
+                         .source = data_register(suffix >> 3U), .index = mode >> 1U, .part = part}};
+}
+
+std::expected<Instruction, DecodeError>
 decode_dsp_arithmetic(unsigned opcode, bool high, std::uint16_t suffix) noexcept {
   const auto destination = data_register(suffix >> 9U);
   const auto left = data_register(suffix >> 3U);
@@ -149,7 +183,35 @@ decode_dsp_arithmetic(unsigned opcode, bool high, std::uint16_t suffix) noexcept
                                                                       : BinaryOperation::subtract,
                                                .saturate = saturate}};
   }
+  if (opcode == 8U || opcode == 9U) { return decode_accumulator_alu(opcode, high, suffix); }
   return std::unexpected(DecodeError::unsupported);
+}
+
+std::expected<Instruction, DecodeError> decode_fractional_mac(std::uint16_t prefix,
+                                                              std::uint16_t suffix) noexcept {
+  const bool fullword = (prefix & 8U) != 0;
+  const auto destination = (suffix >> 6U) & data_register_mask;
+  const std::array lanes{
+      MacLane{.operation = static_cast<MacOperation>((suffix >> 11U) & 3U),
+              .left_high = (suffix & (1U << 10U)) != 0,
+              .right_high = (suffix & (1U << 9U)) != 0,
+              .writeback = (suffix & (1U << 13U)) != 0},
+      MacLane{.operation = static_cast<MacOperation>(prefix & 3U),
+              .left_high = (suffix & (1U << 15U)) != 0,
+              .right_high = (suffix & (1U << 14U)) != 0,
+              .writeback = (prefix & 4U) != 0},
+  };
+  if ((fullword && (destination & 1U) != 0) ||
+      (lanes[0].operation == MacOperation::read && !lanes[0].writeback &&
+       lanes[1].operation == MacOperation::read && !lanes[1].writeback)) {
+    return std::unexpected(DecodeError::invalid_encoding);
+  }
+  return Instruction{.size_bytes = word_bytes,
+                     .operation = FractionalMac{.destination = data_register(destination),
+                                                .left = data_register(suffix >> 3U),
+                                                .right = data_register(suffix),
+                                                .lanes = lanes,
+                                                .fullword = fullword}};
 }
 
 std::expected<Instruction, DecodeError> decode_dsp_shift(std::uint16_t suffix) noexcept {
@@ -202,11 +264,15 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
   constexpr auto immediate_shift_mask = 0xff9fU;
   constexpr auto immediate_word_shift = 0xc682U;
   constexpr auto immediate_half_shift = 0xc680U;
+  constexpr auto unsigned_fractional_mac_mask = 0xfff0U;
+  constexpr auto unsigned_fractional_mac_form = 0xc080U;
   constexpr auto multi_nop = 0xc003U;
   const bool arithmetic = (prefix & arithmetic_mask) == arithmetic_form;
+  const bool fractional_mac =
+      (prefix & unsigned_fractional_mac_mask) == unsigned_fractional_mac_form;
   const auto shift_form = prefix & immediate_shift_mask;
-  if (!arithmetic && shift_form != immediate_word_shift && shift_form != immediate_half_shift &&
-      prefix != multi_nop) {
+  if (!arithmetic && !fractional_mac && shift_form != immediate_word_shift &&
+      shift_form != immediate_half_shift && prefix != multi_nop) {
     return std::unexpected(DecodeError::unsupported);
   }
   if (bytes.size() < word_bytes) { return std::unexpected(DecodeError::truncated); }
@@ -217,6 +283,7 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
     return decode_dsp_arithmetic(
         prefix & arithmetic_opcode_mask, (prefix & arithmetic_high_bit) != 0, suffix);
   }
+  if (fractional_mac) { return decode_fractional_mac(prefix, suffix); }
   if (shift_form == immediate_word_shift) { return decode_dsp_shift(suffix); }
   if (shift_form == immediate_half_shift) { return decode_dsp_half_shift(suffix); }
   constexpr auto nop_mask = 0xfe00U;
@@ -262,6 +329,19 @@ std::uint64_t slot_writes(const MemorySlot &operation) noexcept {
   return 0;
 }
 
+std::uint64_t dsp_data_writes(const Instruction &dsp, std::uint16_t suffix) noexcept {
+  if (const auto *mac = std::get_if<FractionalMac>(&dsp.operation)) {
+    return (mac->lanes[0].writeback ? register_bit(mac->result_register(0)) : 0) |
+           (mac->lanes[1].writeback ? register_bit(mac->result_register(1)) : 0);
+  }
+  if (std::holds_alternative<Control>(dsp.operation) ||
+      std::holds_alternative<AccumulatorClear>(dsp.operation) ||
+      std::holds_alternative<AccumulatorLoad>(dsp.operation)) {
+    return 0;
+  }
+  return register_bit(data_register(suffix >> 9U));
+}
+
 std::expected<Instruction, DecodeError> decode_parallel(std::span<const std::byte> bytes,
                                                         std::uint16_t prefix) noexcept {
   if (bytes.size() < multi_issue_bytes) { return std::unexpected(DecodeError::truncated); }
@@ -273,11 +353,8 @@ std::expected<Instruction, DecodeError> decode_parallel(std::span<const std::byt
       decode_slot(bytes.subspan<word_bytes + halfword_bytes, halfword_bytes>(), true);
   if (!second) { return std::unexpected(second.error()); }
 
-  // Each supported DSP form other than MNOP writes Dreg in bits 11:9 of its second halfword.
   const auto suffix = read_halfword(bytes.subspan<halfword_bytes, halfword_bytes>());
-  const auto dsp_writes = std::holds_alternative<Control>(dsp->operation)
-                              ? std::uint64_t{0}
-                              : register_bit(data_register(suffix >> 9U));
+  const auto dsp_writes = dsp_data_writes(*dsp, suffix);
   const auto first_writes = slot_writes(*first);
   const auto second_writes = slot_writes(*second);
   if ((std::holds_alternative<Store>(*first) && std::holds_alternative<Store>(*second)) ||

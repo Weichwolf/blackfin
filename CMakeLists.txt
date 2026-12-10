@@ -49,7 +49,7 @@ install(EXPORT blackfinTargets NAMESPACE blackfin:: DESTINATION "${package_dir}"
 
 if(BLACKFIN_BUILD_TESTING)
   enable_testing()
-  foreach(suite IN ITEMS decode execution flow events memory alu core bundle dag cycles)
+  foreach(suite IN ITEMS decode execution flow events memory alu core bundle dag cycles accumulator)
     add_executable(blackfin_${suite}_test test/isa/${suite}.cpp)
     set_target_properties(blackfin_${suite}_test PROPERTIES CXX_EXTENSIONS OFF)
     target_include_directories(blackfin_${suite}_test PRIVATE src)
@@ -57,5 +57,6 @@ if(BLACKFIN_BUILD_TESTING)
     target_compile_options(blackfin_${suite}_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror)
     add_test(NAME isa.${suite} COMMAND blackfin_${suite}_test)
   endforeach()
-  set_tests_properties(isa.flow isa.events isa.memory isa.alu isa.core isa.bundle isa.dag isa.cycles PROPERTIES TIMEOUT 10)
+  set_tests_properties(isa.flow isa.events isa.memory isa.alu isa.core isa.bundle isa.dag isa.cycles isa.accumulator
+                       PROPERTIES TIMEOUT 10)
 endif()

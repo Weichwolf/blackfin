@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: GPL-3.0-only
+.text
+  P0.L = 0x0400;
+  P0.H = 0x003f;
+  R6 = 0;
+  ASTAT = R6;
+  R7 = -1;
+  A0.X = R7.L;
+  A0 = 0 || R6 = [P0] || NOP;
+  R0 = 0xffff (Z);
+  R2 = 0x0190 (Z);
+  R1 = -16;
+  A0.W = R1;
+  R0 = (A0 += R0.L * R2.L) (FU);
+  R3 = A0.W;
+  R4 = A0.X;
+  R5 = ASTAT;
+after_overflow:
+  A0 = 0;
+  R0 = 1;
+  A0.W = R0;
+  R0 = (A0 += R0.L * R2.L) (FU);
+  R3 = A0.W;
+  R4 = A0.X;
+  R5 = ASTAT;
+fixture_end:
+
+.section .text.dual,"ax",@progbits
+  R1 = (A1 = R0.H * R1.H), R0 = (A0 = R0.L * R1.L) (FU);
+  A1 += R0.L * R1.L, A0 -= R0.L * R1.L (FU);
+
+.section .text.round,"ax",@progbits
+  R2.H = (A1 += R0.H * R1.H), R2.L = (A0 += R0.L * R1.L) (FU);
+
+.section .text.parts,"ax",@progbits
+  A1 = A0 = 0;
+  A1 = R0;
+  A0.L = R0.L;
+  A0.H = R1.H;
+  A0.X = R0.L;
+  R2 = A0.X;
+  R3 = A1.X;
+  R4 = A0.W;
+  R5 = A1.W;
+
+.section .text.saturate,"ax",@progbits
+  A1 += R0.H * R1.H, A0 -= R0.L * R1.L (FU);
+
+.section .text.bundle,"ax",@progbits
+  R0 = (A0 += R2.L * R3.L) (FU) || [P0] = R0 || NOP;

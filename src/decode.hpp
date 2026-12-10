@@ -140,6 +140,44 @@ struct PackedArithmetic {
   bool operator==(const PackedArithmetic &) const = default;
 };
 
+struct AccumulatorClear {
+  std::uint8_t mask;
+  bool operator==(const AccumulatorClear &) const = default;
+};
+
+enum class AccumulatorPart : std::uint8_t { low_half, high_half, extension, sign_extended_word };
+
+struct AccumulatorLoad {
+  Register source;
+  unsigned index;
+  AccumulatorPart part;
+  bool operator==(const AccumulatorLoad &) const = default;
+};
+
+enum class MacOperation : std::uint8_t { assign, add, subtract, read };
+
+struct MacLane {
+  MacOperation operation;
+  bool left_high;
+  bool right_high;
+  bool writeback;
+  bool operator==(const MacLane &) const = default;
+};
+
+struct FractionalMac {
+  Register destination;
+  Register left;
+  Register right;
+  std::array<MacLane, 2> lanes;
+  bool fullword;
+
+  [[nodiscard]] Register result_register(unsigned index) const noexcept {
+    return static_cast<Register>(static_cast<unsigned>(destination) + (fullword ? index : 0));
+  }
+
+  bool operator==(const FractionalMac &) const = default;
+};
+
 struct Rotate {
   Register destination;
   Register source;
@@ -313,6 +351,9 @@ struct Instruction {
                PointerCompute,
                HalfwordArithmetic,
                PackedArithmetic,
+               AccumulatorClear,
+               AccumulatorLoad,
+               FractionalMac,
                Rotate,
                StatusBit,
                ConditionTransfer,
