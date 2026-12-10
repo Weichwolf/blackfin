@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "blackfin/decode.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -27,9 +28,11 @@ Register bank_register(Register first, unsigned index) noexcept {
 std::optional<Register> move_register(unsigned group, unsigned index) noexcept {
   constexpr auto dag_group_count = 4U;
   constexpr auto system_group = 6U;
+  constexpr std::array loop_registers{
+      Register::lc0, Register::lt0, Register::lb0, Register::lc1, Register::lt1, Register::lb1};
   if (group < dag_group_count) { return static_cast<Register>((group * 8U) + index); }
-  if (group == system_group && index == 0) { return Register::lc0; }
-  if (group == system_group && index == 3) { return Register::lc1; }
+  if (group == system_group && index < loop_registers.size()) { return loop_registers[index]; }
+  if (group == 4 && index == 7) { return Register::rets; }
   return std::nullopt;
 }
 
@@ -39,12 +42,93 @@ std::expected<Instruction, DecodeError> decode_register_move(std::uint16_t prefi
   const auto source = move_register(source_group, prefix & data_register_mask);
   const auto destination = move_register(destination_group, (prefix >> 3U) & data_register_mask);
   if (!source || !destination ||
-      ((source_group == 6U || destination_group == 6U) && source_group >= 2U &&
-       destination_group >= 2U)) {
+      (source_group >= 2U && destination_group >= 2U &&
+       (source_group >= 4U || destination_group >= 4U))) {
     return std::unexpected(DecodeError::unsupported);
   }
   return Instruction{.size_bytes = halfword_bytes,
                      .operation = RegisterMove{.destination = *destination, .source = *source}};
+}
+
+std::expected<Instruction, DecodeError> decode_loop_setup(std::uint16_t prefix,
+                                                          std::uint16_t suffix) noexcept {
+  const auto mode = (prefix >> 5U) & 3U;
+  const auto counter_pointer = suffix >> 12U;
+  if (mode == 2 || counter_pointer > 7) { return std::unexpected(DecodeError::invalid_encoding); }
+  constexpr auto half_pointer_mode = 3U;
+  constexpr auto top_mask = 0xfU;
+  constexpr auto bottom_mask = 0x3ffU;
+  const auto count =
+      mode == half_pointer_mode ? LoopCount::half_pointer : static_cast<LoopCount>(mode);
+  return Instruction{
+      .size_bytes = word_bytes,
+      .operation = LoopSetup{
+          .top_offset = static_cast<std::uint16_t>((prefix & top_mask) * 2U),
+          .bottom_offset = static_cast<std::uint16_t>((suffix & bottom_mask) * 2U),
+          .count_source = bank_register(Register::p0, static_cast<unsigned>(counter_pointer)),
+          .count = count,
+          .index = static_cast<std::uint8_t>((prefix >> 4U) & 1U)}};
+}
+
+Instruction decode_long_branch(std::uint16_t prefix, std::uint16_t suffix) noexcept {
+  constexpr auto high_bits = 0xffU;
+  constexpr auto offset_sign = 0x800000U;
+  constexpr auto link_bit = 0x0100U;
+  const auto bits = ((prefix & high_bits) << 16U) | suffix;
+  const auto words =
+      static_cast<std::int32_t>(bits ^ offset_sign) - static_cast<std::int32_t>(offset_sign);
+  return Instruction{.size_bytes = word_bytes,
+                     .operation = Branch{.target = words * 2, .link = (prefix & link_bit) != 0}};
+}
+
+std::expected<Instruction, DecodeError> decode_extended(std::span<const std::byte> bytes,
+                                                        std::uint16_t prefix) noexcept {
+  constexpr auto loop_mask = 0xff80U;
+  constexpr auto loop_setup = 0xe080U;
+  constexpr auto long_branch_mask = 0xfe00U;
+  constexpr auto long_branch = 0xe200U;
+  constexpr auto long_load_mask = 0xff00U;
+  constexpr auto long_load = 0xe100U;
+  const bool is_loop = (prefix & loop_mask) == loop_setup;
+  const bool is_branch = (prefix & long_branch_mask) == long_branch;
+  if (!is_loop && !is_branch && (prefix & long_load_mask) != long_load) {
+    return std::unexpected(DecodeError::unsupported);
+  }
+  if (bytes.size() < word_bytes) { return std::unexpected(DecodeError::truncated); }
+  const auto suffix = read_halfword(bytes.subspan<halfword_bytes, halfword_bytes>());
+  if (is_loop) { return decode_loop_setup(prefix, suffix); }
+  if (is_branch) { return decode_long_branch(prefix, suffix); }
+
+  constexpr auto register_mask = 0x001fU;
+  constexpr auto mode_mask = 0x0007U;
+  const auto destination = static_cast<Register>(prefix & register_mask);
+  const auto mode = static_cast<ImmediateWrite>((prefix >> 5U) & mode_mask);
+  switch (mode) {
+    case ImmediateWrite::low_half:
+    case ImmediateWrite::sign_extended:
+    case ImmediateWrite::high_half:
+    case ImmediateWrite::zero_extended:
+      return Instruction{.size_bytes = word_bytes,
+                         .operation = ImmediateLoad{
+                             .destination = destination, .immediate = suffix, .write = mode}};
+  }
+  return std::unexpected(DecodeError::invalid_encoding);
+}
+
+std::expected<Instruction, DecodeError> decode_pointer_word_store(std::uint16_t prefix) noexcept {
+  const auto update = (prefix >> 7U) & 3U;
+  if (update == 3U) { return std::unexpected(DecodeError::invalid_encoding); }
+  constexpr std::array updates{
+      PointerUpdate::increment, PointerUpdate::decrement, PointerUpdate::none};
+  constexpr auto pointer_source = 0x40U;
+  const auto source_bank = (prefix & pointer_source) == 0 ? Register::r0 : Register::p0;
+  return Instruction{
+      .size_bytes = halfword_bytes,
+      .operation =
+          Store{.address = bank_register(Register::p0, (prefix >> 3U) & data_register_mask),
+                .source = bank_register(source_bank, prefix & data_register_mask),
+                .part = StorePart::word,
+                .update = updates[update]}};
 }
 
 }
@@ -63,6 +147,16 @@ std::expected<Instruction, DecodeError> decode(std::span<const std::byte> bytes)
   }
   if (prefix == csync) {
     return Instruction{.size_bytes = halfword_bytes, .operation = Control::core_sync};
+  }
+  constexpr auto indirect_mask = 0xfff8U;
+  constexpr auto indirect_jump = 0x0050U;
+  constexpr auto indirect_call = 0x0060U;
+  const auto indirect = prefix & indirect_mask;
+  if (indirect == indirect_jump || indirect == indirect_call) {
+    return Instruction{
+        .size_bytes = halfword_bytes,
+        .operation = Branch{.target = bank_register(Register::p0, prefix & data_register_mask),
+                            .link = indirect == indirect_call}};
   }
 
   constexpr auto register_move_mask = 0xf000U;
@@ -96,6 +190,11 @@ std::expected<Instruction, DecodeError> decode(std::span<const std::byte> bytes)
                                  .source = bank_register(Register::r0, prefix & data_register_mask),
                                  .part = StorePart::word}};
   }
+  constexpr auto pointer_word_store_mask = 0xfe00U;
+  constexpr auto pointer_word_store = 0x9200U;
+  if ((prefix & pointer_word_store_mask) == pointer_word_store) {
+    return decode_pointer_word_store(prefix);
+  }
 
   constexpr auto short_load_mask = 0xf400U;
   constexpr auto short_load = 0x6000U;
@@ -122,25 +221,7 @@ std::expected<Instruction, DecodeError> decode(std::span<const std::byte> bytes)
                                                   .write = ImmediateWrite::sign_extended}};
   }
 
-  constexpr auto long_load_mask = 0xff00U;
-  constexpr auto long_load = 0xe100U;
-  if ((prefix & long_load_mask) != long_load) { return std::unexpected(DecodeError::unsupported); }
-  if (bytes.size() < word_bytes) { return std::unexpected(DecodeError::truncated); }
-  constexpr auto register_mask = 0x001fU;
-  constexpr auto mode_mask = 0x0007U;
-  const auto destination = static_cast<Register>(prefix & register_mask);
-  const auto mode = static_cast<ImmediateWrite>((prefix >> 5U) & mode_mask);
-  switch (mode) {
-    case ImmediateWrite::low_half:
-    case ImmediateWrite::sign_extended:
-    case ImmediateWrite::high_half:
-    case ImmediateWrite::zero_extended:
-      const auto immediate = read_halfword(bytes.subspan<halfword_bytes, halfword_bytes>());
-      return Instruction{.size_bytes = word_bytes,
-                         .operation = ImmediateLoad{
-                             .destination = destination, .immediate = immediate, .write = mode}};
-  }
-  return std::unexpected(DecodeError::invalid_encoding);
+  return decode_extended(bytes, prefix);
 }
 
 }

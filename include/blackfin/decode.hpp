@@ -44,6 +44,11 @@ enum class Register : std::uint8_t {
   l3,
   lc0,
   lc1,
+  lt0,
+  lt1,
+  lb0,
+  lb1,
+  rets,
 };
 
 enum class Control : std::uint8_t { nop, return_subroutine, core_sync };
@@ -76,17 +81,38 @@ struct PointerAdd {
 };
 
 enum class StorePart : std::uint8_t { word, low_half, high_half };
+enum class PointerUpdate : std::uint8_t { none, increment, decrement };
 
 struct Store {
   Register address;
   Register source;
   StorePart part;
+  PointerUpdate update{PointerUpdate::none};
   bool operator==(const Store &) const = default;
+};
+
+enum class LoopCount : std::uint8_t { keep, pointer, half_pointer };
+
+struct LoopSetup {
+  std::uint16_t top_offset;
+  std::uint16_t bottom_offset;
+  Register count_source;
+  LoopCount count;
+  std::uint8_t index;
+  bool operator==(const LoopSetup &) const = default;
+};
+
+struct Branch {
+  // A displacement is relative to the address of the branch instruction.
+  std::variant<std::int32_t, Register> target;
+  bool link;
+  bool operator==(const Branch &) const = default;
 };
 
 struct Instruction {
   std::size_t size_bytes;
-  std::variant<Control, ImmediateLoad, RegisterMove, PointerAdd, Store> operation;
+  std::variant<Control, ImmediateLoad, RegisterMove, PointerAdd, Store, LoopSetup, Branch>
+      operation;
 
   bool operator==(const Instruction &) const = default;
 };
