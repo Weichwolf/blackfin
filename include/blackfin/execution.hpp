@@ -13,9 +13,27 @@
 
 namespace blackfin {
 
+struct CoreEvents {
+  static constexpr std::uint32_t reset_mask = 0x1f;
+  static constexpr std::uint32_t reset_active = 0x12;
+
+  std::array<std::uint32_t, 16> vectors{};
+  std::uint32_t override_to_reset{};
+  std::uint32_t mask{reset_mask};
+  std::uint32_t active{reset_active};
+  std::uint32_t latched{};
+  std::uint32_t supervisor_sp{};
+};
+
 struct State {
-  std::array<std::uint32_t, static_cast<std::size_t>(Register::rets) + 1> registers{};
+  std::array<std::uint32_t, static_cast<std::size_t>(Register::reti) + 1> registers = [] {
+    std::array<std::uint32_t, static_cast<std::size_t>(Register::reti) + 1> values{};
+    constexpr auto reset_system_config = 0x30U;
+    values[static_cast<std::size_t>(Register::syscfg)] = reset_system_config;
+    return values;
+  }();
   std::uint32_t pc{};
+  CoreEvents events{};
 };
 
 enum class BusOperation : std::uint8_t { write_halfword, write_word, core_sync };
@@ -31,6 +49,7 @@ enum class Stop : std::uint8_t {
   misaligned_store,
   bus_fault,
   misaligned_target,
+  illegal_supervisor_resource,
 };
 
 struct PreparationError {

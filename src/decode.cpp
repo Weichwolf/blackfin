@@ -32,7 +32,16 @@ std::optional<Register> move_register(unsigned group, unsigned index) noexcept {
       Register::lc0, Register::lt0, Register::lb0, Register::lc1, Register::lt1, Register::lb1};
   if (group < dag_group_count) { return static_cast<Register>((group * 8U) + index); }
   if (group == system_group && index < loop_registers.size()) { return loop_registers[index]; }
+  if (group == 4 && index == 6) { return Register::astat; }
   if (group == 4 && index == 7) { return Register::rets; }
+  if (group == 7) {
+    switch (index) {
+      case 0: return Register::usp;
+      case 2: return Register::syscfg;
+      case 3: return Register::reti;
+      default: break;
+    }
+  }
   return std::nullopt;
 }
 
@@ -131,23 +140,41 @@ std::expected<Instruction, DecodeError> decode_pointer_word_store(std::uint16_t 
                 .update = updates[update]}};
 }
 
-}
-
-std::expected<Instruction, DecodeError> decode(std::span<const std::byte> bytes) noexcept {
-  if (bytes.size() < halfword_bytes) { return std::unexpected(DecodeError::truncated); }
-  const auto prefix = read_halfword(bytes.first<halfword_bytes>());
+std::expected<Instruction, DecodeError> decode_control(std::uint16_t prefix) noexcept {
   constexpr auto nop = 0x0000U;
   constexpr auto rts = 0x0010U;
+  constexpr auto rti = 0x0011U;
   constexpr auto csync = 0x0023U;
-  if (prefix == nop) {
-    return Instruction{.size_bytes = halfword_bytes, .operation = Control::nop};
+  switch (prefix) {
+    case nop: return Instruction{.size_bytes = halfword_bytes, .operation = Control::nop};
+    case rts:
+      return Instruction{.size_bytes = halfword_bytes, .operation = Control::return_subroutine};
+    case rti:
+      return Instruction{.size_bytes = halfword_bytes, .operation = Control::return_interrupt};
+    case csync: return Instruction{.size_bytes = halfword_bytes, .operation = Control::core_sync};
+    default: break;
   }
-  if (prefix == rts) {
-    return Instruction{.size_bytes = halfword_bytes, .operation = Control::return_subroutine};
+
+  constexpr auto function_mask = 0xfff0U;
+  constexpr auto cli = 0x0030U;
+  constexpr auto sti = 0x0040U;
+  constexpr auto raise = 0x0090U;
+  const auto function = prefix & function_mask;
+  const auto operand = static_cast<std::uint8_t>(prefix & 0xfU);
+  if (function == cli || function == sti) {
+    if (operand > 7) { return std::unexpected(DecodeError::invalid_encoding); }
+    const auto operation =
+        function == cli ? InterruptOperation::disable : InterruptOperation::enable;
+    return Instruction{.size_bytes = halfword_bytes,
+                       .operation = InterruptControl{.operation = operation, .operand = operand}};
   }
-  if (prefix == csync) {
-    return Instruction{.size_bytes = halfword_bytes, .operation = Control::core_sync};
+  if (function == raise) {
+    if (operand < 6) { return std::unexpected(DecodeError::unsupported); }
+    return Instruction{
+        .size_bytes = halfword_bytes,
+        .operation = InterruptControl{.operation = InterruptOperation::raise, .operand = operand}};
   }
+
   constexpr auto indirect_mask = 0xfff8U;
   constexpr auto indirect_jump = 0x0050U;
   constexpr auto indirect_call = 0x0060U;
@@ -158,10 +185,44 @@ std::expected<Instruction, DecodeError> decode(std::span<const std::byte> bytes)
         .operation = Branch{.target = bank_register(Register::p0, prefix & data_register_mask),
                             .link = indirect == indirect_call}};
   }
+  return std::unexpected(DecodeError::unsupported);
+}
+
+}
+
+std::expected<Instruction, DecodeError> decode(std::span<const std::byte> bytes) noexcept {
+  if (bytes.size() < halfword_bytes) { return std::unexpected(DecodeError::truncated); }
+  const auto prefix = read_halfword(bytes.first<halfword_bytes>());
+  constexpr auto program_control_mask = 0xff00U;
+  if ((prefix & program_control_mask) == 0) { return decode_control(prefix); }
 
   constexpr auto register_move_mask = 0xf000U;
   constexpr auto register_move = 0x3000U;
   if ((prefix & register_move_mask) == register_move) { return decode_register_move(prefix); }
+
+  constexpr auto push_mask = 0xffc0U;
+  constexpr auto stack_push = 0x0140U;
+  if ((prefix & push_mask) == stack_push) {
+    const auto source = move_register((prefix >> 3U) & 7U, prefix & 7U);
+    if (!source) { return std::unexpected(DecodeError::unsupported); }
+    return Instruction{.size_bytes = halfword_bytes, .operation = StackPush{.source = *source}};
+  }
+
+  constexpr auto logical_mask = 0xff00U;
+  constexpr auto bitset_immediate = 0x4a00U;
+  constexpr auto shift_left_immediate = 0x4f00U;
+  constexpr auto logical_immediate_mask = 0x1fU;
+  const auto logical = prefix & logical_mask;
+  if (logical == bitset_immediate || logical == shift_left_immediate) {
+    const auto operation =
+        logical == bitset_immediate ? LogicalOperation::set_bit : LogicalOperation::shift_left;
+    return Instruction{
+        .size_bytes = halfword_bytes,
+        .operation = LogicalImmediate{
+            .destination = bank_register(Register::r0, prefix & 7U),
+            .operation = operation,
+            .immediate = static_cast<std::uint8_t>((prefix >> 3U) & logical_immediate_mask)}};
+  }
 
   constexpr auto pointer_half_store_mask = 0xfe00U;
   constexpr auto pointer_low_store = 0x8a00U;

@@ -3,7 +3,7 @@
 | Path | Responsibility |
 | --- | --- |
 | `include/blackfin/` | Public decoder, register state, bus and native block APIs. |
-| `src/` | Instruction decoding and LLVM native code preparation. |
+| `src/` | Instruction decoding, LLVM native code preparation and the core event controller. |
 | `test/isa/` | Standalone instruction cases and independent encoding fixtures. |
 
 Blackfin instructions use little-endian 16-bit halfwords. Supported decodes
@@ -23,6 +23,17 @@ fault leaves the PC at the faulting instruction. [LLVM ORCv2](https://releases.l
 Both hardware loop register sets remain live across region boundaries. If they
 share a bottom instruction, loop 1 has priority while it repeats. A call at a loop
 bottom saves the effective continuation in `RETS`. [Blackfin hardware reference, loops and sequencing](https://www.analog.com/media/en/dsp-documentation/processor-manuals/ADSP-BF533_hwr_rev3.6.pdf#page=168)
+
+`State` starts in the reset handler, with the reset event and the global
+interrupt mask set. The core owns the event vector window and handles writes to
+`EVT_OVERRIDE`, `IMASK`, `IPEND` (read-only) and `ILAT` internally. It services
+pending events 6–15 at the start of `run` and after instructions that can change
+interrupt eligibility or invoke the bus. Consumers can latch an event in
+`State::events.latched` before entering prepared code or from a synchronous bus
+callback. `RTI` and interrupt entry switch the user and supervisor stack aliases
+on mode changes. A successful `RETI` push unmasks interrupts after the store.
+A protected instruction attempted without supervisor access returns
+`Stop::illegal_supervisor_resource` at its own PC. [Blackfin hardware reference, operating modes and event handling](https://www.analog.com/media/en/dsp-documentation/processor-manuals/ADSP-BF533_hwr_rev3.6.pdf)
 
 The planned ownership follows the neighboring core libraries. The core owns
 architectural registers, execution state and exception semantics. The consumer

@@ -32,6 +32,8 @@ constexpr std::array cases{
             .bytes = {std::byte{0x00}, std::byte{0x00}}},
     Fixture{.expected = {.size_bytes = 2, .operation = Control::return_subroutine},
             .bytes = {std::byte{0x10}, std::byte{0x00}}},
+    Fixture{.expected = {.size_bytes = 2, .operation = Control::return_interrupt},
+            .bytes = {std::byte{0x11}, std::byte{0x00}}},
     Fixture{.expected = {.size_bytes = 2,
                          .operation = ImmediateLoad{.destination = Register::r4,
                                                     .immediate = 0xffff,
@@ -114,9 +116,10 @@ int main() try {
   }
   constexpr std::array reserved{std::byte{0x60}, std::byte{0xe1}, std::byte{0}, std::byte{0}};
   constexpr std::array add{std::byte{0x08}, std::byte{0x64}};
-  constexpr std::array rti{std::byte{0x11}, std::byte{0x00}};
+  constexpr std::array sti_reserved{std::byte{0x48}, std::byte{0x00}};
   if (!rejects(reserved, DecodeError::invalid_encoding) ||
-      !rejects(add, DecodeError::unsupported) || !rejects(rti, DecodeError::unsupported)) {
+      !rejects(add, DecodeError::unsupported) ||
+      !rejects(sti_reserved, DecodeError::invalid_encoding)) {
     std::cerr << "Reserved or unsupported instruction did not report its expected error\n";
     return EXIT_FAILURE;
   }
