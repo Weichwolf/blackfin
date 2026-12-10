@@ -129,8 +129,9 @@ constexpr bool integer_multiply(MultiplyMode mode) noexcept {
 }
 
 constexpr bool signed_multiply(MultiplyMode mode, bool mixed) noexcept {
-  return mixed ||
-         (mode != MultiplyMode::unsigned_fractional && mode != MultiplyMode::unsigned_integer);
+  return mixed || (mode != MultiplyMode::unsigned_fractional &&
+                   mode != MultiplyMode::truncated_unsigned_fractional &&
+                   mode != MultiplyMode::unsigned_integer);
 }
 
 constexpr std::array accumulator_words{Register::a0w, Register::a1w};
@@ -983,7 +984,8 @@ llvm::Value *Lowering::mac_accumulate(const MacLane &lane,
 llvm::Value *Lowering::product_writeback(
     llvm::Value *value, bool fullword, MultiplyMode mode, bool mixed, MacStatus &status) {
   const bool narrow_fraction = !fullword && !integer_multiply(mode);
-  if (narrow_fraction && mode != MultiplyMode::truncated_fractional) {
+  if (narrow_fraction && mode != MultiplyMode::truncated_fractional &&
+      mode != MultiplyMode::truncated_unsigned_fractional) {
     auto *const bias =
         builder_.CreateIsNotNull(builder_.CreateAnd(read(Register::astat), biased_rounding));
     auto *const odd = builder_.CreateAnd(builder_.CreateLShr(value, halfword_bits), 1U);

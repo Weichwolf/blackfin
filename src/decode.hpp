@@ -241,6 +241,7 @@ enum class MultiplyMode : std::uint8_t {
   signed_fractional = 0,
   truncated_fractional = 2,
   unsigned_fractional = 4,
+  truncated_unsigned_fractional = 6,
   signed_integer = 8,
   unsigned_integer = 12,
 };

@@ -295,7 +295,8 @@ std::expected<Instruction, DecodeError> decode_mac(std::uint16_t prefix,
               .writeback = (prefix & 4U) != 0,
               .mixed = mixed},
   };
-  if ((fullword && (destination & 1U) != 0) ||
+  if ((fullword &&
+       ((destination & 1U) != 0 || mode == MultiplyMode::truncated_unsigned_fractional)) ||
       (lanes[0].operation == MacOperation::read && !lanes[0].writeback &&
        lanes[1].operation == MacOperation::read && !lanes[1].writeback)) {
     return std::unexpected(DecodeError::invalid_encoding);
@@ -313,7 +314,8 @@ std::expected<Instruction, DecodeError> decode_multiply(std::uint16_t prefix,
   constexpr auto high_operation = 3U;
   const auto mode = multiply_mode(prefix);
   const bool mixed = (prefix & mixed_bit) != 0;
-  if (mixed && mode != MultiplyMode::signed_integer && mode != MultiplyMode::unsigned_integer) {
+  if (mixed && mode != MultiplyMode::signed_integer && mode != MultiplyMode::unsigned_integer &&
+      mode != MultiplyMode::truncated_unsigned_fractional) {
     return std::unexpected(DecodeError::unsupported);
   }
   const bool fullword = (prefix & 8U) != 0;
@@ -321,6 +323,7 @@ std::expected<Instruction, DecodeError> decode_multiply(std::uint16_t prefix,
   constexpr auto low_operation = 0x1800U;
   if ((prefix & high_operation) != 0 || (suffix & low_operation) != 0 ||
       (fullword && (mode == MultiplyMode::truncated_fractional ||
+                    mode == MultiplyMode::truncated_unsigned_fractional ||
                     mode == MultiplyMode::unsigned_integer || (destination & 1U) != 0))) {
     return std::unexpected(DecodeError::invalid_encoding);
   }
@@ -476,7 +479,8 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
   const auto mode = multiply_mode(prefix);
   const bool shared_mode =
       mode == MultiplyMode::signed_fractional || mode == MultiplyMode::unsigned_fractional ||
-      mode == MultiplyMode::signed_integer || mode == MultiplyMode::unsigned_integer;
+      mode == MultiplyMode::truncated_unsigned_fractional || mode == MultiplyMode::signed_integer ||
+      mode == MultiplyMode::unsigned_integer;
   const bool mac = family == mac_family && shared_mode;
   const bool multiply =
       family == multiply_family && (shared_mode || mode == MultiplyMode::truncated_fractional);
