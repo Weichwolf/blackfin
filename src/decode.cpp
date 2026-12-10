@@ -183,6 +183,12 @@ decode_dsp_arithmetic(unsigned opcode, bool high, std::uint16_t suffix) noexcept
                                                                       : BinaryOperation::subtract,
                                                .saturate = saturate}};
   }
+  if (opcode == 7U && mode == 2 && !high && !cross && !saturate) {
+    return Instruction{.size_bytes = word_bytes,
+                       .operation = DataUnary{.destination = destination,
+                                              .source = left,
+                                              .operation = UnaryOperation::absolute}};
+  }
   if (opcode == 8U || opcode == 9U) { return decode_accumulator_alu(opcode, high, suffix); }
   return std::unexpected(DecodeError::unsupported);
 }
@@ -257,6 +263,16 @@ std::expected<Instruction, DecodeError> decode_dsp_half_shift(std::uint16_t suff
                                        .saturate = mode == 1}};
 }
 
+std::expected<Instruction, DecodeError> decode_ones(std::uint16_t suffix) noexcept {
+  constexpr auto ones_mode_mask = 0xc1c0U;
+  constexpr auto ones_mode = 0xc000U;
+  if ((suffix & ones_mode_mask) != ones_mode) { return std::unexpected(DecodeError::unsupported); }
+  return Instruction{.size_bytes = word_bytes,
+                     .operation = DataUnary{.destination = data_register(suffix >> 9U),
+                                            .source = data_register(suffix),
+                                            .operation = UnaryOperation::ones}};
+}
+
 std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::byte> bytes,
                                                           std::uint16_t prefix) noexcept {
   constexpr auto arithmetic_mask = 0xffc0U;
@@ -264,6 +280,7 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
   constexpr auto immediate_shift_mask = 0xff9fU;
   constexpr auto immediate_word_shift = 0xc682U;
   constexpr auto immediate_half_shift = 0xc680U;
+  constexpr auto signbits_ones = 0xc606U;
   constexpr auto unsigned_fractional_mac_mask = 0xfff0U;
   constexpr auto unsigned_fractional_mac_form = 0xc080U;
   constexpr auto multi_nop = 0xc003U;
@@ -272,7 +289,7 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
       (prefix & unsigned_fractional_mac_mask) == unsigned_fractional_mac_form;
   const auto shift_form = prefix & immediate_shift_mask;
   if (!arithmetic && !fractional_mac && shift_form != immediate_word_shift &&
-      shift_form != immediate_half_shift && prefix != multi_nop) {
+      shift_form != immediate_half_shift && prefix != signbits_ones && prefix != multi_nop) {
     return std::unexpected(DecodeError::unsupported);
   }
   if (bytes.size() < word_bytes) { return std::unexpected(DecodeError::truncated); }
@@ -286,6 +303,7 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
   if (fractional_mac) { return decode_fractional_mac(prefix, suffix); }
   if (shift_form == immediate_word_shift) { return decode_dsp_shift(suffix); }
   if (shift_form == immediate_half_shift) { return decode_dsp_half_shift(suffix); }
+  if (prefix == signbits_ones) { return decode_ones(suffix); }
   constexpr auto nop_mask = 0xfe00U;
   constexpr auto nop_form = 0x1800U;
   if ((suffix & nop_mask) != nop_form) { return std::unexpected(DecodeError::unsupported); }

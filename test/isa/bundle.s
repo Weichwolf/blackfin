@@ -8,3 +8,5 @@
   R2 = ROT R7 BY -3;
   CC = AZ;
   R4.L = R3.H << 0 || [P0] = R4 || NOP;
+  R4 = ABS R6 || [P0] = R4 || NOP;
+  R4.L = ONES R6 || [P0] = R4 || NOP;
