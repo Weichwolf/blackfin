@@ -40,7 +40,8 @@ constexpr auto dual = std::to_array<std::uint8_t>({0x8c, 0xc0, 0x01, 0xe0, 0x81,
 constexpr auto round = std::to_array<std::uint8_t>({0x85, 0xc0, 0x81, 0xe8});
 constexpr auto parts = std::to_array<std::uint8_t>(
     {0x08, 0xc4, 0x3f, 0x80, 0x09, 0xc4, 0x00, 0xa0, 0x09, 0xc4, 0x00, 0x00, 0x29, 0xc4,
-     0x08, 0x00, 0x09, 0xc4, 0x00, 0x40, 0x10, 0x31, 0x1a, 0x31, 0x21, 0x31, 0x2b, 0x31});
+     0x08, 0x00, 0x09, 0xc4, 0x00, 0x40, 0x10, 0x31, 0x1a, 0x31, 0x21, 0x31, 0x2b, 0x31,
+     0x0a, 0xc4, 0x3f, 0x00, 0x09, 0xc4, 0x08, 0xc0, 0x0a, 0xc4, 0x3f, 0x42});
 constexpr auto saturate = std::to_array<std::uint8_t>({0x81, 0xc0, 0x01, 0xd0});
 constexpr auto bundle =
     std::to_array<std::uint8_t>({0x8b, 0xc8, 0x13, 0x28, 0x00, 0x93, 0x00, 0x00});
@@ -150,12 +151,18 @@ bool parts_and_rounding(const blackfin::NativeImage &image) {
   constexpr auto negative_input = 0x9abc1280U;
   reg(initial, Register::r0) = negative_input;
   reg(initial, Register::r1) = memory_word;
+  reg(initial, Register::astat) = overflow_with_sticky;
   core.set_registers(initial);
-  const auto parts_result = core.run(10);
+  const auto parts_result = core.run(15);
   auto state = core.registers();
   constexpr auto extended_byte = 0xffffff80U;
   constexpr auto combined_halves = 0x12341280U;
+  constexpr auto negative_extension_in_low_half = 0x9abcff80U;
+  constexpr auto positive_extension_in_low_half = 0x12340078U;
   if (parts_result.execution != ExecutionState::transfer ||
+      reg(state, Register::r0) != negative_extension_in_low_half ||
+      reg(state, Register::r1) != positive_extension_in_low_half ||
+      reg(state, Register::astat) != overflow_with_sticky ||
       reg(state, Register::r2) != extended_byte || reg(state, Register::r3) != max_word ||
       reg(state, Register::r4) != combined_halves || reg(state, Register::r5) != negative_input) {
     return false;
