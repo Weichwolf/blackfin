@@ -94,6 +94,23 @@ bool interrupt_on_arithmetic(const blackfin::NativeImage &image) {
          forbidden.fault.reason == FaultReason::illegal_supervisor_resource;
 }
 
+bool deadline_at_interrupt_entry(const blackfin::NativeImage &image) {
+  blackfin::Core core;
+  static_cast<void>(core.install(image, 0));
+  core.reset(interrupt_entry);
+  constexpr auto setup_budget = 32U;
+  for (unsigned step = 0; step < setup_budget; ++step) {
+    if (core.run(1).execution != ExecutionState::yielded) { return false; }
+    if (core.registers().pc == handler_entry) {
+      const auto expected = core.state();
+      core.reset(interrupt_entry);
+      const auto stopped = core.run_until(expected.progress.cycles);
+      return stopped.execution == ExecutionState::yielded && core.state() == expected;
+    }
+  }
+  return false;
+}
+
 }
 
 int main() {
@@ -104,7 +121,8 @@ int main() {
       blackfin::CodeSpan{.address = user_read_entry, .bytes = std::as_bytes(std::span(user_read))}};
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
   const auto image = blackfin::Core::compile({.identity = "core-timer", .variants = variants});
-  if (!image || !countdown_and_reload(*image) || !interrupt_on_arithmetic(*image)) {
+  if (!image || !countdown_and_reload(*image) || !interrupt_on_arithmetic(*image) ||
+      !deadline_at_interrupt_entry(*image)) {
     std::cerr << "Blackfin core timer test failed\n";
     return EXIT_FAILURE;
   }

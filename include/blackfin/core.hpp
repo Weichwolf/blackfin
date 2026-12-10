@@ -233,11 +233,18 @@ public:
   void reset(std::uint32_t address = 0) noexcept;
 
   [[nodiscard]] RunResult run(std::uint64_t instruction_budget);
+  // Yield at the instruction boundary at or immediately after the absolute
+  // nominal cycle deadline. The instruction budget and earlier stops still apply.
+  [[nodiscard]] RunResult
+  run_until(std::uint64_t cycle,
+            std::uint64_t instruction_budget = std::numeric_limits<std::uint64_t>::max());
   void request_yield() noexcept;
   void resume_from_stop() noexcept;
   void latch_interrupt(std::uint8_t source) noexcept;
 
 private:
+  [[nodiscard]] RunResult run_with_limit(std::uint64_t instruction_budget,
+                                         std::optional<std::uint64_t> cycle);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

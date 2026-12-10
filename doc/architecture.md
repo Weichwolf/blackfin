@@ -27,8 +27,11 @@ image with its own CPU state and memory. The basic-block compile option supports
 incremental instruction probing of machine images.
 
 `Core::run` executes up to the requested instruction count and dispatches among
-the installed spans. An uncovered destination returns as a transfer with its
-next guest PC. Progress counts retired instructions and nominal core cycles.
+the installed spans. `Core::run_until` also accepts an absolute nominal cycle
+deadline. It yields after the entire instruction that reaches or crosses that
+cycle. A call whose deadline is already due retires zero instructions.
+An uncovered destination returns as a transfer with its next guest PC.
+Progress counts retired instructions and nominal core cycles.
 A synchronous callback can
 request a yield after the current instruction. `IDLE` returns a waiting state
 with its continuation PC. The board models wakeup before calling

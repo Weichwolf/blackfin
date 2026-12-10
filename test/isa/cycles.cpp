@@ -89,6 +89,39 @@ bool nominal_timing(const blackfin::NativeImage &image) {
          reg(core.registers(), Register::cycles) == measured_counter + 1;
 }
 
+bool cycle_deadlines(const blackfin::NativeImage &image, std::uint32_t address) {
+  blackfin::Core stepped;
+  blackfin::Core bounded;
+  static_cast<void>(stepped.install(image, 0));
+  static_cast<void>(bounded.install(image, 0));
+  constexpr auto last_deadline = 26U;
+  for (std::uint64_t deadline = 0; deadline <= last_deadline; ++deadline) {
+    stepped.reset(address);
+    bounded.reset(address);
+    static_cast<void>(stepped.run(0));
+    while (stepped.progress().cycles < deadline) {
+      if (stepped.run(1).execution != ExecutionState::yielded) { break; }
+    }
+    const auto result = bounded.run_until(deadline);
+    if (result.progress != stepped.progress() || bounded.state() != stepped.state()) {
+      return false;
+    }
+    if (result.execution == ExecutionState::yielded) {
+      const auto unchanged = bounded.state();
+      if (bounded.run_until(deadline).progress != blackfin::Progress{} ||
+          bounded.state() != unchanged) {
+        return false;
+      }
+    }
+  }
+  stepped.reset(address);
+  bounded.reset(address);
+  constexpr auto instruction_limit = 3U;
+  const auto expected = stepped.run(instruction_limit);
+  const auto limited = bounded.run_until(last_deadline, instruction_limit);
+  return limited.progress == expected.progress && bounded.state() == stepped.state();
+}
+
 }
 
 int main() {
@@ -97,7 +130,8 @@ int main() {
       blackfin::CodeSpan{.address = timing_entry, .bytes = std::as_bytes(std::span(timing_code))}};
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
   const auto image = blackfin::Core::compile({.identity = "cycle-counter", .variants = variants});
-  if (!image || !read_counter(*image) || !nominal_timing(*image)) {
+  if (!image || !read_counter(*image) || !nominal_timing(*image) ||
+      !cycle_deadlines(*image, entry) || !cycle_deadlines(*image, timing_entry)) {
     std::cerr << "Blackfin cycle-counter test failed\n";
     return EXIT_FAILURE;
   }
