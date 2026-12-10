@@ -613,6 +613,12 @@ std::expected<Instruction, DecodeError> decode_register_alu(std::uint16_t prefix
                                           .source = source,
                                           .shift = static_cast<std::uint8_t>(opcode - 3U)}};
     }
+    if (opcode == 8U || opcode == 9U) {
+      return Instruction{
+          .size_bytes = halfword_bytes,
+          .operation =
+              DivisionStep{.dividend = destination, .divisor = source, .initialize = opcode == 9U}};
+    }
     if (opcode < 10U) { return std::unexpected(DecodeError::unsupported); }
     return Instruction{.size_bytes = halfword_bytes,
                        .operation = DataUnary{.destination = destination,

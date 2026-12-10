@@ -50,6 +50,7 @@ constexpr auto high_carry_flag = 1U << 13U;
 constexpr auto overflow_flags = (1U << 24U) | (1U << 3U);
 constexpr auto overflow_sticky = 1U << 25U;
 constexpr auto accumulator_0_overflow = 1U << 16U;
+constexpr auto quotient_flag = 1U << 6U;
 constexpr auto biased_rounding = 1U << 8U;
 constexpr auto word_bits = 32U;
 constexpr auto halfword_bits = 16U;
@@ -155,6 +156,7 @@ private:
   void compare(const Compare &operation);
   void add(const DataAdd &operation);
   void add_shift(const DataAddShift &operation);
+  void divide_step(const DivisionStep &operation);
   void binary(const DataBinary &operation);
   void unary(const DataUnary &operation);
   void dsp_negate(const DataUnary &operation, llvm::Value *source);
@@ -492,6 +494,27 @@ void Lowering::binary(const DataBinary &operation) {
     update_status(zero_flag | negative_flag | carry_flags | overflow_flags, nz(result));
   }
   write(operation.destination, result);
+}
+
+void Lowering::divide_step(const DivisionStep &operation) {
+  auto *const dividend = read(operation.dividend);
+  auto *const divisor = half(read(operation.divisor), false);
+  auto *remainder = half(dividend, true);
+  if (!operation.initialize) {
+    auto *const aq =
+        builder_.CreateIsNotNull(builder_.CreateAnd(read(Register::astat), quotient_flag));
+    auto *const adjustment = builder_.CreateSelect(aq, divisor, builder_.CreateNeg(divisor));
+    remainder = builder_.CreateAdd(remainder, adjustment);
+  }
+  auto *const aq = builder_.CreateIsNeg(builder_.CreateXor(remainder, divisor));
+  auto *const next_bit = operation.initialize ? aq : builder_.CreateNot(aq);
+  auto *const shifted_quotient = builder_.CreateShl(builder_.CreateAnd(dividend, low_mask), 1U);
+  auto *const shifted_remainder =
+      builder_.CreateShl(builder_.CreateZExt(remainder, builder_.getInt32Ty()), halfword_bits + 1U);
+  auto *const shifted = builder_.CreateOr(shifted_quotient, shifted_remainder);
+  update_status(quotient_flag, flag(aq, quotient_flag));
+  write(operation.dividend,
+        builder_.CreateOr(shifted, builder_.CreateZExt(next_bit, builder_.getInt32Ty())));
 }
 
 void Lowering::dsp_negate(const DataUnary &operation, llvm::Value *source) {
@@ -1347,6 +1370,8 @@ bool Lowering::effects(std::uint32_t address, const Instruction &decoded) {
     add_shift(*shifted_add);
   } else if (const auto *compute = std::get_if<DataBinary>(&operation)) {
     binary(*compute);
+  } else if (const auto *step = std::get_if<DivisionStep>(&operation)) {
+    divide_step(*step);
   } else if (const auto *extend = std::get_if<DataUnary>(&operation)) {
     unary(*extend);
   } else if (const auto *compute_pointer = std::get_if<PointerCompute>(&operation)) {
