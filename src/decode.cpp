@@ -391,14 +391,26 @@ std::expected<Instruction, DecodeError> decode_dsp_half_shift(std::uint16_t suff
                                        .saturate = mode == 1}};
 }
 
-std::expected<Instruction, DecodeError> decode_ones(std::uint16_t suffix) noexcept {
-  constexpr auto ones_mode_mask = 0xc1c0U;
-  constexpr auto ones_mode = 0xc000U;
-  if ((suffix & ones_mode_mask) != ones_mode) { return std::unexpected(DecodeError::unsupported); }
+std::expected<Instruction, DecodeError> decode_bit_count(std::uint16_t suffix,
+                                                         bool accumulator_form) noexcept {
+  constexpr auto reserved_mask = 0x01c0U;
+  if ((suffix & reserved_mask) != 0) { return std::unexpected(DecodeError::unsupported); }
+  const auto mode = suffix >> 14U;
+  const auto destination = data_register(suffix >> 9U);
+  const auto data_source = data_register(suffix);
+  if (accumulator_form && mode == 3) {
+    return Instruction{.size_bytes = word_bytes,
+                       .operation = DataUnary{.destination = destination,
+                                              .source = data_source,
+                                              .operation = UnaryOperation::ones}};
+  }
+  if (mode > (accumulator_form ? 1 : 2)) { return std::unexpected(DecodeError::unsupported); }
+  const auto source = accumulator_form ? (mode == 0 ? Register::a0w : Register::a1w) : data_source;
+  const auto input =
+      accumulator_form ? SignBitsInput::accumulator : static_cast<SignBitsInput>(mode);
   return Instruction{.size_bytes = word_bytes,
-                     .operation = DataUnary{.destination = data_register(suffix >> 9U),
-                                            .source = data_register(suffix),
-                                            .operation = UnaryOperation::ones}};
+                     .operation =
+                         SignBits{.destination = destination, .source = source, .input = input}};
 }
 
 Instruction decode_bit_field(std::uint16_t suffix) noexcept {
@@ -422,7 +434,8 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
   constexpr auto immediate_accumulator_shift = 0xc683U;
   constexpr auto immediate_half_shift = 0xc680U;
   constexpr auto pack_halves = 0xc604U;
-  constexpr auto signbits_ones = 0xc606U;
+  constexpr auto data_signbits = 0xc605U;
+  constexpr auto accumulator_signbits_ones = 0xc606U;
   constexpr auto bit_field = 0xc60aU;
   constexpr auto fractional_mode_mask = 0xfff0U;
   constexpr auto fractional_mac_mask = 0xff60U;
@@ -440,8 +453,9 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
   const auto shift_form = prefix & shift_mask;
   if (!arithmetic && !fractional_mac && !fractional_multiply &&
       shift_form != immediate_word_shift && shift_form != immediate_half_shift &&
-      shift_form != immediate_accumulator_shift && prefix != signbits_ones &&
-      shift_form != register_word_shift && prefix != pack_halves && prefix != bit_field) {
+      shift_form != immediate_accumulator_shift && prefix != data_signbits &&
+      prefix != accumulator_signbits_ones && shift_form != register_word_shift &&
+      prefix != pack_halves && prefix != bit_field) {
     return std::unexpected(DecodeError::unsupported);
   }
   if (bytes.size() < word_bytes) { return std::unexpected(DecodeError::truncated); }
@@ -465,7 +479,7 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
   if (shift_form == immediate_accumulator_shift) { return decode_accumulator_shift(suffix); }
   if (prefix == pack_halves) { return decode_pack_halves(suffix); }
   if (prefix == bit_field) { return decode_bit_field(suffix); }
-  return decode_ones(suffix);
+  return decode_bit_count(suffix, prefix == accumulator_signbits_ones);
 }
 
 constexpr auto multi_issue_bit = 0x0800U;

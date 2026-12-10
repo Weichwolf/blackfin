@@ -159,6 +159,7 @@ private:
   void divide_step(const DivisionStep &operation);
   void binary(const DataBinary &operation);
   void unary(const DataUnary &operation);
+  void count_sign_bits(const SignBits &operation);
   void dsp_negate(const DataUnary &operation, llvm::Value *source);
   void pack_halves(const PackHalves &operation);
   void bit_field(const BitField &operation);
@@ -623,6 +624,27 @@ void Lowering::unary(const DataUnary &operation) {
     update_status(zero_flag | negative_flag | carry_flags | overflow_flags, nz(result));
   }
   write(operation.destination, result);
+}
+
+void Lowering::count_sign_bits(const SignBits &operation) {
+  const bool accumulator = operation.input == SignBitsInput::accumulator;
+  auto *source = accumulator ? read_accumulator(operation.source == Register::a1w ? 1U : 0U)
+                             : read(operation.source);
+  if (operation.input == SignBitsInput::low_half || operation.input == SignBitsInput::high_half) {
+    source = half(source, operation.input == SignBitsInput::high_half);
+  }
+  const auto width = source->getType()->getIntegerBitWidth();
+  auto *const sign = builder_.CreateAShr(source, width - 1U);
+  auto *const differing = builder_.CreateXor(source, sign);
+  auto *const leading =
+      builder_.CreateBinaryIntrinsic(llvm::Intrinsic::ctlz, differing, builder_.getFalse());
+  auto *const count = builder_.CreateTruncOrBitCast(leading, builder_.getInt16Ty());
+  // Accumulator counts are relative to a 32-bit signed result and can be negative.
+  constexpr auto accumulator_extension_bits = accumulator_bits - word_bits;
+  const auto excluded = accumulator ? 1U + accumulator_extension_bits : 1U;
+  write_half(operation.destination,
+             builder_.CreateSub(count, builder_.getIntN(halfword_bits, excluded)),
+             false);
 }
 
 void Lowering::pointer_compute(const PointerCompute &operation) {
@@ -1371,6 +1393,8 @@ bool Lowering::dsp_effects(const Instruction &decoded) {
     pack_halves(*pack);
   } else if (const auto *field = std::get_if<BitField>(&operation)) {
     bit_field(*field);
+  } else if (const auto *sign_bits = std::get_if<SignBits>(&operation)) {
+    count_sign_bits(*sign_bits);
   } else if (const auto *dag = std::get_if<DagAdd>(&operation)) {
     write(dag->index, modified_index(dag->index, read(dag->index), read(dag->modifier)));
   } else if (const auto *half = std::get_if<HalfwordArithmetic>(&operation)) {

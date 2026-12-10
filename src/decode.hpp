@@ -122,6 +122,15 @@ struct DataUnary {
   bool operator==(const DataUnary &) const = default;
 };
 
+enum class SignBitsInput : std::uint8_t { word, low_half, high_half, accumulator };
+
+struct SignBits {
+  Register destination;
+  Register source;
+  SignBitsInput input;
+  bool operator==(const SignBits &) const = default;
+};
+
 enum class PointerOperation : std::uint8_t {
   subtract = 0,
   left_two = 1,
@@ -452,6 +461,7 @@ struct Instruction {
                PointerSum,
                DataBinary,
                DataUnary,
+               SignBits,
                PointerCompute,
                PackHalves,
                BitField,

@@ -23,6 +23,7 @@ constexpr auto saturate_entry = 0x1400U;
 constexpr auto bundle_entry = 0x1500U;
 constexpr auto mixed_entry = 0x1600U;
 constexpr auto add_only_entry = 0x1700U;
+constexpr auto signbits_entry = 0x1800U;
 constexpr auto memory_address = 0x3f0400U;
 constexpr auto memory_word = 0x12345678U;
 constexpr std::array memory_bytes{
@@ -54,6 +55,10 @@ constexpr auto mixed = std::to_array<std::uint8_t>(
      0x0b, 0xc4, 0x3f, 0x04, 0x0b, 0xc0, 0x0a, 0x20, 0x03, 0xc0, 0x80, 0x38});
 
 constexpr auto add_only = std::to_array<std::uint8_t>({0x0b, 0xc4, 0x3f, 0x80});
+
+constexpr auto signbits = std::to_array<std::uint8_t>(
+    {0x05, 0xc6, 0x00, 0x04, 0x05, 0xc6, 0x01, 0x46, 0x05, 0xc6, 0x01, 0x88, 0x06, 0xc6,
+     0x00, 0x0a, 0x06, 0xc6, 0x00, 0x4c, 0x05, 0xce, 0x01, 0x00, 0x01, 0x91, 0x00, 0x00});
 
 std::uint32_t &reg(Registers &registers, Register name) noexcept {
   return registers.values[static_cast<std::size_t>(name)];
@@ -328,6 +333,39 @@ bool add_without_extraction(const blackfin::NativeImage &image) {
   reg(state, Register::astat) = expected_flags;
   return result.execution == ExecutionState::transfer && core.registers() == state;
 }
+
+bool redundant_sign_bits(const blackfin::NativeImage &image) {
+  auto data = memory_bytes;
+  const std::array ram{blackfin::Ram{.first = memory_address, .bytes = data}};
+  blackfin::Core core(blackfin::Memory::mapped(ram));
+  static_cast<void>(core.install(image, 0));
+  auto state = Registers{.pc = signbits_entry};
+  constexpr auto halves = 0xffff0001U;
+  constexpr auto initial_flags = 0x030f302fU;
+  constexpr auto minimum_extension = 0x80U;
+  reg(state, Register::r0) = max_word;
+  reg(state, Register::r1) = halves;
+  reg(state, Register::r2) = memory_word;
+  reg(state, Register::r3) = memory_word;
+  reg(state, Register::r4) = memory_word;
+  reg(state, Register::r5) = memory_word;
+  reg(state, Register::r6) = memory_word;
+  reg(state, Register::p0) = memory_address;
+  reg(state, Register::a0x) = minimum_extension;
+  reg(state, Register::astat) = initial_flags;
+  core.set_registers(state);
+  const auto result = core.run(7);
+  state.pc += signbits.size();
+  // The packet counts the old R1 (16 leading ones) before replacing it from memory.
+  reg(state, Register::r0) = 0xffff000fU;
+  reg(state, Register::r1) = memory_word;
+  reg(state, Register::r2) = 0x1234001fU;
+  reg(state, Register::r3) = 0x1234000eU;
+  reg(state, Register::r4) = 0x1234000fU;
+  reg(state, Register::r5) = 0x1234fff8U;
+  reg(state, Register::r6) = 0x1234001fU;
+  return result.execution == ExecutionState::transfer && core.registers() == state;
+}
 }
 
 int main() {
@@ -339,12 +377,14 @@ int main() {
       blackfin::CodeSpan{.address = saturate_entry, .bytes = std::as_bytes(std::span(saturate))},
       blackfin::CodeSpan{.address = bundle_entry, .bytes = std::as_bytes(std::span(bundle))},
       blackfin::CodeSpan{.address = mixed_entry, .bytes = std::as_bytes(std::span(mixed))},
-      blackfin::CodeSpan{.address = add_only_entry, .bytes = std::as_bytes(std::span(add_only))}};
+      blackfin::CodeSpan{.address = add_only_entry, .bytes = std::as_bytes(std::span(add_only))},
+      blackfin::CodeSpan{.address = signbits_entry, .bytes = std::as_bytes(std::span(signbits))}};
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
   const auto image = blackfin::Core::compile({.identity = "accumulator", .variants = variants});
   if (!image || !fullword_writeback(*image) || !bundle_execution(*image) ||
       !dual_and_limits(*image) || !parts_and_rounding(*image) || !mixed_arithmetic(*image) ||
-      !signed_accumulator_limits(*image) || !add_without_extraction(*image)) {
+      !signed_accumulator_limits(*image) || !add_without_extraction(*image) ||
+      !redundant_sign_bits(*image)) {
     std::cerr << "Blackfin accumulator test failed\n";
     return EXIT_FAILURE;
   }
