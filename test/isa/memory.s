@@ -30,3 +30,13 @@
   P4 = 0;
   (R7:6, P5:4) = [SP++];
   UNLINK;
+
+.section .pmod,"ax"
+  [P0 ++ P5] = R0;
+  W[P0 ++ P2] = R1.H;
+  R2.L = W[P0 ++ P1];
+  R3.H = W[P0 ++ P1];
+  R4 = W[P0 ++ P2] (Z);
+  R5 = W[P0 ++ P0] (X);
+  R6 = [P0 ++ P2];
+  W[P0 ++ P0] = R7.L;

@@ -705,6 +705,27 @@ std::expected<Instruction, DecodeError> decode_extended(std::span<const std::byt
   return std::unexpected(DecodeError::invalid_encoding);
 }
 
+Instruction decode_pointer_modified(std::uint16_t prefix) noexcept {
+  const auto pointer = prefix & data_register_mask;
+  const auto modifier = (prefix >> 3U) & data_register_mask;
+  const auto operation = (prefix >> 9U) & 3U;
+  constexpr auto write_bit = 0x0800U;
+  const bool write = (prefix & write_bit) != 0;
+  constexpr auto extending_load = 3U;
+  constexpr std::array parts{
+      LoadPart::word, LoadPart::low_half, LoadPart::high_half, LoadPart::word};
+  return memory_transfer(
+      Load{.address = bank_register(Register::p0, pointer),
+           .destination = data_register(prefix >> 6U),
+           .width = operation == 0 ? MemoryWidth::word : MemoryWidth::halfword,
+           .sign_extend = operation == extending_load && write,
+           .part = parts[operation],
+           .update = pointer == modifier ? PointerUpdate::none : PointerUpdate::modifier,
+           .modifier = bank_register(Register::p0, modifier)},
+      operation != extending_load && write,
+      halfword_bytes);
+}
+
 std::expected<Instruction, DecodeError> decode_pointer_memory(std::uint16_t prefix) noexcept {
   const auto size = (prefix >> 10U) & 3U;
   const auto update = (prefix >> 7U) & 3U;
@@ -965,21 +986,10 @@ std::expected<Instruction, DecodeError> decode(std::span<const std::byte> bytes)
   }
   if ((prefix & short_alu_mask) == register_alu) { return decode_register_alu(prefix); }
 
-  constexpr auto pointer_half_store_mask = 0xfe00U;
-  constexpr auto pointer_low_store = 0x8a00U;
-  constexpr auto pointer_high_store = 0x8c00U;
-  const auto pointer_transfer = prefix & pointer_half_store_mask;
-  if (pointer_transfer == pointer_low_store || pointer_transfer == pointer_high_store) {
-    const auto pointer = prefix & data_register_mask;
-    const auto modifier = (prefix >> 3U) & data_register_mask;
-    if (pointer != modifier) { return std::unexpected(DecodeError::unsupported); }
-    const auto source = bank_register(Register::r0, (prefix >> 6U) & data_register_mask);
-    const auto part =
-        pointer_transfer == pointer_low_store ? StorePart::low_half : StorePart::high_half;
-    return Instruction{
-        .size_bytes = halfword_bytes,
-        .operation =
-            Store{.address = bank_register(Register::p0, pointer), .source = source, .part = part}};
+  constexpr auto pointer_modified_mask = 0xf000U;
+  constexpr auto pointer_modified = 0x8000U;
+  if ((prefix & pointer_modified_mask) == pointer_modified) {
+    return decode_pointer_modified(prefix);
   }
 
   constexpr auto dag_mask = 0xfc00U;
