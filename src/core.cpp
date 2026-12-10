@@ -110,10 +110,8 @@ struct NativeVariant {
   std::vector<NativeSpan> spans;
 
   [[nodiscard]] const NativeSpan *find(std::uint32_t address) const noexcept {
-    const auto position =
-        std::upper_bound(spans.begin(), spans.end(), address, [](auto addr, const auto &span) {
-          return addr < span.first;
-        });
+    const auto position = std::ranges::partition_point(
+        spans, [address](const NativeSpan &span) { return span.first <= address; });
     if (position == spans.begin()) { return nullptr; }
     const auto &span = *std::prev(position);
     return address < span.end ? &span : nullptr;
