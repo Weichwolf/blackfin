@@ -120,6 +120,9 @@ int main() try {
   constexpr std::array unsupported{std::byte{0x20}, std::byte{0xc1}}; // DSP32MAC (ISS2).
   constexpr std::array truncated_integer_mac{std::byte{0x00}, std::byte{0xc1}};
   constexpr std::array truncated_signed_mac{std::byte{0x00}, std::byte{0xc0}};
+  // The IU MAC can write a full word, but the DSP32 standalone multiply cannot.
+  constexpr std::array fullword_iu_multiply{
+      std::byte{0x88}, std::byte{0xc3}, std::byte{0x0a}, std::byte{0x20}};
   constexpr std::array sti_reserved{std::byte{0x48}, std::byte{0x00}};
   constexpr std::array aliased_post_load{std::byte{0x40}, std::byte{0x90}};
   constexpr std::array signed_store{std::byte{0x40}, std::byte{0x96}};
@@ -130,6 +133,7 @@ int main() try {
       !rejects(unsupported, DecodeError::unsupported) ||
       !rejects(truncated_integer_mac, DecodeError::truncated) ||
       !rejects(truncated_signed_mac, DecodeError::truncated) ||
+      !rejects(fullword_iu_multiply, DecodeError::invalid_encoding) ||
       !rejects(sti_reserved, DecodeError::invalid_encoding) ||
       !rejects(aliased_post_load, DecodeError::invalid_encoding) ||
       !rejects(signed_store, DecodeError::invalid_encoding) ||

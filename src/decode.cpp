@@ -305,14 +305,15 @@ std::expected<Instruction, DecodeError> decode_multiply(std::uint16_t prefix,
   constexpr auto high_operation = 3U;
   const auto mode = multiply_mode(prefix);
   const bool mixed = (prefix & mixed_bit) != 0;
-  if (mixed && mode != MultiplyMode::signed_integer) {
+  if (mixed && mode != MultiplyMode::signed_integer && mode != MultiplyMode::unsigned_integer) {
     return std::unexpected(DecodeError::unsupported);
   }
   const bool fullword = (prefix & 8U) != 0;
   const auto destination = (suffix >> 6U) & data_register_mask;
   constexpr auto low_operation = 0x1800U;
   if ((prefix & high_operation) != 0 || (suffix & low_operation) != 0 ||
-      (fullword && (mode == MultiplyMode::truncated_fractional || (destination & 1U) != 0))) {
+      (fullword && (mode == MultiplyMode::truncated_fractional ||
+                    mode == MultiplyMode::unsigned_integer || (destination & 1U) != 0))) {
     return std::unexpected(DecodeError::invalid_encoding);
   }
   const std::array lanes{
@@ -465,9 +466,9 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
   const bool arithmetic = (prefix & arithmetic_mask) == arithmetic_form;
   const auto family = prefix & multiply_family_mask;
   const auto mode = multiply_mode(prefix);
-  const bool shared_mode = mode == MultiplyMode::signed_fractional ||
-                           mode == MultiplyMode::unsigned_fractional ||
-                           mode == MultiplyMode::signed_integer;
+  const bool shared_mode =
+      mode == MultiplyMode::signed_fractional || mode == MultiplyMode::unsigned_fractional ||
+      mode == MultiplyMode::signed_integer || mode == MultiplyMode::unsigned_integer;
   const bool mac = family == mac_family && shared_mode;
   const bool multiply =
       family == multiply_family && (shared_mode || mode == MultiplyMode::truncated_fractional);

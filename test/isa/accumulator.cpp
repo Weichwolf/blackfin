@@ -25,6 +25,7 @@ constexpr auto mixed_entry = 0x1600U;
 constexpr auto add_only_entry = 0x1700U;
 constexpr auto signbits_entry = 0x1800U;
 constexpr auto integer_mac_entry = 0x1900U;
+constexpr auto unsigned_integer_mac_entry = 0x1a00U;
 constexpr auto memory_address = 0x3f0400U;
 constexpr auto memory_word = 0x12345678U;
 constexpr std::array memory_bytes{
@@ -63,6 +64,22 @@ constexpr auto signbits = std::to_array<std::uint8_t>(
 
 constexpr auto integer_mac = std::to_array<std::uint8_t>(
     {0x0b, 0xc1, 0x11, 0x28, 0x10, 0xc1, 0x0a, 0xc0, 0x05, 0xc1, 0xca, 0xd8});
+constexpr auto unsigned_integer_mac = std::to_array<std::uint8_t>({0x8b,
+                                                                   0xc1,
+                                                                   0x12,
+                                                                   0x2e,
+                                                                   0x8b,
+                                                                   0xc1,
+                                                                   0x0a,
+                                                                   0x36,
+                                                                   0x9d,
+                                                                   0xc1,
+                                                                   0x0a,
+                                                                   0xd8,
+                                                                   0x83,
+                                                                   0xc1,
+                                                                   0x0a,
+                                                                   0x20});
 
 std::uint32_t &reg(Registers &registers, Register name) noexcept {
   return registers.values[static_cast<std::size_t>(name)];
@@ -409,6 +426,105 @@ bool signed_integer_mac(const blackfin::NativeImage &image) {
   reg(state, Register::astat) = saturated_status;
   return result.execution == ExecutionState::transfer && core.registers() == state;
 }
+
+struct UnsignedMacTest {
+  std::uint32_t offset;
+  std::uint32_t right;
+  std::uint32_t result;
+  std::uint32_t flags;
+  std::uint32_t accumulator_word;
+  std::uint32_t accumulator_extension{};
+  std::uint32_t initial_word{};
+  std::uint32_t initial_extension{};
+  std::uint32_t left{};
+  bool high_lane{};
+};
+
+bool check_unsigned_integer_mac(const blackfin::NativeImage &image) {
+  // Expected data and ASTAT from the BF531 simulator.
+  constexpr std::array tests{
+      UnsignedMacTest{.offset = 0,
+                      .right = 0xffff0000,
+                      .result = 0xfffe0001,
+                      .flags = 0x02003027,
+                      .accumulator_word = 0xfffe0001},
+      // Satisfy the 40-bit addition and saturate only the 32-bit copy.
+      UnsignedMacTest{.offset = 0,
+                      .right = 0xffff0000,
+                      .result = 0xffffffff,
+                      .flags = 0x0300302f,
+                      .accumulator_word = 1,
+                      .accumulator_extension = 1,
+                      .initial_word = 0x00020000},
+      // Bit 39 belongs to the magnitude in unsigned arithmetic.
+      UnsignedMacTest{.offset = 0,
+                      .right = 0x00010000,
+                      .result = 0xffffffff,
+                      .flags = 0x0300302f,
+                      .accumulator_word = 0x01234568,
+                      .accumulator_extension = 0x80,
+                      .initial_word = 0x01234567,
+                      .initial_extension = 0x80},
+      UnsignedMacTest{.offset = 0,
+                      .right = 0xffff0000,
+                      .result = 0xffffffff,
+                      .flags = 0x0303302f,
+                      .accumulator_word = 0xffffffff,
+                      .accumulator_extension = 0xff,
+                      .initial_word = 0xffff0000,
+                      .initial_extension = 0xff},
+      UnsignedMacTest{.offset = 4,
+                      .right = 0xffff0000,
+                      .result = 0,
+                      .flags = 0x0303302f,
+                      .accumulator_word = 0,
+                      .initial_word = 0x25,
+                      .left = 0xffff0000},
+      UnsignedMacTest{.offset = 8,
+                      .right = 0xffff0000,
+                      .result = 0xfffe0002,
+                      .flags = 0x02003027,
+                      .accumulator_word = 0xfffe0002,
+                      .accumulator_extension = 0xff,
+                      .left = 0xfffe0000,
+                      .high_lane = true},
+      UnsignedMacTest{.offset = 12,
+                      .right = 2,
+                      .result = 0x1234ffff,
+                      .flags = 0x0300302f,
+                      .accumulator_word = 0x0001fffe,
+                      .left = 0xffff},
+  };
+  constexpr auto initial_status = 0x02003027U;
+  constexpr auto instruction_bytes = 4U;
+  blackfin::Core core;
+  static_cast<void>(core.install(image, 0));
+  for (const auto &test : tests) {
+    const auto word = test.high_lane ? Register::a1w : Register::a0w;
+    const auto extension = test.high_lane ? Register::a1x : Register::a0x;
+    const auto destination = test.high_lane ? Register::r1 : Register::r0;
+    auto state = Registers{.pc = unsigned_integer_mac_entry + test.offset};
+    reg(state, Register::r0) = memory_word;
+    reg(state, Register::r1) = test.left;
+    reg(state, Register::r2) = test.right;
+    reg(state, Register::astat) = initial_status;
+    reg(state, word) = test.initial_word;
+    reg(state, extension) = test.initial_extension;
+    core.set_registers(state);
+
+    const auto result = core.run(1);
+    state.pc += instruction_bytes;
+    reg(state, destination) = test.result;
+    reg(state, word) = test.accumulator_word;
+    reg(state, extension) = test.accumulator_extension;
+    reg(state, Register::astat) = test.flags;
+    if (result.progress.instructions != 1 || core.registers() != state) {
+      std::cerr << "Unsigned integer MAC test failed at fixture offset " << test.offset << '\n';
+      return false;
+    }
+  }
+  return true;
+}
 }
 
 int main() {
@@ -423,13 +539,16 @@ int main() {
       blackfin::CodeSpan{.address = add_only_entry, .bytes = std::as_bytes(std::span(add_only))},
       blackfin::CodeSpan{.address = signbits_entry, .bytes = std::as_bytes(std::span(signbits))},
       blackfin::CodeSpan{.address = integer_mac_entry,
-                         .bytes = std::as_bytes(std::span(integer_mac))}};
+                         .bytes = std::as_bytes(std::span(integer_mac))},
+      blackfin::CodeSpan{.address = unsigned_integer_mac_entry,
+                         .bytes = std::as_bytes(std::span(unsigned_integer_mac))}};
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
   const auto image = blackfin::Core::compile({.identity = "accumulator", .variants = variants});
   if (!image || !fullword_writeback(*image) || !bundle_execution(*image) ||
       !dual_and_limits(*image) || !parts_and_rounding(*image) || !mixed_arithmetic(*image) ||
       !signed_accumulator_limits(*image) || !add_without_extraction(*image) ||
-      !redundant_sign_bits(*image) || !signed_integer_mac(*image)) {
+      !redundant_sign_bits(*image) || !signed_integer_mac(*image) ||
+      !check_unsigned_integer_mac(*image)) {
     std::cerr << "Blackfin accumulator test failed\n";
     return EXIT_FAILURE;
   }
