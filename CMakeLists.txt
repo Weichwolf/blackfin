@@ -75,6 +75,7 @@ if(BLACKFIN_BUILD_TESTING)
     add_test(NAME isa.${suite} COMMAND blackfin_${suite}_test)
   endforeach()
   target_link_libraries(blackfin_core_test PRIVATE Threads::Threads)
+  add_subdirectory(test/bench)
   set_tests_properties(isa.flow isa.events isa.memory isa.alu isa.core isa.bundle isa.dag isa.cycles isa.core_timer isa.accumulator
                        PROPERTIES TIMEOUT 10)
 endif()

@@ -14,6 +14,9 @@ cmake --build --preset strict
 ctest --preset strict
 ```
 
+Run the [six BF531 benchmark kernels](test/bench/README.md) to compare warmed
+native throughput, preparation time and complete checked output.
+
 The library target is `blackfin::core` in a source checkout or after installation
 with CMake. Its public headers are `blackfin/core.hpp` and `blackfin/memory.hpp`.
 Native execution was tested on Linux x86-64. macOS ARM64 is a target platform.

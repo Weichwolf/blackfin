@@ -1,0 +1,50 @@
+# BF531 benchmark kernels
+
+```sh
+cmake --preset release
+cmake --build --preset release --target blackfin-kernels
+build/release/test/bench/blackfin-kernels
+```
+
+Select `K1` through `K6`, or use `all` for the complete suite. `--full-check`
+executes the full workloads once and verifies their results. `--check`
+uses smaller workloads for CTest. Full workloads retire at least ten million
+Blackfin instructions. They use the public [core](../../include/blackfin/core.hpp)
+and [memory](../../include/blackfin/memory.hpp) interfaces.
+
+| Kernel | Workload | Verified results |
+| --- | --- | --- |
+| K1 | 64-tap causal FIR over 256 blocks of 1,024 samples | All Q1.15 samples and the contract SHA-256 |
+| K2 | Four transposed direct-form-II biquads over the same input | All Q1.15 outputs, eight final delays and both contract hashes |
+| K3 | 512 radix-2 256-point complex FFTs | All packed output words from every transform |
+| K4 | 1,048,576 transitions through an eight-entry call table with nested subroutines | Checksum, final state, last handler and return stack |
+| K5 | Copy 4,096 32-bit words with a running checksum over 1,024 passes | Complete destination and wrapping checksum |
+| K6 | K1 with a run deadline every 256 cycles and IVG10 every 4,096 cycles | K1 output and hash, exact interrupt count and retired progress |
+
+All kernels check RAM and nominal instructions and cycles. K1 and K2 keep
+filter history across every block boundary. Their independently computed
+Q1.15 results are checked against the same digests as CPU12, DSP56300, ARMv5 and
+SHARC. K3 uses the ARMv5 twiddle and scaling convention. The BF531 walks a
+bit-reversal table and a precomputed butterfly schedule, using 16-bit MACs
+and zero-overhead hardware loops. Its C++ reference computes the bit reversal
+and butterfly indices independently. K4 uses 32-bit wrapping arithmetic.
+The portable reference and twiddles are adapted from the ARMv5 benchmark
+suite. [CPU12 benchmark contract](https://github.com/Weichwolf/cpu12/blob/5f909df4df6e07c5948b248183ae6653af613802/doc/core-contract.md#8-common-benchmarks) · [ARMv5 reference](https://github.com/Weichwolf/armv5/tree/d876416/test/bench)
+
+The release CSV reports the median of three warm executions, guest instruction
+throughput, the ratio to the separately compiled Clang O3 C++ reference,
+compilation and native-artifact reload times, and native code and artifact
+sizes. Preparation, memory initialization and result validation are outside
+execution timing. K6 includes the owner's deadline calls and interrupt
+requests. Linux hardware counters cover the execution owner's user thread
+and scale by the enabled/running ratio when multiplexed. Fields show `NA`
+when hardware counts are unavailable. Pin to one CPU for comparisons where
+supported. Firmware replay and JACK deadline measurements belong to the
+consumer.
+
+The authored [assembly](kernels.s) is checked in alongside its generated
+[byte fixture](program.hpp). To regenerate with GNU Binutils 2.42 and Clang 19:
+
+```sh
+python3 test/bench/encode.py bfin-elf-as bfin-elf-objcopy clang-format-19
+```
