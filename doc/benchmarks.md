@@ -187,6 +187,14 @@ all 13,209 K6 interrupts. The cycle fixture compares packed arithmetic
 at each cycle and instruction limit against single stepping and checks
 an active hardware loop ending within the run.
 
+Four alternating pairs of warm SR-18 replays on logical CPU 2 reduced
+post-boot host instructions from 19.304 to 19.251 billion. Cold compilation
+and every warm replay preserved the same 262,796 timestamped SPORT0 words
+and 133,509 stereo PCM frames. The 1,315 post-boot steps exceeded the
+1.451 ms period in 1,314 or 1,315 steps per run. Median times varied
+between 2.075 and 4.275 ms for the baseline and between 2.045 and 4.400 ms
+for the candidate.
+
 ```sh
 cmake --preset release
 cmake --build --preset release --target blackfin-kernels

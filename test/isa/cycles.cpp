@@ -23,6 +23,7 @@ constexpr auto register_run_entry = 0x1800U;
 constexpr auto guarded_conditional_entry = 0x1900U;
 constexpr auto guarded_direct_entry = 0x1a00U;
 constexpr auto guarded_dsp_entry = 0x1b00U;
+constexpr auto signed_halfword_max = 0x7fffU;
 
 // GNU as 2.42, -mcpu=bf531, from cycles.s. Omit the alignment NOP.
 constexpr auto code = std::to_array<std::uint8_t>(
@@ -355,6 +356,9 @@ bool guarded_direct_branches() {
 }
 
 bool guarded_dsp_loop(const blackfin::NativeImage &image) {
+  constexpr auto packed_input = 0x00020002U;
+  constexpr auto packed_double = 0x00040004U;
+  constexpr auto packed_triple = 0x00060006U;
   blackfin::Core core;
   core.install(image, 0);
   core.reset(guarded_dsp_entry);
@@ -369,8 +373,8 @@ bool guarded_dsp_loop(const blackfin::NativeImage &image) {
          run.progress == blackfin::Progress{.instructions = 6, .cycles = 6} &&
          result.pc == guarded_dsp_entry + guarded_dsp_code.size() &&
          reg(result, Register::lc0) == 0 && reg(result, Register::r0) == 2 &&
-         reg(result, Register::r1) == 0x00020002 && reg(result, Register::r2) == 0x00040004 &&
-         reg(result, Register::r3) == 0x00060006;
+         reg(result, Register::r1) == packed_input && reg(result, Register::r2) == packed_double &&
+         reg(result, Register::r3) == packed_triple;
 }
 
 bool forward_targets() {
@@ -439,8 +443,9 @@ int main() {
       !cycle_deadlines(*image, register_run_entry) || !register_run_boundaries(*image) ||
       !cycle_deadlines(*image, guarded_conditional_entry) ||
       !cycle_deadlines(*image, guarded_conditional_entry, 1) || !extended_timing() ||
-      !cycle_deadlines(*image, guarded_dsp_entry, 0x7fff) || !guarded_dsp_loop(*image) ||
-      !guarded_call() || !guarded_direct_branches() || !forward_targets()) {
+      !cycle_deadlines(*image, guarded_dsp_entry, signed_halfword_max) ||
+      !guarded_dsp_loop(*image) || !guarded_call() || !guarded_direct_branches() ||
+      !forward_targets()) {
     std::cerr << "Blackfin cycle-counter test failed\n";
     return EXIT_FAILURE;
   }
