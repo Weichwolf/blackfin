@@ -421,8 +421,8 @@ bool check_native_transfer_lookup() {
     std::uint32_t address{};
     unsigned calls{};
     blackfin::Core *snapshot_core{};
-    std::optional<blackfin::Snapshot> snapshot{};
-  } resolver{.target = {.image = &*second_image, .variant = 4}};
+    std::optional<blackfin::Snapshot> snapshot;
+  } resolver{.target = {.image = &*second_image, .variant = 4}, .snapshot = std::nullopt};
 
   const blackfin::NativeLookup lookup{.owner = &resolver,
                                       .find = [](void *owner, std::uint32_t address) noexcept {
@@ -480,11 +480,12 @@ bool check_native_transfer_lookup() {
   const auto transfer = core.run_until(20, 16, stable_lookup);
   if (transfer.execution != ExecutionState::transfer ||
       transfer.progress != blackfin::Progress{.instructions = 4, .cycles = 8} ||
-      resolver.calls != 2 || !resolver.snapshot || core.registers().pc != destination + 4) {
+      resolver.calls != 2 || core.registers().pc != destination + 4) {
     return false;
   }
   *second_image = {};
   const auto retained = core.save();
+  if (!resolver.snapshot) { return false; }
   for (const auto *snapshot :
        std::array<const blackfin::Snapshot *, 2>{&retained, &*resolver.snapshot}) {
     core.restore(*snapshot);
@@ -716,8 +717,10 @@ bool check_external_interrupt_before_resuming() {
   const std::array spans{blackfin::CodeSpan{.address = entry, .bytes = code}};
   const std::array handler{blackfin::CodeSpan{
       .address = handler_entry, .bytes = code.subspan(handler_entry - entry, handler_size)}};
+  const std::array prefix{blackfin::CodeSpan{.address = entry, .bytes = code.first<4>()}};
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans},
-                            blackfin::CodeVariant{.id = 1, .spans = handler}};
+                            blackfin::CodeVariant{.id = 1, .spans = handler},
+                            blackfin::CodeVariant{.id = 2, .spans = prefix}};
   const auto image =
       blackfin::Core::compile({.identity = "external-interrupt", .variants = variants});
   if (!image) { return false; }
@@ -735,12 +738,40 @@ bool check_external_interrupt_before_resuming() {
     return false;
   }
 
+  const auto pending = core.save();
   core.install(*image, 1);
   const auto dispatched = core.run(1);
   auto registers = core.registers();
   if (dispatched.progress.instructions != 1 || registers.pc != handler_return ||
       reg(registers, Register::reti) != interrupted || reg(registers, Register::r0) != event_bit ||
       reg(registers, Register::r2) != 1 || core.state().events.latched != 0) {
+    return false;
+  }
+  // Neither PC is covered. Resolve only the interrupt vector and execute
+  // exactly one handler instruction, just as with the preinstalled handler.
+  const auto expected = core.state();
+  core.restore(pending);
+  core.install(*image, 2);
+
+  struct Resolver {
+    const blackfin::NativeImage *image;
+    std::uint32_t requested{};
+    unsigned calls{};
+  } resolver{.image = &*image};
+
+  const blackfin::NativeLookup lookup{.owner = &resolver,
+                                      .find =
+                                          [](void *owner, std::uint32_t address) noexcept {
+                                            auto &request = *static_cast<Resolver *>(owner);
+                                            request.requested = address;
+                                            ++request.calls;
+                                            return blackfin::NativeTarget{.image = request.image,
+                                                                          .variant = 1};
+                                          },
+                                      .images_stable_for_run = true};
+  const auto resolved = core.run_until(expected.progress.cycles, 2, lookup);
+  if (resolver.calls != 1 || resolver.requested != handler_entry ||
+      resolved.progress != dispatched.progress || core.state() != expected) {
     return false;
   }
   if (core.run(1).progress.instructions != 1 || core.registers().pc != interrupted) {
