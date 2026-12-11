@@ -184,10 +184,17 @@ struct PreparationReport {
   std::uint64_t native_bytes{};
 };
 
+struct CodeLocation {
+  std::uint32_t variant;
+  std::uint32_t address;
+};
+
 class NativeImage {
 public:
   NativeImage() = default;
   [[nodiscard]] PreparationReport report() const;
+  // Returns zero when no prepared span starts at this location.
+  [[nodiscard]] std::size_t prepared_span_size(CodeLocation location) const noexcept;
 
 private:
   struct Impl;

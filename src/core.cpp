@@ -188,6 +188,14 @@ PreparationReport NativeImage::report() const {
   return impl_ ? impl_->report : PreparationReport{};
 }
 
+std::size_t NativeImage::prepared_span_size(CodeLocation location) const noexcept {
+  if (!impl_) { return 0; }
+  const auto selected = std::ranges::find(impl_->variants, location.variant, &NativeVariant::id);
+  if (selected == impl_->variants.end()) { return 0; }
+  const auto *span = selected->find(location.address);
+  return span != nullptr && span->first == location.address ? span->end - span->first : 0;
+}
+
 Core::Core(Memory memory, const Io *io) : impl_(std::make_unique<Impl>(memory, io)) {}
 
 Core::~Core() = default;
