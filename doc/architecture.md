@@ -71,8 +71,10 @@ expires on the next prescaled tick.
 `Memory` describes borrowed byte-addressed RAM. The core checks guest alignment
 and window permissions before transferring little-endian values of the
 requested width. The host backing span can start at any byte. The core
-dispatches unmapped addresses to `Io`. Each callback transfers one guest value
-of the requested width. A rejected scalar read leaves its destination and
+binds its bus callbacks to its memory descriptor at construction. After
+`set_memory`, the callbacks access the newly mapped windows. The core dispatches
+unmapped addresses to `Io`. Each callback transfers one guest value of the
+requested width. A rejected scalar read leaves its destination and
 post-update pointer unchanged. A failed access or alignment fault leaves the
 PC at the faulting instruction. `CSYNC` and `SSYNC` invoke the synchronization
 callback when present. The optional `Io::on_mapped_write` notification runs
