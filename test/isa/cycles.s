@@ -57,3 +57,11 @@
 .Loverlap:
   R1 += 3;
   JUMP (P1);
+
+.section .text.guarded_conditional,"ax",@progbits
+  R0 += 1;
+  CC = R0 == 2;
+  IF CC JUMP .Lconditional_taken;
+  R1 += 2;
+.Lconditional_taken:
+  R2 += 4;

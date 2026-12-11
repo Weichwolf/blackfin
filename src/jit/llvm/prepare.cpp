@@ -69,6 +69,7 @@ constexpr auto accumulator_bits = 40U;
 constexpr auto condition_flag = 1U << 5U;
 constexpr auto cycle_counter_enable = 1U << 1U;
 constexpr std::size_t maximum_guarded_run = 8;
+constexpr auto mispredicted_cycles = 9U;
 constexpr auto entry_symbol = "blackfin_block";
 
 bool requires_supervisor(Register reg) noexcept {
@@ -146,6 +147,12 @@ struct ArithmeticResult {
 struct SaturationResult {
   llvm::Value *value;
   llvm::Value *overflow;
+};
+
+struct BranchDecision {
+  llvm::Value *next_pc;
+  llvm::ConstantInt *target;
+  llvm::Value *cycles;
 };
 
 struct MacStatus {
@@ -281,6 +288,8 @@ private:
   void setup_loop(std::uint32_t address, const LoopSetup &operation);
   llvm::Value *next_address(std::uint32_t address, std::uint32_t sequential);
   llvm::Value *branch_target(std::uint32_t address, const Branch &operation);
+  BranchDecision
+  decide_branch(std::uint32_t address, const ConditionalBranch &branch, llvm::Value *fallthrough);
   void dispatch_next(llvm::Value &next_pc,
                      std::uint32_t sequential,
                      llvm::ConstantInt *known_target,
@@ -1958,18 +1967,10 @@ void Lowering::instruction(std::uint32_t address,
   auto *direct = llvm::dyn_cast_or_null<llvm::ConstantInt>(target);
   llvm::Value *elapsed = builder_.getInt32(nominal_cycles(decoded));
   if (conditional != nullptr) {
-    auto *const cc =
-        builder_.CreateIsNotNull(builder_.CreateAnd(read(Register::astat), condition_flag));
-    auto *const taken = conditional->when_set ? cc : builder_.CreateNot(cc);
-    auto *const destination =
-        builder_.getInt32(address + static_cast<std::uint32_t>(conditional->displacement));
-    direct = destination;
-    next_pc = builder_.CreateSelect(taken, destination, fallthrough);
-    constexpr auto mispredicted_cycles = 9U;
-    const auto taken_cycles = conditional->predict_taken ? 5U : mispredicted_cycles;
-    const auto skipped_cycles = conditional->predict_taken ? mispredicted_cycles : 1U;
-    elapsed = builder_.CreateSelect(
-        taken, builder_.getInt32(taken_cycles), builder_.getInt32(skipped_cycles));
+    const auto decision = decide_branch(address, *conditional, fallthrough);
+    direct = decision.target;
+    next_pc = decision.next_pc;
+    elapsed = decision.cycles;
   }
   auto *const cycle = advance_cycles(elapsed);
   builder_.CreateStore(next_pc, pc_);
@@ -1982,6 +1983,21 @@ void Lowering::instruction(std::uint32_t address,
   fail_if(builder_.CreateICmpUGE(builder_.CreateSub(cycle, entry_cycles_), cycle_budget_),
           Stop::yielded);
   dispatch_next(*next_pc, sequential, direct, target == nullptr);
+}
+
+BranchDecision Lowering::decide_branch(std::uint32_t address,
+                                       const ConditionalBranch &branch,
+                                       llvm::Value *fallthrough) {
+  auto *const cc =
+      builder_.CreateIsNotNull(builder_.CreateAnd(read(Register::astat), condition_flag));
+  auto *const taken = branch.when_set ? cc : builder_.CreateNot(cc);
+  auto *const target = builder_.getInt32(address + static_cast<std::uint32_t>(branch.displacement));
+  const auto taken_cycles = branch.predict_taken ? 5U : mispredicted_cycles;
+  const auto skipped_cycles = branch.predict_taken ? mispredicted_cycles : 1U;
+  return {.next_pc = builder_.CreateSelect(taken, target, fallthrough),
+          .target = target,
+          .cycles = builder_.CreateSelect(
+              taken, builder_.getInt32(taken_cycles), builder_.getInt32(skipped_cycles))};
 }
 
 void Lowering::dispatch_next(llvm::Value &next_pc,
@@ -2012,12 +2028,15 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
   std::array<llvm::BasicBlock *, maximum_guarded_run> scalar_entries{};
   auto entry = scalar_entries.begin();
   auto pc = address;
-  std::uint32_t cycles{};
+  const auto *const branch = std::get_if<ConditionalBranch>(&decoded.back().operation);
+  const auto prefix = branch == nullptr ? decoded : decoded.first(decoded.size() - 1);
+  // The condition can depend on effects inside this run. Guard both paths.
+  auto guard_cycles = branch == nullptr ? 0U : mispredicted_cycles;
+  for (const auto &op : prefix) { guard_cycles += nominal_cycles(op); }
   for (const auto &op : decoded) {
     *entry++ = next_;
     instruction(pc, op, pc == address ? guard : nullptr);
     pc += static_cast<std::uint32_t>(op.size_bytes);
-    cycles += nominal_cycles(op);
   }
 
   builder_.SetInsertPoint(guard);
@@ -2025,7 +2044,7 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
   auto *const remaining = builder_.CreateLoad(builder_.getInt64Ty(), remaining_);
   auto *const yield = builder_.CreateLoad(builder_.getInt8Ty(), yield_);
   auto *const elapsed = builder_.CreateLoad(builder_.getInt64Ty(), elapsed_cycles_);
-  auto *const final_cycle = builder_.CreateAdd(elapsed, builder_.getInt64(cycles));
+  auto *const final_cycle = builder_.CreateAdd(elapsed, builder_.getInt64(guard_cycles));
   auto *const deadline = builder_.CreateLoad(builder_.getInt64Ty(), timer_deadline_);
   auto *const within_cycles =
       builder_.CreateICmpULT(builder_.CreateSub(final_cycle, entry_cycles_), cycle_budget_);
@@ -2055,8 +2074,8 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
   builder_.SetInsertPoint(grouped);
   auto current = address;
   std::uint32_t retired_cycles{};
-  for (std::size_t index = 0; index < decoded.size(); ++index) {
-    const auto &op = decoded[index];
+  for (std::size_t index = 0; index < prefix.size(); ++index) {
+    const auto &op = prefix[index];
     if (const auto *read = std::get_if<Load>(&op.operation)) {
       auto *const fast = builder_.GetInsertBlock();
       auto *const retry = llvm::BasicBlock::Create(context, "ram.retry", function_, exit_);
@@ -2077,10 +2096,23 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
     retired_cycles += nominal_cycles(op);
     current += static_cast<std::uint32_t>(op.size_bytes);
   }
-  advance_cycles(builder_.getInt32(cycles));
-  builder_.CreateStore(builder_.getInt32(pc), pc_);
+  llvm::Value *next_pc = builder_.getInt32(pc);
+  llvm::Value *elapsed_cycles = builder_.getInt32(retired_cycles);
+  llvm::ConstantInt *target = nullptr;
+  if (branch != nullptr) {
+    const auto decision = decide_branch(current, *branch, next_pc);
+    next_pc = decision.next_pc;
+    elapsed_cycles = builder_.CreateAdd(elapsed_cycles, decision.cycles);
+    target = decision.target;
+  }
+  advance_cycles(elapsed_cycles);
+  builder_.CreateStore(next_pc, pc_);
   builder_.CreateStore(builder_.CreateSub(remaining, budget), remaining_);
-  builder_.CreateBr(next_);
+  if (target != nullptr) {
+    dispatch_next(*next_pc, pc, target, true);
+  } else {
+    builder_.CreateBr(next_);
+  }
   return pc;
 }
 
@@ -2089,7 +2121,11 @@ void Lowering::instructions(std::uint32_t address, std::span<const Instruction> 
   while (!decoded.empty()) {
     const auto prefix = decoded.first(std::min(decoded.size(), maximum_guarded_run));
     const auto boundary = std::ranges::find_if_not(prefix, can_group);
-    const auto count = static_cast<std::size_t>(boundary - prefix.begin());
+    auto count = static_cast<std::size_t>(boundary - prefix.begin());
+    if (boundary != prefix.end() &&
+        std::holds_alternative<ConditionalBranch>(boundary->operation)) {
+      ++count;
+    }
     if (count >= minimum_run) {
       address = guarded_run(address, decoded.first(count));
       decoded = decoded.subspan(count);
