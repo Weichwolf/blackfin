@@ -38,14 +38,16 @@ private:
 enum class MemoryWidth : std::uint8_t { byte = 1, halfword = 2, word = 4 };
 enum class Synchronization : std::uint8_t { core, system };
 
-// Callbacks for addresses outside mapped RAM. They run synchronously on
-// the Core owner thread and return false on fault. Values use guest integer
-// significance. For byte and halfword transfers only the low bits are used.
+// Callbacks run synchronously on the Core owner thread. External reads and
+// writes return false on fault. Values use guest integer significance. For
+// byte and halfword transfers only the low bits are used.
 struct Io {
   void *owner{};
   bool (*read)(void *, std::uint32_t, MemoryWidth, std::uint32_t &) noexcept {};
   bool (*write)(void *, std::uint32_t, MemoryWidth, std::uint32_t) noexcept {};
   bool (*synchronize)(void *, Synchronization) noexcept {};
+  // Runs after a successful mapped RAM write, with the new bytes in place.
+  void (*on_mapped_write)(void *, std::uint32_t, MemoryWidth) noexcept {};
 };
 
 }

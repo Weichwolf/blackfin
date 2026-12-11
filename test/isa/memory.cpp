@@ -245,11 +245,52 @@ bool mapped_transfer_widths() {
          !bus.access(bus.context, BusOperation::write_word, base + 4, 0) && storage == expected;
 }
 
+bool mapped_write_notification() {
+  struct Observation {
+    std::array<std::byte, 4> storage{};
+    std::array<std::byte, 2> written{};
+    std::uint32_t address{};
+    MemoryWidth width{};
+    unsigned notifications{};
+    unsigned external_writes{};
+  } observation;
+
+  const auto bytes = std::span(observation.storage);
+  const std::array regions{
+      blackfin::Ram{.first = base, .bytes = bytes.first(2)},
+      blackfin::Ram{.first = base + 2, .bytes = bytes.last(2), .writable = false}};
+  const blackfin::Io io{.owner = &observation,
+                        .write =
+                            [](void *owner, std::uint32_t, MemoryWidth, std::uint32_t) noexcept {
+                              ++static_cast<Observation *>(owner)->external_writes;
+                              return true;
+                            },
+                        .on_mapped_write =
+                            [](void *owner, std::uint32_t address, MemoryWidth width) noexcept {
+                              auto &seen = *static_cast<Observation *>(owner);
+                              seen.written = {seen.storage[0], seen.storage[1]};
+                              seen.address = address;
+                              seen.width = width;
+                              ++seen.notifications;
+                            }};
+  blackfin::MemoryBus memory(blackfin::Memory::mapped(regions), &io);
+  const auto bus = memory.bindings();
+  constexpr auto value = 0xa6c3U;
+  constexpr std::array expected{std::byte{0xc3}, std::byte{0xa6}};
+  return bus.access(bus.context, BusOperation::write_halfword, base, value) &&
+         !bus.access(bus.context, BusOperation::write_halfword, base + 2, value) &&
+         !bus.access(bus.context, BusOperation::write_word, base, value) &&
+         bus.access(bus.context, BusOperation::write_halfword, base + 4, value) &&
+         observation.notifications == 1 && observation.external_writes == 1 &&
+         observation.address == base && observation.width == MemoryWidth::halfword &&
+         observation.written == expected;
+}
+
 }
 
 int main() try {
   if (!scalar_transfers() || !load_faults() || !pointer_modified_transfers() || !stack_frames() ||
-      !mapped_transfer_widths()) {
+      !mapped_transfer_widths() || !mapped_write_notification()) {
     std::cerr << "Incorrect memory transfer, scalar branch or stack-frame behavior\n";
     return EXIT_FAILURE;
   }

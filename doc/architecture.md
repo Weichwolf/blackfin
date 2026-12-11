@@ -70,7 +70,10 @@ dispatches unmapped addresses to `Io`. Each callback transfers one guest value
 of the requested width. A rejected scalar read leaves its destination and
 post-update pointer unchanged. A failed access or alignment fault leaves the
 PC at the faulting instruction. `CSYNC` and `SSYNC` invoke the synchronization
-callback when present.
+callback when present. The optional `Io::on_mapped_write` notification runs
+after the bytes of a mapped RAM store are committed. A consumer can request
+a yield there to revalidate a prepared instruction span that overlaps the
+store.
 
 A supported 8-byte parallel bundle uses the register values from its entry.
 Memory callbacks run in slot order. The core commits the bundle's register
