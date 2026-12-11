@@ -224,7 +224,7 @@ bool accumulator_extension(Register reg) noexcept {
 
 class Lowering {
 public:
-  explicit Lowering(llvm::Module &module);
+  Lowering(llvm::Module &module, std::uint32_t first_address);
   void instructions(std::uint32_t address, std::span<const Instruction> decoded);
   void finish();
 
@@ -392,7 +392,8 @@ private:
   std::vector<std::pair<llvm::SwitchInst *, llvm::ConstantInt *>> static_edges_;
 };
 
-Lowering::Lowering(llvm::Module &module) : builder_(module.getContext()) {
+Lowering::Lowering(llvm::Module &module, std::uint32_t first_address)
+    : builder_(module.getContext()) {
   auto *const pointer = builder_.getPtrTy();
   auto *const word = builder_.getInt32Ty();
   dispatch_type_ =
@@ -441,7 +442,9 @@ Lowering::Lowering(llvm::Module &module) : builder_(module.getContext()) {
   timer_deadline_ = state_member(offsetof(State, timer) + offsetof(CoreTimer, deadline));
   latched_interrupts_ = state_member(offsetof(State, events) + offsetof(CoreEvents, latched));
   entry_cycles_ = builder_.CreateLoad(builder_.getInt64Ty(), elapsed_cycles_);
-  builder_.CreateBr(resume_);
+  auto *const entry_pc = builder_.CreateLoad(word, pc_);
+  builder_.CreateCondBr(
+      builder_.CreateICmpEQ(entry_pc, builder_.getInt32(first_address)), next_, resume_);
   builder_.SetInsertPoint(resume_);
   targets_ = builder_.CreateSwitch(builder_.CreateLoad(word, pc_), exit_);
   builder_.SetInsertPoint(exit_);
@@ -2448,7 +2451,7 @@ std::expected<PreparedBlock, PreparationError> PreparedBlock::prepare(
   llvm::Module module("blackfin", context);
   module.setTargetTriple(host->target.getTargetTriple().str());
   module.setDataLayout(host->layout);
-  Lowering lowering(module);
+  Lowering lowering(module, address);
   lowering.instructions(address, decoded->instructions);
   lowering.finish();
 
