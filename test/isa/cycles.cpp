@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "blackfin/core.hpp"
+#include "blackfin/memory.hpp"
 
 #include <array>
 #include <cstddef>
@@ -20,6 +21,7 @@ constexpr auto timing_entry = 0x1100U;
 constexpr auto guarded_call_entry = 0x1200U;
 constexpr auto register_run_entry = 0x1800U;
 constexpr auto guarded_conditional_entry = 0x1900U;
+constexpr auto guarded_direct_entry = 0x1a00U;
 
 // GNU as 2.42, -mcpu=bf531, from cycles.s. Omit the alignment NOP.
 constexpr auto code = std::to_array<std::uint8_t>(
@@ -54,6 +56,9 @@ constexpr auto register_run_code =
     std::to_array<std::uint8_t>({0x08, 0x64, 0x19, 0x64, 0x0a, 0x64, 0x10, 0x64});
 constexpr auto guarded_conditional_code =
     std::to_array<std::uint8_t>({0x08, 0x64, 0x10, 0x0c, 0x02, 0x18, 0x11, 0x64, 0x22, 0x64});
+constexpr auto guarded_direct_code =
+    std::to_array<std::uint8_t>({0x08, 0x64, 0x00, 0x93, 0x00, 0xe3, 0x05, 0x00, 0x11, 0x64,
+                                 0x0b, 0x64, 0x03, 0x20, 0x22, 0x64, 0x10, 0x00, 0x00, 0x00});
 
 std::uint32_t reg(const Registers &registers, Register name) noexcept {
   return registers.values[static_cast<std::size_t>(name)];
@@ -288,6 +293,64 @@ bool guarded_call() {
          reg(core.registers(), Register::r1) == 0;
 }
 
+bool guarded_direct_branches() {
+  constexpr auto store_address = 0x8000U;
+  constexpr auto call = guarded_direct_entry + 4U;
+  constexpr auto ret = guarded_direct_entry + 8U;
+  constexpr auto callee = guarded_direct_entry + 14U;
+  const std::array spans{blackfin::CodeSpan{
+      .address = guarded_direct_entry, .bytes = std::as_bytes(std::span(guarded_direct_code))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image = blackfin::Core::compile({.identity = "guarded-direct", .variants = variants});
+  if (!image) { return false; }
+
+  std::array<std::byte, 4> data{};
+  const std::array memory{blackfin::Ram{.first = store_address, .bytes = data}};
+  blackfin::Core core(blackfin::Memory::fixed_mapped(memory));
+  core.install(*image, 0);
+  const auto reset = [&](unsigned loop_count) {
+    core.reset(guarded_direct_entry);
+    data.fill(std::byte{});
+    auto registers = core.registers();
+    registers.values[static_cast<std::size_t>(Register::p0)] = store_address;
+    registers.values[static_cast<std::size_t>(Register::lc0)] = loop_count;
+    registers.values[static_cast<std::size_t>(Register::lt0)] = guarded_direct_entry;
+    registers.values[static_cast<std::size_t>(Register::lb0)] = call;
+    core.set_registers(registers);
+  };
+
+  reset(0);
+  const auto limited = core.run_until(2);
+  if (limited.execution != ExecutionState::yielded ||
+      limited.progress != blackfin::Progress{.instructions = 2, .cycles = 2} ||
+      core.registers().pc != call || reg(core.registers(), Register::rets) != 0 ||
+      data.front() != std::byte{1}) {
+    return false;
+  }
+
+  for (const unsigned count : {0U, 2U}) {
+    reset(count);
+    const auto first = core.run(3);
+    const auto expected_link = count == 0 ? ret : guarded_direct_entry;
+    if (first.progress != blackfin::Progress{.instructions = 3, .cycles = 7} ||
+        core.registers().pc != callee || reg(core.registers(), Register::rets) != expected_link ||
+        data.front() != std::byte{1}) {
+      return false;
+    }
+    const auto run = core.run(24);
+    const unsigned visits = count == 0 ? 1U : count;
+    if (run.execution != ExecutionState::transfer ||
+        core.registers().pc != guarded_direct_entry + guarded_direct_code.size() ||
+        reg(core.registers(), Register::r1) != 2 ||
+        reg(core.registers(), Register::r2) != 4 * visits ||
+        reg(core.registers(), Register::r3) != 1 || reg(core.registers(), Register::lc0) != 0 ||
+        data.front() != static_cast<std::byte>(visits)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool forward_targets() {
   constexpr auto far_entry = 0x1500U;
   constexpr auto overlap_entry = 0x1600U;
@@ -352,7 +415,7 @@ int main() {
       !cycle_deadlines(*image, register_run_entry) || !register_run_boundaries(*image) ||
       !cycle_deadlines(*image, guarded_conditional_entry) ||
       !cycle_deadlines(*image, guarded_conditional_entry, 1) || !extended_timing() ||
-      !guarded_call() || !forward_targets()) {
+      !guarded_call() || !guarded_direct_branches() || !forward_targets()) {
     std::cerr << "Blackfin cycle-counter test failed\n";
     return EXIT_FAILURE;
   }
