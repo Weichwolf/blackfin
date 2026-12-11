@@ -112,7 +112,7 @@ bool run_bundles(const blackfin::NativeImage &image) {
   const blackfin::Io io{.owner = &bus, .read = Bus::read, .write = Bus::write};
   blackfin::Core core(blackfin::Memory::external(), &io);
   core.set_registers(initial_registers());
-  static_cast<void>(core.install(image, 0));
+  core.install(image, 0);
   const auto first = core.run(1);
   if (first.execution != ExecutionState::yielded || first.progress.instructions != 1 ||
       core.registers().pc != entry + bundle_size || bus.next != 2) {
@@ -159,7 +159,7 @@ bool reject_load(const blackfin::NativeImage &image) {
   blackfin::Core core(blackfin::Memory::external(), &io);
   const auto initial = initial_registers();
   core.set_registers(initial);
-  static_cast<void>(core.install(image, 0));
+  core.install(image, 0);
   const auto fault = core.run(1);
   return fault.execution == ExecutionState::fault && fault.progress.instructions == 0 &&
          fault.fault ==

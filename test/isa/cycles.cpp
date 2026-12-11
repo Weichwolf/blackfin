@@ -45,7 +45,7 @@ std::uint32_t reg(const Registers &registers, Register name) noexcept {
 
 bool read_counter(const blackfin::NativeImage &image) {
   blackfin::Core core;
-  static_cast<void>(core.install(image, 0));
+  core.install(image, 0);
   core.reset(entry);
   const auto wrap = core.run(12);
   const auto registers = core.registers();
@@ -78,7 +78,7 @@ bool read_counter(const blackfin::NativeImage &image) {
 
 bool nominal_timing(const blackfin::NativeImage &image) {
   blackfin::Core core;
-  static_cast<void>(core.install(image, 0));
+  core.install(image, 0);
   core.reset(timing_entry);
   const auto next = core.run(11);
   constexpr auto measured_counter = 23U;
@@ -92,8 +92,8 @@ bool nominal_timing(const blackfin::NativeImage &image) {
 bool cycle_deadlines(const blackfin::NativeImage &image, std::uint32_t address) {
   blackfin::Core stepped;
   blackfin::Core bounded;
-  static_cast<void>(stepped.install(image, 0));
-  static_cast<void>(bounded.install(image, 0));
+  stepped.install(image, 0);
+  bounded.install(image, 0);
   constexpr auto last_deadline = 26U;
   for (std::uint64_t deadline = 0; deadline <= last_deadline; ++deadline) {
     stepped.reset(address);

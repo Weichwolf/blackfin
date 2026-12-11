@@ -61,7 +61,7 @@ bool run_transfers(const blackfin::NativeImage &image) {
       blackfin::Ram{.first = output_address, .bytes = std::as_writable_bytes(std::span(output))},
       blackfin::Ram{.first = ring_address, .bytes = std::as_writable_bytes(std::span(ring))}};
   blackfin::Core core(blackfin::Memory::mapped(regions));
-  static_cast<void>(core.install(image, 0));
+  core.install(image, 0);
   auto expected = initial_registers();
   core.set_registers(expected);
 
@@ -99,7 +99,7 @@ bool run_transfers(const blackfin::NativeImage &image) {
 
 bool modify_index_without_memory(const blackfin::NativeImage &image) {
   blackfin::Core core;
-  static_cast<void>(core.install(image, 0));
+  core.install(image, 0);
   auto expected = initial_registers();
   expected.pc = advance_entry;
   reg(expected, Register::m0) = 6;
@@ -114,7 +114,7 @@ bool modify_index_without_memory(const blackfin::NativeImage &image) {
 
 bool reject_unmapped_load(const blackfin::NativeImage &image) {
   blackfin::Core core;
-  static_cast<void>(core.install(image, 0));
+  core.install(image, 0);
   const auto start = initial_registers();
   core.set_registers(start);
   const auto result = core.run(1);
