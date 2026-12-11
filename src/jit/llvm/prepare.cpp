@@ -99,6 +99,29 @@ std::uint32_t nominal_cycles(const Instruction &decoded) noexcept {
   return 1;
 }
 
+bool plain_register(Register reg) noexcept {
+  return reg <= Register::fp;
+}
+
+bool can_group(const Instruction &decoded) noexcept {
+  // These operations leave the loop registers and event state untouched.
+  if (decoded.memory_slots) { return false; }
+  const auto &op = decoded.operation;
+  if (const auto *load = std::get_if<ImmediateLoad>(&op)) {
+    return plain_register(load->destination);
+  }
+  if (const auto *move = std::get_if<RegisterMove>(&op)) {
+    return plain_register(move->source) && plain_register(move->destination);
+  }
+  return std::holds_alternative<PointerAdd>(op) || std::holds_alternative<DataAdd>(op) ||
+         std::holds_alternative<DataAddShift>(op) || std::holds_alternative<DataBinary>(op) ||
+         std::holds_alternative<DataUnary>(op) || std::holds_alternative<PointerCompute>(op) ||
+         std::holds_alternative<DataShift>(op) || std::holds_alternative<RegisterShift>(op) ||
+         std::holds_alternative<PointerSum>(op) || std::holds_alternative<Compare>(op) ||
+         std::holds_alternative<StatusBit>(op) || std::holds_alternative<ConditionTransfer>(op) ||
+         std::holds_alternative<LogicalImmediate>(op);
+}
+
 std::uint32_t sign_extend(std::uint16_t immediate) noexcept {
   return static_cast<std::uint32_t>(
       static_cast<std::int32_t>(std::bit_cast<std::int16_t>(immediate)));
@@ -144,10 +167,13 @@ bool accumulator_extension(Register reg) noexcept {
 class Lowering {
 public:
   explicit Lowering(llvm::Module &module);
-  void instruction(std::uint32_t address, const Instruction &decoded);
+  void instructions(std::uint32_t address, std::span<const Instruction> decoded);
   void finish();
 
 private:
+  void
+  instruction(std::uint32_t address, const Instruction &decoded, llvm::BasicBlock *entry = nullptr);
+  std::uint32_t register_run(std::uint32_t address, std::span<const Instruction> decoded);
   llvm::Value *location(Register reg);
   llvm::Value *read(Register reg);
   void write(Register reg, llvm::Value *value);
@@ -1656,8 +1682,10 @@ bool Lowering::parallel(std::uint32_t address,
   return first || second;
 }
 
-void Lowering::instruction(std::uint32_t address, const Instruction &decoded) {
-  targets_->addCase(builder_.getInt32(address), next_);
+void Lowering::instruction(std::uint32_t address,
+                           const Instruction &decoded,
+                           llvm::BasicBlock *entry) {
+  targets_->addCase(builder_.getInt32(address), entry == nullptr ? next_ : entry);
   builder_.SetInsertPoint(next_);
   next_ = llvm::BasicBlock::Create(builder_.getContext(), "guest", function_, exit_);
 
@@ -1721,6 +1749,77 @@ void Lowering::instruction(std::uint32_t address, const Instruction &decoded) {
   }
   builder_.CreateCondBr(
       builder_.CreateICmpEQ(next_pc, builder_.getInt32(sequential)), next_, resume_);
+}
+
+std::uint32_t Lowering::register_run(std::uint32_t address, std::span<const Instruction> decoded) {
+  auto &context = builder_.getContext();
+  auto *const guard = next_;
+  auto *const scalar = llvm::BasicBlock::Create(context, "scalar", function_, exit_);
+  auto *const grouped = llvm::BasicBlock::Create(context, "register.run", function_, exit_);
+
+  next_ = scalar;
+  auto pc = address;
+  std::uint32_t cycles{};
+  for (const auto &op : decoded) {
+    instruction(pc, op, pc == address ? guard : nullptr);
+    pc += static_cast<std::uint32_t>(op.size_bytes);
+    cycles += nominal_cycles(op);
+  }
+
+  builder_.SetInsertPoint(guard);
+  auto *const budget = builder_.getInt64(decoded.size());
+  auto *const remaining = builder_.CreateLoad(builder_.getInt64Ty(), remaining_);
+  auto *const yield = builder_.CreateLoad(builder_.getInt8Ty(), yield_);
+  auto *const elapsed = builder_.CreateLoad(builder_.getInt64Ty(), elapsed_cycles_);
+  auto *const final_cycle = builder_.CreateAdd(elapsed, builder_.getInt64(cycles));
+  auto *const deadline = builder_.CreateLoad(builder_.getInt64Ty(), timer_deadline_);
+  auto *const within_cycles =
+      builder_.CreateICmpULT(builder_.CreateSub(final_cycle, entry_cycles_), cycle_budget_);
+  auto *safe =
+      builder_.CreateAnd(builder_.CreateICmpUGE(remaining, budget), builder_.CreateIsNull(yield));
+  safe = builder_.CreateAnd(safe, builder_.CreateICmpUGT(final_cycle, elapsed));
+  safe = builder_.CreateAnd(safe, builder_.CreateICmpULT(final_cycle, deadline));
+  safe = builder_.CreateAnd(safe, within_cycles);
+  for (const unsigned index : {0U, 1U}) {
+    auto *const relative_bottom =
+        builder_.CreateSub(read(loop_register(Register::lb0, index)), builder_.getInt32(address));
+    auto *const outside_run =
+        builder_.CreateICmpUGE(relative_bottom, builder_.getInt32(pc - address));
+    auto *const inactive = builder_.CreateIsNull(read(loop_register(Register::lc0, index)));
+    safe = builder_.CreateAnd(safe, builder_.CreateOr(outside_run, inactive));
+  }
+  builder_.CreateCondBr(safe, grouped, scalar);
+
+  builder_.SetInsertPoint(grouped);
+  auto current = address;
+  for (const auto &op : decoded) {
+    effects(current, op);
+    current += static_cast<std::uint32_t>(op.size_bytes);
+  }
+  advance_cycles(builder_.getInt32(cycles));
+  builder_.CreateStore(builder_.getInt32(pc), pc_);
+  builder_.CreateStore(builder_.CreateSub(remaining, budget), remaining_);
+  builder_.CreateBr(next_);
+  return pc;
+}
+
+void Lowering::instructions(std::uint32_t address, std::span<const Instruction> decoded) {
+  constexpr std::size_t maximum_run = 8;
+  constexpr std::size_t minimum_run = 3;
+  while (!decoded.empty()) {
+    const auto prefix = decoded.first(std::min(decoded.size(), maximum_run));
+    const auto boundary = std::ranges::find_if_not(prefix, can_group);
+    const auto count = static_cast<std::size_t>(boundary - prefix.begin());
+    if (count >= minimum_run) {
+      address = register_run(address, decoded.first(count));
+      decoded = decoded.subspan(count);
+    } else {
+      const auto &op = decoded.front();
+      instruction(address, op);
+      address += static_cast<std::uint32_t>(op.size_bytes);
+      decoded = decoded.subspan(1);
+    }
+  }
 }
 
 void Lowering::finish() {
@@ -1798,16 +1897,18 @@ PreparedBlock::prepare(std::uint32_t address, std::span<const std::byte> bytes) 
   Lowering lowering(module);
   const auto halfwords = bytes.size() / halfword_bytes;
   std::vector<std::uint64_t> starts((halfwords + starts_per_word - 1) / starts_per_word);
+  std::vector<Instruction> instructions;
   auto pc = address;
   while (!bytes.empty()) {
     const auto decoded = decode(bytes);
     if (!decoded) { return preparation_error(pc, decode_error(decoded.error())); }
     const auto halfword = (pc - address) / halfword_bytes;
     starts[halfword / starts_per_word] |= std::uint64_t{1} << (halfword % starts_per_word);
-    lowering.instruction(pc, *decoded);
+    instructions.push_back(*decoded);
     bytes = bytes.subspan(decoded->size_bytes);
     pc += static_cast<std::uint32_t>(decoded->size_bytes);
   }
+  lowering.instructions(address, instructions);
   lowering.finish();
 
   std::string diagnostic;

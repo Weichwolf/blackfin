@@ -53,6 +53,12 @@ with its continuation PC. The board models wakeup before calling
 `resume_from_stop`. Snapshots capture CPU state and the selected image, with RAM
 under the memory owner's control. [LLVM ORCv2](https://releases.llvm.org/19.1.0/docs/ORCv2.html)
 
+The LLVM lowering can retire runs of three to eight register instructions
+together. The native guard checks for sufficient instruction and cycle budget,
+a clear yield request, a timer deadline beyond the run and no active hardware
+loop bottom inside it. Entry inside the run and a guard that fails both use
+individual instruction retirement.
+
 The guest counter advances on instruction retirement while `SYSCFG.CCEN` is
 set. A read of `CYCLES` latches the high word for the next `CYCLES2` read.
 Guest writes to the counter leave `Progress::cycles` independent. Nominal
