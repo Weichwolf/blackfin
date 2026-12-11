@@ -26,6 +26,12 @@ bypasses circular addressing for that instruction. A parallel transfer
 that reads the same index uses its value before the increment.
 [Analog Devices parallel-issue examples](https://ez.analog.com/cfs-file/__key/telligent-evolution-components-attachments/00-418-01-00-00-14-47-47/1_5F00_BlackfinProgrammingSkills_5F00_L2.pdf#page=84)
 
+Standalone index updates can subtract the contents of a modify register
+or add or subtract two or four bytes. These forms use the usual circular
+addressing calculation and preserve `ASTAT`. The index write can also
+retire in the first 16-bit slot of a parallel instruction.
+[Blackfin Processor Programming Reference, automatic circular addressing](https://www.analog.com/media/en/dsp-documentation/processor-manuals/Blackfin_pgr_rev2.2.pdf#page=57)
+
 `Core::compile` takes a `CodeImage` with one or more variants. It lowers the
 instruction spans to LLVM IR, emits relocatable host objects and links them with
 ORC. `Core::install` selects a prepared variant. Read the compilation metadata

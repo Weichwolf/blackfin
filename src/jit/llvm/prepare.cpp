@@ -146,7 +146,7 @@ bool can_group(const Instruction &decoded) noexcept {
          std::holds_alternative<StatusBit>(op) || std::holds_alternative<ConditionTransfer>(op) ||
          std::holds_alternative<LogicalImmediate>(op) || std::holds_alternative<PackHalves>(op) ||
          std::holds_alternative<ByteAlign>(op) || std::holds_alternative<BitField>(op) ||
-         std::holds_alternative<SignBits>(op) || std::holds_alternative<DagAdd>(op) ||
+         std::holds_alternative<SignBits>(op) || std::holds_alternative<DagModify>(op) ||
          std::holds_alternative<HalfwordArithmetic>(op) ||
          std::holds_alternative<HalfwordShift>(op) ||
          std::holds_alternative<PackedLogicalShift>(op) ||
@@ -273,7 +273,7 @@ private:
   llvm::Value *field_mask(llvm::Value *length);
   void pointer_compute(const PointerCompute &operation);
   llvm::Value *add_reverse_carry(llvm::Value *left, llvm::Value *right);
-  void dag_add(const DagAdd &operation);
+  void modify_dag(const DagModify &operation);
   llvm::Value *half(llvm::Value *value, bool high);
   llvm::Value *replace_half(llvm::Value *word, bool high, llvm::Value *value);
   void write_half(Register destination, llvm::Value *value, bool high);
@@ -947,12 +947,17 @@ llvm::Value *Lowering::add_reverse_carry(llvm::Value *left, llvm::Value *right) 
   return reverse(builder_.CreateAdd(reverse(left), reverse(right)));
 }
 
-void Lowering::dag_add(const DagAdd &operation) {
+void Lowering::modify_dag(const DagModify &operation) {
   auto *const index = read(operation.index);
-  auto *const modifier = read(operation.modifier);
-  auto *const result = operation.reverse_carry ? add_reverse_carry(index, modifier)
-                                               : modified_index(operation.index, index, modifier);
-  write(operation.index, result);
+  const auto *source = std::get_if<Register>(&operation.operand);
+  auto *delta = source == nullptr ? builder_.getInt32(std::get<std::uint32_t>(operation.operand))
+                                  : read(*source);
+  if (operation.arithmetic == DagArithmetic::reverse_carry_add) {
+    write(operation.index, add_reverse_carry(index, delta));
+    return;
+  }
+  if (operation.arithmetic == DagArithmetic::subtract) { delta = builder_.CreateNeg(delta); }
+  write(operation.index, modified_index(operation.index, index, delta));
 }
 
 llvm::Value *Lowering::half(llvm::Value *value, bool high) {
@@ -2005,8 +2010,8 @@ bool Lowering::dsp_effects(const Instruction &decoded) {
     bit_field(*field);
   } else if (const auto *sign_bits = std::get_if<SignBits>(&operation)) {
     count_sign_bits(*sign_bits);
-  } else if (const auto *dag = std::get_if<DagAdd>(&operation)) {
-    dag_add(*dag);
+  } else if (const auto *dag = std::get_if<DagModify>(&operation)) {
+    modify_dag(*dag);
   } else if (const auto *half = std::get_if<HalfwordArithmetic>(&operation)) {
     halfword(*half);
   } else if (const auto *halfword_shift = std::get_if<HalfwordShift>(&operation)) {
@@ -2107,7 +2112,7 @@ bool Lowering::memory_slot(const MemorySlot &slot,
     store(*transfer);
     return true;
   }
-  if (const auto *dag = std::get_if<DagAdd>(&slot)) { dag_add(*dag); }
+  if (const auto *dag = std::get_if<DagModify>(&slot)) { modify_dag(*dag); }
   return false;
 }
 

@@ -176,11 +176,13 @@ struct BitField {
   bool operator==(const BitField &) const = default;
 };
 
-struct DagAdd {
+enum class DagArithmetic : std::uint8_t { add, subtract, reverse_carry_add };
+
+struct DagModify {
   Register index;
-  Register modifier;
-  bool reverse_carry{};
-  bool operator==(const DagAdd &) const = default;
+  std::variant<Register, std::uint32_t> operand;
+  DagArithmetic arithmetic;
+  bool operator==(const DagModify &) const = default;
 };
 
 struct HalfwordArithmetic {
@@ -448,7 +450,7 @@ struct Load {
   bool operator==(const Load &) const = default;
 };
 
-using MemorySlot = std::variant<std::monostate, Load, Store, DagAdd>;
+using MemorySlot = std::variant<std::monostate, Load, Store, DagModify>;
 
 enum class Comparison : std::uint8_t {
   equal,
@@ -508,7 +510,7 @@ struct Instruction {
                PackHalves,
                ByteAlign,
                BitField,
-               DagAdd,
+               DagModify,
                HalfwordArithmetic,
                PackedArithmetic,
                QuadArithmetic,
