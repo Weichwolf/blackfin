@@ -59,8 +59,9 @@ For cycle-limited runs, the consumer can supply a `NativeLookup` that returns
 an already prepared image and variant for an uncovered destination. The
 lookup can check that the image's instruction bytes still match board memory.
 The core requires a decoded instruction start at that address and continues
-under the same instruction budget and cycle deadline. A declined or invalid
-lookup leaves the transfer for the caller to handle.
+under the same instruction budget and cycle deadline. It carries the selected
+span into the next iteration and polls for interrupts before entering native
+code. A declined or invalid lookup leaves the transfer for the caller to handle.
 Progress counts retired instructions and nominal core cycles.
 A synchronous callback can
 request a yield after the current instruction. `IDLE` returns a waiting state

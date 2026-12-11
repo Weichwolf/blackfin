@@ -276,7 +276,6 @@ private:
   [[nodiscard]] RunResult run_with_limit(std::uint64_t instruction_budget,
                                          std::optional<std::uint64_t> cycle,
                                          NativeLookup lookup = {});
-  [[nodiscard]] bool select_target(NativeTarget target, std::uint32_t address);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

@@ -137,6 +137,10 @@ struct NativeSpan {
   std::uint32_t first;
   std::uint32_t end;
   PreparedBlock block;
+
+  [[nodiscard]] bool accepts_entry(std::uint32_t address) const noexcept {
+    return address == first || block.accepts_entry(address);
+  }
 };
 
 struct NativeVariant {
@@ -226,6 +230,8 @@ struct NativeImage::Impl {
 
 struct Core::Impl {
   Impl(Memory mapped_memory, const Io *io) noexcept : memory(mapped_memory, io) {}
+
+  [[nodiscard]] const NativeSpan *select_target(NativeTarget target, std::uint32_t address);
 
   MemoryBus memory;
   const Bus bus{memory.bindings()};
@@ -388,16 +394,16 @@ Core::run_until(std::uint64_t cycle, std::uint64_t instruction_budget, NativeLoo
   return run_with_limit(instruction_budget, cycle, lookup);
 }
 
-bool Core::select_target(NativeTarget target, std::uint32_t address) {
-  if (target.image == nullptr || !target.image->impl_) { return false; }
+const NativeSpan *Core::Impl::select_target(NativeTarget target, std::uint32_t address) {
+  if (target.image == nullptr || !target.image->impl_) { return nullptr; }
   const auto &variants = target.image->impl_->variants;
   const auto selected = std::ranges::find(variants, target.variant, &NativeVariant::id);
-  if (selected == variants.end()) { return false; }
+  if (selected == variants.end()) { return nullptr; }
   const auto *span = selected->find(address);
-  if (span == nullptr || !span->block.accepts_entry(address)) { return false; }
-  impl_->image = *target.image;
-  impl_->installed = &*selected;
-  return true;
+  if (span == nullptr || !span->accepts_entry(address)) { return nullptr; }
+  image = *target.image;
+  installed = &*selected;
+  return span;
 }
 
 RunResult Core::run_with_limit(std::uint64_t instruction_budget,
@@ -412,25 +418,32 @@ RunResult Core::run_with_limit(std::uint64_t instruction_budget,
   auto cycle_budget = std::numeric_limits<std::uint64_t>::max();
   if (cycle) { cycle_budget = *cycle > initial_cycles ? *cycle - initial_cycles : 0; }
   state.execution = ExecutionState::yielded;
+  const NativeSpan *resolved{};
   while (remaining != 0 && impl_->yield == 0 &&
          state.progress.cycles - initial_cycles < cycle_budget) {
     const auto address = state.registers.pc;
-    const auto *span = impl_->installed == nullptr ? nullptr : impl_->installed->find(address);
+    auto *span = std::exchange(resolved, nullptr);
+    auto admitted = span != nullptr;
+    if (!admitted && impl_->installed != nullptr) {
+      span = impl_->installed->find(address);
+      admitted = span != nullptr && span->accepts_entry(address);
+    }
     const auto cycles_left = cycle_budget - (state.progress.cycles - initial_cycles);
     const auto stop =
-        span == nullptr
-            ? Stop::wrong_entry
-            : span->block.run_from(state, impl_->bus, remaining, impl_->yield, cycles_left);
+        admitted ? span->block.run_entered(state, impl_->bus, remaining, impl_->yield, cycles_left)
+                 : Stop::wrong_entry;
     if (stop == Stop::completed) { continue; }
     // A linear scan may have consumed this halfword as part of an instruction.
     // Give the consumer a chance to prepare the actual entry.
     if (span == nullptr || (stop == Stop::wrong_entry && (address & 1U) == 0 &&
                             impl_->installed->selection == CodeSelection::extended_blocks)) {
       if (redirect_uncovered_entry(state)) { continue; }
-      if (state.execution == ExecutionState::transfer && lookup.find != nullptr &&
-          select_target(lookup.find(lookup.owner, address), address)) {
-        state.execution = ExecutionState::yielded;
-        continue;
+      if (state.execution == ExecutionState::transfer && lookup.find != nullptr) {
+        resolved = impl_->select_target(lookup.find(lookup.owner, address), address);
+        if (resolved != nullptr) {
+          state.execution = ExecutionState::yielded;
+          continue;
+        }
       }
       break;
     }

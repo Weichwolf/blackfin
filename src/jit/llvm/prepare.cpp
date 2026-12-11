@@ -2229,7 +2229,7 @@ Stop PreparedBlock::run(State &state, const Bus &bus) const noexcept {
     return Stop::wrong_entry;
   }
   auto remaining = std::numeric_limits<std::uint64_t>::max();
-  return run_from(state, bus, remaining, 0, std::numeric_limits<std::uint64_t>::max());
+  return run_entered(state, bus, remaining, 0, std::numeric_limits<std::uint64_t>::max());
 }
 
 std::uint64_t PreparedBlock::native_size() const noexcept {
@@ -2240,13 +2240,12 @@ bool PreparedBlock::accepts_entry(std::uint32_t address) const noexcept {
   return implementation_->is_instruction_start(address);
 }
 
-Stop PreparedBlock::run_from(State &state,
-                             const Bus &bus,
-                             std::uint64_t &remaining,
-                             const std::uint8_t &yield,
-                             std::uint64_t cycle_budget) const noexcept {
+Stop PreparedBlock::run_entered(State &state,
+                                const Bus &bus,
+                                std::uint64_t &remaining,
+                                const std::uint8_t &yield,
+                                std::uint64_t cycle_budget) const noexcept {
   const auto address = state.registers.pc;
-  if (!accepts_entry(address)) { return Stop::wrong_entry; }
   if (interrupt_service_due(state)) {
     const auto pending = service_interrupts(state);
     if (pending != Stop::completed || state.registers.pc != address) { return pending; }
