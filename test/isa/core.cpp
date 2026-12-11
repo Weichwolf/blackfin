@@ -88,7 +88,7 @@ bool run_image() {
   reg(registers, Register::p0) = ram_address;
   reg(registers, Register::p1) = io_address;
   core.set_registers(registers);
-  static_cast<void>(core.install(*image, 4));
+  core.install(*image, 4);
 
   const auto one = core.run(1);
   if (one.execution != ExecutionState::yielded || one.progress.instructions != 1 ||
@@ -114,7 +114,7 @@ bool run_image() {
   }
 
   core.reset(entry);
-  static_cast<void>(core.install(*image, 9));
+  core.install(*image, 9);
   constexpr auto loop_budget = 100U;
   const auto loop_result = core.run(loop_budget);
   if (loop_result.execution != ExecutionState::yielded ||
@@ -142,7 +142,7 @@ bool run_images_after_compile_threads_exit() {
     if (!image) { return false; }
     blackfin::Core core;
     core.reset(entry);
-    static_cast<void>(core.install(*image, 0));
+    core.install(*image, 0);
     const auto result = core.run(2);
     auto registers = core.registers();
     if (result.progress.instructions != 2 || reg(registers, Register::r0) != 2) { return false; }
@@ -175,7 +175,7 @@ bool check_memory_fault_and_rebind() {
   auto registers = core.registers();
   reg(registers, Register::p1) = io_address;
   core.set_registers(registers);
-  static_cast<void>(core.install(*image, 0));
+  core.install(*image, 0);
   const auto fault = core.run(1);
   if (fault.execution != ExecutionState::fault ||
       fault.fault != blackfin::Fault{.reason = blackfin::FaultReason::memory, .address = entry} ||
@@ -203,7 +203,7 @@ bool check_mixed_width_entries() {
   if (!image) { return false; }
 
   blackfin::Core core;
-  static_cast<void>(core.install(*image, 0));
+  core.install(*image, 0);
   core.reset(entry + long_start);
   if (core.run(1).execution != ExecutionState::yielded ||
       core.registers().pc != entry + word_boundary + 2 ||
@@ -242,7 +242,7 @@ bool check_external_interrupt_before_resuming() {
   if (!image) { return false; }
   blackfin::Core core;
   core.reset(entry);
-  static_cast<void>(core.install(*image, 0));
+  core.install(*image, 0);
   if (core.run(16).execution != ExecutionState::waiting || core.registers().pc != interrupted) {
     return false;
   }
@@ -254,7 +254,7 @@ bool check_external_interrupt_before_resuming() {
     return false;
   }
 
-  static_cast<void>(core.install(*image, 1));
+  core.install(*image, 1);
   const auto dispatched = core.run(1);
   auto registers = core.registers();
   if (dispatched.progress.instructions != 1 || registers.pc != handler_return ||
@@ -265,7 +265,7 @@ bool check_external_interrupt_before_resuming() {
   if (core.run(1).progress.instructions != 1 || core.registers().pc != interrupted) {
     return false;
   }
-  static_cast<void>(core.install(*image, 0));
+  core.install(*image, 0);
   const auto retired = core.run(1);
   registers = core.registers();
   if (retired.progress.instructions != 1 || registers.pc != interrupted + 2 ||
@@ -295,18 +295,21 @@ bool check_interrupt_latched_by_read() {
       blackfin::Core::compile({.identity = "interrupt-from-read", .variants = variants});
   if (!image) { return false; }
 
-  blackfin::Core *owner{};
-  const blackfin::Io io{.owner = &owner,
+  struct ReadInterrupt {
+    blackfin::Core *core{};
+  } peripheral;
+
+  const blackfin::Io io{.owner = &peripheral,
                         .read = [](void *context, auto address, auto width, auto &value) noexcept {
                           if (address != io_address || width != blackfin::MemoryWidth::word) {
                             return false;
                           }
-                          (*static_cast<blackfin::Core **>(context))->latch_interrupt(event);
+                          static_cast<ReadInterrupt *>(context)->core->latch_interrupt(event);
                           value = io_value;
                           return true;
                         }};
   blackfin::Core core(blackfin::Memory::external(), &io);
-  owner = &core;
+  peripheral.core = &core;
   core.reset(entry);
   auto registers = core.registers();
   reg(registers, Register::p1) = io_address;

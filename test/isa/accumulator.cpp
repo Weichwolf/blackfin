@@ -93,7 +93,7 @@ bool fullword_writeback(const blackfin::NativeImage &image) {
   auto data = memory_bytes;
   const std::array ram{blackfin::Ram{.first = memory_address, .bytes = data}};
   blackfin::Core core(blackfin::Memory::mapped(ram));
-  static_cast<void>(core.install(image, 0));
+  core.install(image, 0);
   core.reset(entry);
   const auto first = core.run(15);
   auto state = core.registers();
@@ -116,7 +116,7 @@ bool fullword_writeback(const blackfin::NativeImage &image) {
 
 bool bundle_execution(const blackfin::NativeImage &image) {
   blackfin::Core faulting;
-  static_cast<void>(faulting.install(image, 0));
+  faulting.install(image, 0);
   faulting.reset(entry);
   static_cast<void>(faulting.run(6));
   auto before = faulting.registers();
@@ -132,7 +132,7 @@ bool bundle_execution(const blackfin::NativeImage &image) {
   std::array<std::byte, 4> data{};
   const std::array ram{blackfin::Ram{.first = memory_address, .bytes = data}};
   blackfin::Core core(blackfin::Memory::mapped(ram));
-  static_cast<void>(core.install(image, 0));
+  core.install(image, 0);
   core.reset(bundle_entry);
   auto initial = core.registers();
   reg(initial, Register::p0) = memory_address;
@@ -149,7 +149,7 @@ bool bundle_execution(const blackfin::NativeImage &image) {
 
 bool dual_and_limits(const blackfin::NativeImage &image) {
   blackfin::Core core;
-  static_cast<void>(core.install(image, 0));
+  core.install(image, 0);
   core.reset(dual_entry);
   auto initial = core.registers();
   constexpr auto lhs = 0x00030002U;
@@ -184,7 +184,7 @@ bool dual_and_limits(const blackfin::NativeImage &image) {
 
 bool parts_and_rounding(const blackfin::NativeImage &image) {
   blackfin::Core core;
-  static_cast<void>(core.install(image, 0));
+  core.install(image, 0);
   core.reset(parts_entry);
   auto initial = core.registers();
   constexpr auto negative_input = 0x9abc1280U;
@@ -230,7 +230,7 @@ bool parts_and_rounding(const blackfin::NativeImage &image) {
 
 bool mixed_arithmetic(const blackfin::NativeImage &image) {
   blackfin::Core core;
-  static_cast<void>(core.install(image, 0));
+  core.install(image, 0);
   constexpr auto initial_flags = 0x030f302fU;
   auto expected = Registers{.pc = mixed_entry};
   constexpr auto source = 0x80008000U;
@@ -272,7 +272,7 @@ bool mixed_arithmetic(const blackfin::NativeImage &image) {
 
 bool signed_accumulator_limits(const blackfin::NativeImage &image) {
   blackfin::Core core;
-  static_cast<void>(core.install(image, 0));
+  core.install(image, 0);
   constexpr auto initial_flags = 0x030f302fU;
   constexpr auto add_entry = mixed_entry + 0x18;
   constexpr auto multiply_entry = mixed_entry + 0x1c;
@@ -343,7 +343,7 @@ bool signed_accumulator_limits(const blackfin::NativeImage &image) {
 
 bool add_without_extraction(const blackfin::NativeImage &image) {
   blackfin::Core core;
-  static_cast<void>(core.install(image, 0));
+  core.install(image, 0);
   auto state = Registers{.pc = add_only_entry};
   constexpr auto signed_word_max = 0x7fffffffU;
   constexpr auto initial_flags = 0x030f302fU;
@@ -363,7 +363,7 @@ bool redundant_sign_bits(const blackfin::NativeImage &image) {
   auto data = memory_bytes;
   const std::array ram{blackfin::Ram{.first = memory_address, .bytes = data}};
   blackfin::Core core(blackfin::Memory::mapped(ram));
-  static_cast<void>(core.install(image, 0));
+  core.install(image, 0);
   auto state = Registers{.pc = signbits_entry};
   constexpr auto halves = 0xffff0001U;
   constexpr auto initial_flags = 0x030f302fU;
@@ -399,7 +399,7 @@ bool redundant_sign_bits(const blackfin::NativeImage &image) {
 
 bool signed_integer_mac(const blackfin::NativeImage &image) {
   blackfin::Core core;
-  static_cast<void>(core.install(image, 0));
+  core.install(image, 0);
   auto state = Registers{.pc = integer_mac_entry};
   constexpr auto lhs = 0xfffefffdU;
   constexpr auto rhs = 0xffff0002U;
@@ -502,7 +502,7 @@ bool check_unsigned_integer_mac(const blackfin::NativeImage &image) {
   constexpr auto initial_status = 0x02003027U;
   constexpr auto instruction_bytes = 4U;
   blackfin::Core core;
-  static_cast<void>(core.install(image, 0));
+  core.install(image, 0);
   for (const auto &test : tests) {
     const auto word = test.high_lane ? Register::a1w : Register::a0w;
     const auto extension = test.high_lane ? Register::a1x : Register::a0x;
@@ -560,7 +560,7 @@ bool check_unsigned_truncation(const blackfin::NativeImage &image) {
   reg(registers, Register::a1x) = max_extension;
   reg(registers, Register::astat) = initial_status;
   core.set_registers(registers);
-  static_cast<void>(core.install(image, 0));
+  core.install(image, 0);
   const auto result = core.run(4);
   registers.pc += unsigned_truncated.size();
   reg(registers, Register::p0) = memory_word;

@@ -42,7 +42,7 @@ std::uint32_t reg(const Registers &registers, Register name) noexcept {
 
 bool countdown_and_reload(const blackfin::NativeImage &image) {
   blackfin::Core core;
-  static_cast<void>(core.install(image, 0));
+  core.install(image, 0);
   core.reset(countdown_entry);
   constexpr auto first_read = 15U;
   constexpr auto first_count = 3U;
@@ -73,7 +73,7 @@ bool countdown_and_reload(const blackfin::NativeImage &image) {
 
 bool interrupt_on_arithmetic(const blackfin::NativeImage &image) {
   blackfin::Core core;
-  static_cast<void>(core.install(image, 0));
+  core.install(image, 0);
   core.reset(interrupt_entry);
   constexpr auto budget = 40U;
   const auto done = core.run(budget);
@@ -96,7 +96,7 @@ bool interrupt_on_arithmetic(const blackfin::NativeImage &image) {
 
 bool deadline_at_interrupt_entry(const blackfin::NativeImage &image) {
   blackfin::Core core;
-  static_cast<void>(core.install(image, 0));
+  core.install(image, 0);
   core.reset(interrupt_entry);
   constexpr auto setup_budget = 32U;
   for (unsigned step = 0; step < setup_budget; ++step) {
