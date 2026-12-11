@@ -9,7 +9,7 @@
 | Long immediate loads | 16-bit signed or zero-extended assignments and low or high halfword writes to data, pointer and DAG registers. |
 | Register moves | Data, pointer and DAG registers. Data and pointer registers can also transfer to and from loop registers, `RETS`, `ASTAT`, `USP`, `SYSCFG`, `RETI`, `CYCLES` and `CYCLES2`. |
 | Scalar arithmetic | Signed 7-bit immediate addition, scaled pointer sums and data-register addition followed by a left shift of one or two bits. Data addition updates `ASTAT`. `DIVS` initializes iterative division and `DIVQ` advances the partial remainder and quotient. Both update `ASTAT.AQ`. |
-| Logical arithmetic | Immediate bit test, set, clear and toggle. Scalar logical left, logical right and arithmetic right shifts with immediate or full 32-bit register magnitudes and their `ASTAT` effects. DSP32 `DEPOSIT` and `EXTRACT` support optional sign extension and parallel memory slots. |
+| Logical arithmetic | Immediate bit test, set, clear and toggle. Scalar logical left, logical right and arithmetic right shifts with immediate or full 32-bit register magnitudes and their `ASTAT` effects. DSP32 `DEPOSIT` and `EXTRACT` support optional sign extension and parallel memory slots. `ALIGN8`, `ALIGN16` and `ALIGN24` select a byte-aligned word from two data registers and preserve `ASTAT` in scalar and parallel issue. |
 | Scalar memory | Byte, halfword and word transfers through a pointer with optional post-increment or post-decrement. Word and halfword transfers also accept pointer-register post-modifiers. Immediate pointer and frame offsets, narrow load extension, and low and high halfword stores. DAG index transfers support words and register halves, with fixed or M-register post-modification and circular buffers. Standalone addition of an M register uses the same circular addressing. |
 | Stack | `LINK`, `UNLINK`, single-register pushes, single-register pops for supported DAG and special registers including `RETI`, and pushes or pops of data and pointer ranges. |
 | DSP arithmetic | Word, halfword and packed 16-bit addition and subtraction with optional signed saturation, packed result exchange, immediate word and halfword shifts, immediate packed logical shifts, word shifts by signed register count with optional signed saturation, and immediate and register-count word rotation through `CC`. Scalar signed minimum, maximum, saturating absolute value and DSP32 negate, and PACK of selected register halves. `ONES` counts set bits and `SIGNBITS` counts redundant sign bits from a word, either halfword, or either 40-bit accumulator. Both write the destination's low half and preserve `ASTAT`. |
@@ -21,3 +21,8 @@
 The decoder consumes one supported instruction from the start of a byte span.
 The C++ tests exercise the supported forms with independently assembled
 fixtures. [Encodings](../test/isa/encodings.s) · [Startup](../test/isa/startup.s) · [Control flow](../test/isa/flow.s) · [Core events](../test/isa/events.s) · [Scalar memory](../test/isa/memory.s) · [Parallel issue](../test/isa/bundle.s)
+
+The byte-align fixtures cover all three offsets, either source as the
+destination, and a parallel load that replaces a source register after the
+DSP operation has read it. The opcode layout follows table C-20 of the
+programming reference. [Byte alignment](https://www.manualslib.com/manual/797979/Analog-Devices-Adsp-Bf53x-Blackfin.html?page=644) · [Opcode layout](https://www.manualslib.com/manual/797979/Analog-Devices-Adsp-Bf53x-Blackfin.html?page=902)

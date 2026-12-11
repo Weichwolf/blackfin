@@ -37,6 +37,9 @@ constexpr auto code = std::to_array<std::uint8_t>(
      0x00, 0x00, 0x0a, 0xce, 0x21, 0x82, 0x04, 0x91, 0x00, 0x00, 0x08, 0xcb, 0x21, 0x20, 0x04,
      0x91, 0x00, 0x00, 0x01, 0xcc, 0x0a, 0x02, 0x0a, 0x91, 0x00, 0x00});
 
+constexpr auto byte_align_packet =
+    std::to_array<std::uint8_t>({0x0d, 0xce, 0x11, 0x40, 0x02, 0x91, 0x00, 0x00});
+
 struct Access {
   bool write;
   std::uint32_t address;
@@ -189,6 +192,42 @@ bool malformed_packets() noexcept {
          reject_packet(std::as_bytes(std::span(code)).first(4), blackfin::DecodeError::truncated);
 }
 
+bool byte_alignment() {
+  const auto bytes = std::as_bytes(std::span(byte_align_packet));
+  const std::array spans{blackfin::CodeSpan{.address = entry, .bytes = bytes}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image =
+      blackfin::Core::compile({.identity = "byte-align-bundle", .variants = variants});
+  if (!image) { return false; }
+
+  auto word = std::to_array<std::byte>(
+      {std::byte{0x78}, std::byte{0x56}, std::byte{0x34}, std::byte{0x12}});
+  blackfin::Core core(blackfin::Memory::window({.first = p0, .bytes = word}));
+  auto expected = initial_registers();
+  reg(expected, Register::r1) = 0xf123ab81U;
+  reg(expected, Register::r2) = 0x40002000U;
+  reg(expected, Register::astat) = 0x0103302fU;
+  core.set_registers(expected);
+  core.install(*image, 0);
+  const auto result = core.run(2);
+
+  expected.pc += bundle_size;
+  reg(expected, Register::r0) = 0xab814000U;
+  reg(expected, Register::r2) = 0x12345678U;
+  auto invalid = byte_align_packet;
+  invalid[4] = 0x00; // The DSP and load would both write R0.
+  const auto duplicate =
+      reject_packet(std::as_bytes(std::span(invalid)), blackfin::DecodeError::invalid_encoding);
+  invalid = byte_align_packet;
+  invalid[3] = 0xc0; // Only the 8-, 16- and 24-bit forms are defined.
+  const auto reserved_mode =
+      reject_packet(std::as_bytes(std::span(invalid)), blackfin::DecodeError::invalid_encoding);
+  invalid[3] = 0x50; // Table C-20 requires bits 12 and 13 to be zero.
+  return result.execution == ExecutionState::transfer && result.progress.instructions == 1 &&
+         core.registers() == expected && duplicate && reserved_mode &&
+         reject_packet(std::as_bytes(std::span(invalid)), blackfin::DecodeError::invalid_encoding);
+}
+
 bool malformed_quad_arithmetic() noexcept {
   auto packet = code;
   const auto quad = std::as_bytes(std::span(packet)).last(bundle_size);
@@ -210,7 +249,7 @@ int main() {
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
   const auto image = blackfin::Core::compile({.identity = "bundle", .variants = variants});
   if (!image || !run_bundles(*image) || !reject_load(*image) || !malformed_packets() ||
-      !malformed_quad_arithmetic()) {
+      !malformed_quad_arithmetic() || !byte_alignment()) {
     std::cerr << "Blackfin multi-issue instruction test failed\n";
     return EXIT_FAILURE;
   }

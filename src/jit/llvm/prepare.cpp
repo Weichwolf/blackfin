@@ -1525,6 +1525,10 @@ bool Lowering::dsp_effects(const Instruction &decoded) {
   const auto &operation = decoded.operation;
   if (const auto *pack = std::get_if<PackHalves>(&operation)) {
     pack_halves(*pack);
+  } else if (const auto *align = std::get_if<ByteAlign>(&operation)) {
+    auto *const high = builder_.CreateShl(read(align->high_source), word_bits - align->shift);
+    auto *const low = builder_.CreateLShr(read(align->low_source), align->shift);
+    write(align->destination, builder_.CreateOr(high, low));
   } else if (const auto *field = std::get_if<BitField>(&operation)) {
     bit_field(*field);
   } else if (const auto *sign_bits = std::get_if<SignBits>(&operation)) {

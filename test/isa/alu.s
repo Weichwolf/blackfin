@@ -99,3 +99,8 @@
   R0 = R0 >> 3 (V);
   R0 = R0 << 15 (V);
   R0 = R0 << 0 (V);
+  R0 = ALIGN8(R1,R2);
+  R0 = ALIGN16(R1,R2);
+  R0 = ALIGN24(R1,R2);
+  R0 = ALIGN8(R0,R2);
+  R0 = ALIGN24(R1,R0);

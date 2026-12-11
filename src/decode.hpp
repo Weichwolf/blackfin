@@ -157,6 +157,14 @@ struct PackHalves {
   bool operator==(const PackHalves &) const = default;
 };
 
+struct ByteAlign {
+  Register destination;
+  Register high_source;
+  Register low_source;
+  unsigned shift;
+  bool operator==(const ByteAlign &) const = default;
+};
+
 struct BitField {
   Register destination;
   Register source;
@@ -494,6 +502,7 @@ struct Instruction {
                SignBits,
                PointerCompute,
                PackHalves,
+               ByteAlign,
                BitField,
                DagAdd,
                HalfwordArithmetic,
