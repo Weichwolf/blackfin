@@ -396,9 +396,11 @@ bool check_native_transfer_lookup() {
       blackfin::CodeSpan{.address = destination, .bytes = std::as_bytes(std::span(continuation))}};
   const std::array hidden_entry{blackfin::CodeSpan{
       .address = destination - 2, .bytes = std::as_bytes(std::span(external_event)).first<4>()}};
+  const std::array disjoint_spans{source_span.front(), destination_span.front()};
   const std::array sources{blackfin::CodeVariant{.id = 0, .spans = source_span}};
   const std::array destinations{blackfin::CodeVariant{.id = 4, .spans = destination_span},
-                                blackfin::CodeVariant{.id = 7, .spans = hidden_entry}};
+                                blackfin::CodeVariant{.id = 7, .spans = hidden_entry},
+                                blackfin::CodeVariant{.id = 8, .spans = disjoint_spans}};
   const auto first_image =
       blackfin::Core::compile({.identity = "lookup-source", .variants = sources});
   auto second_image =
@@ -430,14 +432,17 @@ bool check_native_transfer_lookup() {
     core.reset(entry);
     core.install(*first_image, 0);
   };
-  begin();
-  const auto continued = core.run_until(7, 16, lookup);
-  auto registers = core.registers();
-  if (continued.execution != ExecutionState::yielded ||
-      continued.progress != blackfin::Progress{.instructions = 3, .cycles = 7} ||
-      resolver.calls != 1 || resolver.address != destination || registers.pc != destination + 2 ||
-      reg(registers, Register::r0) != 2) {
-    return false;
+  for (const auto variant : {4U, 8U}) {
+    begin();
+    resolver.target.variant = variant;
+    const auto continued = core.run_until(7, 16, lookup);
+    auto registers = core.registers();
+    if (continued.execution != ExecutionState::yielded ||
+        continued.progress != blackfin::Progress{.instructions = 3, .cycles = 7} ||
+        resolver.calls != 1 || resolver.address != destination || registers.pc != destination + 2 ||
+        reg(registers, Register::r0) != 2) {
+      return false;
+    }
   }
   begin();
   const auto at_deadline = core.run_until(6, 16, lookup);
@@ -474,7 +479,7 @@ bool check_native_transfer_lookup() {
   for (const auto *snapshot :
        std::array<const blackfin::Snapshot *, 2>{&retained, &*resolver.snapshot}) {
     core.restore(*snapshot);
-    registers = core.registers();
+    auto registers = core.registers();
     registers.pc = destination + 2;
     core.set_registers(registers);
     const auto resumed = core.run(1);

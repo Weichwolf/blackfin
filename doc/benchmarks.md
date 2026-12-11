@@ -219,6 +219,20 @@ exceeded the 1.451 ms period in 1,314 of 1,315 post-boot steps. Cold and
 warm replays preserved all 262,796 timestamped SPORT0 words and 133,509
 stereo PCM frames.
 
+## First native entries in consumer lookups
+
+A consumer lookup can admit the first decoded entry of a variant directly.
+Other variant IDs and addresses use the existing span and instruction-start
+checks. The transfer fixture covers a first entry, a later span in another
+variant, a missing variant and an address inside an instruction.
+
+Four alternating warm SR-18 replay pairs on logical CPU 2 reduced post-boot
+host instructions from 19.091 to 18.690 billion. The complete cold and warm
+runs reproduced all 262,796 timestamped SPORT0 words and 133,509 stereo PCM
+frames. The 64-frame workload still exceeds the 1.451 ms period for at least
+1,314 of 1,315 post-boot steps in each candidate run. The full kernel check
+reproduced all six guest results and all 13,209 K6 interrupts.
+
 ```sh
 cmake --preset release
 cmake --build --preset release --target blackfin-kernels
