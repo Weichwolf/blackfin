@@ -338,17 +338,25 @@ llvm::Value *Lowering::advance_cycles(llvm::Value *elapsed) {
   auto *const cycle = builder_.CreateAdd(total, elapsed_wide);
   builder_.CreateStore(cycle, elapsed_cycles_);
 
+  auto &context = builder_.getContext();
+  auto *const update_counter = llvm::BasicBlock::Create(context, "count.cycles", function_, exit_);
+  auto *const continuation = llvm::BasicBlock::Create(context, "count.done", function_, exit_);
   auto *const config = read(Register::syscfg);
   auto *const enabled = builder_.CreateIsNotNull(builder_.CreateAnd(config, cycle_counter_enable));
-  auto *const increment = builder_.CreateSelect(enabled, elapsed, builder_.getInt32(0));
+  builder_.CreateCondBr(enabled, update_counter, continuation);
+  builder_.SetInsertPoint(update_counter);
+
   auto *const low = read(Register::cycles);
-  auto *const next_low = builder_.CreateAdd(low, increment);
+  auto *const next_low = builder_.CreateAdd(low, elapsed);
   auto *const carry = builder_.CreateICmpULT(next_low, low);
   auto *const high = builder_.CreateLoad(builder_.getInt32Ty(), cycles_high_);
   auto *const next_high =
       builder_.CreateAdd(high, builder_.CreateZExt(carry, builder_.getInt32Ty()));
   write(Register::cycles, next_low);
   builder_.CreateStore(next_high, cycles_high_);
+  builder_.CreateBr(continuation);
+
+  builder_.SetInsertPoint(continuation);
   return cycle;
 }
 
