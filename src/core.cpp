@@ -255,6 +255,14 @@ std::span<const std::byte> NativeImage::artifact() const noexcept {
   return impl_ ? std::span(impl_->artifact) : std::span<const std::byte>{};
 }
 
+bool NativeImage::accepts_entry(CodeLocation location) const noexcept {
+  if (!impl_) { return false; }
+  const auto selected = std::ranges::find(impl_->variants, location.variant, &NativeVariant::id);
+  if (selected == impl_->variants.end()) { return false; }
+  const auto *span = selected->find(location.address);
+  return span != nullptr && span->accepts_entry(location.address);
+}
+
 std::size_t NativeImage::prepared_span_size(CodeLocation location) const noexcept {
   if (!impl_) { return 0; }
   const auto selected = std::ranges::find(impl_->variants, location.variant, &NativeVariant::id);

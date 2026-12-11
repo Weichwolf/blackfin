@@ -198,6 +198,8 @@ public:
   // A default image or compilation without retain_artifact has an empty view.
   // The view stays valid for the lifetime of the shared image.
   [[nodiscard]] std::span<const std::byte> artifact() const noexcept;
+  // True for decoded instruction starts, including entries inside a prepared span.
+  [[nodiscard]] bool accepts_entry(CodeLocation location) const noexcept;
   // Returns zero when no prepared span starts at this location.
   [[nodiscard]] std::size_t prepared_span_size(CodeLocation location) const noexcept;
 

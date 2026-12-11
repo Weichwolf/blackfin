@@ -57,7 +57,14 @@ the installed spans. `Core::run_until` also accepts an absolute nominal cycle
 deadline. It yields after the entire instruction that reaches or crosses that
 cycle. A call whose deadline is already due retires zero instructions.
 An uncovered destination returns as a transfer with its next guest PC.
-Each prepared span indexes decoded instruction starts by halfword. An aligned
+Each prepared span indexes decoded instruction starts by halfword.
+`NativeImage::accepts_entry` queries this index for a variant and address,
+including instruction starts inside a span. It returns false for an empty
+image, an unknown variant, a gap or a partial instruction. Use
+`prepared_span_size` at the original span start to determine which bytes
+the consumer must keep valid when entering at an interior PC.
+
+An aligned
 PC inside an extended block that misses this index is also uncovered, so a
 consumer can prepare a block starting there. An unaligned PC inside a span
 faults before interrupt service. The other modes also require aligned PCs

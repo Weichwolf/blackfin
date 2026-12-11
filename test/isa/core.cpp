@@ -106,7 +106,16 @@ bool run_image() {
     return false;
   }
   constexpr auto second_address = entry + first.size();
-  if (image->prepared_span_size({.variant = 4, .address = entry}) != first.size() ||
+  for (const auto *candidate : {&*original, &*image}) {
+    if (!candidate->accepts_entry({.variant = 4, .address = entry + 2}) ||
+        !candidate->accepts_entry({.variant = 4, .address = second_address}) ||
+        candidate->accepts_entry({.variant = 9, .address = entry + 2}) ||
+        candidate->accepts_entry({.variant = 0, .address = entry})) {
+      return false;
+    }
+  }
+  if (blackfin::NativeImage{}.accepts_entry({.variant = 4, .address = entry}) ||
+      image->prepared_span_size({.variant = 4, .address = entry}) != first.size() ||
       image->prepared_span_size({.variant = 4, .address = second_address}) != second.size() ||
       image->prepared_span_size({.variant = 9, .address = entry}) != infinite.size() ||
       image->prepared_span_size({.variant = 4, .address = entry + 2}) != 0 ||
@@ -671,6 +680,10 @@ bool check_mixed_width_entries() {
 
   blackfin::Core core;
   core.install(*image, 0);
+  if (!image->accepts_entry({.variant = 0, .address = entry + long_start}) ||
+      !image->accepts_entry({.variant = 0, .address = entry + word_boundary + 2})) {
+    return false;
+  }
   core.reset(entry + long_start);
   if (core.run(1).execution != ExecutionState::yielded ||
       core.registers().pc != entry + word_boundary + 2 ||
@@ -679,6 +692,7 @@ bool check_mixed_width_entries() {
   }
   const std::array bad_entries{entry + word_boundary, entry + long_start + 1};
   for (const auto address : bad_entries) {
+    if (image->accepts_entry({.variant = 0, .address = address})) { return false; }
     core.reset(address);
     const auto fault = core.run(1);
     if (fault.execution != ExecutionState::fault || fault.progress.instructions != 0 ||
