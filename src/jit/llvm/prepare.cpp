@@ -20,6 +20,7 @@
 #include <llvm/ExecutionEngine/Orc/JITTargetMachineBuilder.h>
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
 #include <llvm/IR/BasicBlock.h>
+#include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/IRBuilder.h>
@@ -30,6 +31,7 @@
 #include <llvm/IR/Value.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/Alignment.h>
+#include <llvm/Support/Casting.h>
 #include <llvm/Support/Error.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/TargetSelect.h>
@@ -266,6 +268,10 @@ private:
   void setup_loop(std::uint32_t address, const LoopSetup &operation);
   llvm::Value *next_address(std::uint32_t address, std::uint32_t sequential);
   llvm::Value *branch_target(std::uint32_t address, const Branch &operation);
+  void dispatch_next(llvm::Value &next_pc,
+                     std::uint32_t sequential,
+                     llvm::ConstantInt *known_target,
+                     bool has_fallthrough);
   bool effects(std::uint32_t address, const Instruction &decoded);
   llvm::Value *runtime_call(RuntimeOperation operation,
                             llvm::Value *address = nullptr,
@@ -295,6 +301,7 @@ private:
   llvm::BasicBlock *exit_;
   llvm::BasicBlock *next_;
   llvm::SwitchInst *targets_;
+  std::vector<std::pair<llvm::SwitchInst *, llvm::ConstantInt *>> static_edges_;
 };
 
 Lowering::Lowering(llvm::Module &module) : builder_(module.getContext()) {
@@ -1538,15 +1545,23 @@ void Lowering::setup_loop(std::uint32_t address, const LoopSetup &operation) {
 }
 
 llvm::Value *Lowering::next_address(std::uint32_t address, std::uint32_t sequential) {
+  const std::array bottoms{builder_.CreateICmpEQ(read(Register::lb0), builder_.getInt32(address)),
+                           builder_.CreateICmpEQ(read(Register::lb1), builder_.getInt32(address))};
+  auto *const fallthrough = builder_.getInt32(sequential);
+  auto *const initial = builder_.GetInsertBlock();
+  auto &context = builder_.getContext();
+  auto *const retirement = llvm::BasicBlock::Create(context, "loop.retire", function_, exit_);
+  auto *const done = llvm::BasicBlock::Create(context, "loop.done", function_, exit_);
+  builder_.CreateCondBr(builder_.CreateOr(bottoms[0], bottoms[1]), retirement, done);
+  builder_.SetInsertPoint(retirement);
   llvm::Value *repeats = builder_.getFalse();
-  llvm::Value *next = builder_.getInt32(sequential);
+  llvm::Value *next = fallthrough;
   // Loop 1 has priority. If it completes on this instruction, loop 0 can
   // also decrement and redirect control when both loops share a bottom.
   for (const unsigned index : {1U, 0U}) {
     auto *counter = location(loop_register(Register::lc0, index));
     auto *count = builder_.CreateLoad(builder_.getInt32Ty(), counter);
-    auto *bottom = read(loop_register(Register::lb0, index));
-    auto *at_bottom = builder_.CreateICmpEQ(bottom, builder_.getInt32(address));
+    auto *at_bottom = bottoms[index];
     auto *enabled = builder_.CreateAnd(at_bottom, builder_.CreateNot(repeats));
     auto *active = builder_.CreateAnd(enabled, builder_.CreateICmpNE(count, builder_.getInt32(0)));
     auto *decremented =
@@ -1555,7 +1570,12 @@ llvm::Value *Lowering::next_address(std::uint32_t address, std::uint32_t sequent
     repeats = builder_.CreateAnd(active, builder_.CreateICmpNE(decremented, builder_.getInt32(0)));
     next = builder_.CreateSelect(repeats, read(loop_register(Register::lt0, index)), next);
   }
-  return next;
+  builder_.CreateBr(done);
+  builder_.SetInsertPoint(done);
+  auto *const result = builder_.CreatePHI(builder_.getInt32Ty(), 2);
+  result->addIncoming(fallthrough, initial);
+  result->addIncoming(next, retirement);
+  return result;
 }
 
 llvm::Value *Lowering::branch_target(std::uint32_t address, const Branch &operation) {
@@ -1780,6 +1800,7 @@ void Lowering::instruction(std::uint32_t address,
     builder_.CreateStore(fallthrough, location(Register::rets));
   }
   auto *next_pc = target == nullptr ? fallthrough : target;
+  auto *direct = llvm::dyn_cast_or_null<llvm::ConstantInt>(target);
   llvm::Value *elapsed = builder_.getInt32(nominal_cycles(decoded));
   if (conditional != nullptr) {
     auto *const cc =
@@ -1787,6 +1808,7 @@ void Lowering::instruction(std::uint32_t address,
     auto *const taken = conditional->when_set ? cc : builder_.CreateNot(cc);
     auto *const destination =
         builder_.getInt32(address + static_cast<std::uint32_t>(conditional->displacement));
+    direct = destination;
     next_pc = builder_.CreateSelect(taken, destination, fallthrough);
     constexpr auto mispredicted_cycles = 9U;
     const auto taken_cycles = conditional->predict_taken ? 5U : mispredicted_cycles;
@@ -1804,12 +1826,25 @@ void Lowering::instruction(std::uint32_t address,
   next_pc = poll_events(*cycle, next_pc, check_interrupts);
   fail_if(builder_.CreateICmpUGE(builder_.CreateSub(cycle, entry_cycles_), cycle_budget_),
           Stop::yielded);
-  if (target != nullptr) {
+  dispatch_next(*next_pc, sequential, direct, target == nullptr);
+}
+
+void Lowering::dispatch_next(llvm::Value &next_pc,
+                             std::uint32_t sequential,
+                             llvm::ConstantInt *known_target,
+                             bool has_fallthrough) {
+  if (known_target != nullptr && (!has_fallthrough || known_target->getZExtValue() != sequential)) {
+    auto *const dispatch = builder_.CreateSwitch(&next_pc, resume_, has_fallthrough ? 2 : 1);
+    if (has_fallthrough) { dispatch->addCase(builder_.getInt32(sequential), next_); }
+    static_edges_.emplace_back(dispatch, known_target);
+    return;
+  }
+  if (!has_fallthrough) {
     builder_.CreateBr(resume_);
     return;
   }
   builder_.CreateCondBr(
-      builder_.CreateICmpEQ(next_pc, builder_.getInt32(sequential)), next_, resume_);
+      builder_.CreateICmpEQ(&next_pc, builder_.getInt32(sequential)), next_, resume_);
 }
 
 std::uint32_t Lowering::register_run(std::uint32_t address, std::span<const Instruction> decoded) {
@@ -1884,6 +1919,11 @@ void Lowering::instructions(std::uint32_t address, std::span<const Instruction> 
 }
 
 void Lowering::finish() {
+  for (const auto &[dispatch, address] : static_edges_) {
+    const auto target = targets_->findCaseValue(address);
+    dispatch->addCase(address,
+                      target == targets_->case_default() ? exit_ : target->getCaseSuccessor());
+  }
   builder_.SetInsertPoint(next_);
   builder_.CreateBr(exit_);
 }

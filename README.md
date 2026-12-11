@@ -15,7 +15,8 @@ ctest --preset strict
 ```
 
 Run the [six BF531 benchmark kernels](test/bench/README.md) to compare warmed
-native throughput, preparation time and complete checked output.
+native throughput, preparation time and complete checked output. The
+[benchmark baseline](doc/benchmarks.md) records the measurements and host setup.
 
 The library target is `blackfin::core` in a source checkout or after installation
 with CMake. Its public headers are `blackfin/core.hpp` and `blackfin/memory.hpp`.

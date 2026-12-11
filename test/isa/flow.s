@@ -22,3 +22,15 @@ flow_fixture:
   LSETUP (.Lsingle, .Lsingle) LC0;
 .Lsingle:
   [P0++] = R0;
+
+.section .linked,"ax"
+  R0 = 1;
+  CC = R0 == 1;
+  IF CC JUMP .Lmiddle (BP);
+  R1 = 1;
+  R2 = 2;
+.Lmiddle:
+  R3 = 3;
+  R4 = 4;
+  R5 = 5;
+  IDLE;
