@@ -44,7 +44,8 @@ inside a span to match its instruction start index.
 Native code checks the timer deadline at instruction retirement. Instructions
 that can affect interrupt delivery also check the latched bits after their
 effects, including interrupts raised by a synchronous I/O callback. The host
-services events when the timer is due or a latched interrupt needs checking.
+checks the timer deadline and latched interrupts on entry to prepared code
+and before handing an uncovered destination back to the consumer.
 Progress counts retired instructions and nominal core cycles.
 A synchronous callback can
 request a yield after the current instruction. `IDLE` returns a waiting state
