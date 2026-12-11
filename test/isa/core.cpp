@@ -527,6 +527,69 @@ bool check_fixed_write_notification() {
          observer.writes == 1 && std::ranges::equal(backing.subspan(4), expected);
 }
 
+bool check_mapped_write_range() {
+  const std::array spans{
+      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(first)).subspan(2)}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image =
+      blackfin::Core::compile({.identity = "mapped-write-range", .variants = variants});
+  if (!image) { return false; }
+
+  struct Notification {
+    std::uint32_t address{};
+    unsigned count{};
+  } notification;
+
+  blackfin::MappedWriteRange watched;
+  const blackfin::Io io{.owner = &notification,
+                        .on_mapped_write =
+                            [](void *owner, std::uint32_t address, blackfin::MemoryWidth) noexcept {
+                              auto &received = *static_cast<Notification *>(owner);
+                              received.address = address;
+                              ++received.count;
+                            },
+                        .mapped_write_range = &watched};
+  std::array<std::byte, 8> backing{};
+  const std::array regions{blackfin::Ram{.first = ram_address, .bytes = backing}};
+  constexpr auto stored = std::byte{0x17};
+  constexpr auto word = 0x17171717U;
+
+  struct Case {
+    blackfin::MappedWriteRange range;
+    std::uint32_t notified_address{};
+  };
+
+  constexpr std::array cases{Case{.range = {.first = ram_address + 3, .end = ram_address + 4},
+                                  .notified_address = ram_address},
+                             Case{.range = {.first = ram_address + 4, .end = ram_address + 6},
+                                  .notified_address = ram_address + 4},
+                             Case{.range = {.first = ram_address + 5, .end = ram_address + 5}},
+                             Case{.range = {.first = ram_address + 8, .end = ram_address + 12}}};
+  for (const auto memory :
+       {blackfin::Memory::mapped(regions), blackfin::Memory::fixed_mapped(regions)}) {
+    blackfin::Core core(memory, &io);
+    core.install(*image, 0);
+    for (const auto &test : cases) {
+      watched = test.range;
+      notification = {};
+      backing.fill(std::byte{0});
+      core.reset(entry);
+      auto registers = core.registers();
+      reg(registers, Register::p0) = ram_address;
+      reg(registers, Register::r0) = word;
+      core.set_registers(registers);
+      const auto result = core.run(3);
+      const auto count = test.notified_address == 0 ? 0U : 1U;
+      if (result.execution != ExecutionState::transfer || result.progress.instructions != 2 ||
+          notification.count != count || notification.address != test.notified_address ||
+          !std::ranges::all_of(backing, [](std::byte value) { return value == stored; })) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 bool check_mixed_width_entries() {
   constexpr auto word_boundary = 128U;
   constexpr auto long_start = word_boundary - 2;
@@ -677,8 +740,9 @@ int main() try {
   if (!run_images_after_compile_threads_exit() || !run_image() || !reject_invalid_memory() ||
       !check_memory_fault_and_rebind() || !check_fixed_reads_and_mapped_relocation() ||
       !check_guarded_read_prefix() || !check_native_transfer_lookup() ||
-      !check_fixed_write_notification() || !check_mixed_width_entries() ||
-      !check_external_interrupt_before_resuming() || !check_interrupt_latched_by_read()) {
+      !check_fixed_write_notification() || !check_mapped_write_range() ||
+      !check_mixed_width_entries() || !check_external_interrupt_before_resuming() ||
+      !check_interrupt_latched_by_read()) {
     std::cerr << "Blackfin public Core or Memory contract failed\n";
     return EXIT_FAILURE;
   }
