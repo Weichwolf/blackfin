@@ -117,7 +117,7 @@ FaultReason fault_reason(Stop stop) noexcept {
 }
 
 bool redirect_uncovered_entry(State &state) noexcept {
-  if (state.events.latched != 0 || state.progress.cycles >= state.timer.deadline) {
+  if (interrupt_service_due(state)) {
     const auto address = state.registers.pc;
     const auto pending = service_interrupts(state);
     if (pending != Stop::completed) {

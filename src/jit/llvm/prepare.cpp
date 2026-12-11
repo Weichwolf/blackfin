@@ -1850,8 +1850,10 @@ Stop PreparedBlock::run_from(State &state,
                              std::uint64_t cycle_budget) const noexcept {
   const auto address = state.registers.pc;
   if (!implementation_->is_instruction_start(address)) { return Stop::wrong_entry; }
-  const auto pending = service_interrupts(state);
-  if (pending != Stop::completed || state.registers.pc != address) { return pending; }
+  if (interrupt_service_due(state)) {
+    const auto pending = service_interrupts(state);
+    if (pending != Stop::completed || state.registers.pc != address) { return pending; }
+  }
   Runtime runtime{.state = state, .bus = bus};
   const auto stop = static_cast<Stop>(implementation_->entry(state.registers.values.data(),
                                                              &state,

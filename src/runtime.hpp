@@ -64,6 +64,10 @@ struct Runtime {
                                 std::uint32_t value) noexcept;
 };
 
+[[nodiscard]] inline bool interrupt_service_due(const State &state) noexcept {
+  return state.events.latched != 0 || state.progress.cycles >= state.timer.deadline;
+}
+
 Stop service_interrupts(State &state) noexcept;
 
 }
