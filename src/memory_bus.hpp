@@ -24,7 +24,7 @@ private:
   access(BusOperation operation, std::uint32_t address, std::uint32_t value) const noexcept;
 
   Memory memory_;
-  RamReadWindow read_window_;
+  RamReadWindows read_windows_;
   const Io *io_;
 };
 

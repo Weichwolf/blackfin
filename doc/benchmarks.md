@@ -1,11 +1,11 @@
 # BF531 benchmark baseline
 
 Measured on 2026-12-11 on Linux x86-64 with an Intel Core i5-1135G7 and
-Clang/LLVM 19.1.7. The Release executable ran on logical CPU 0. The timing and
-user-mode hardware counters cover three warm executions, with the median
-reported. Preparation, memory initialization and output verification take
-place outside the timed interval. The ratio to C++ divides native execution
-time by the time of the separately compiled Clang O3 reference. The
+Clang/LLVM 19.1.7 at revision `9ea1b7a`. The Release executable ran on logical
+CPU 0. The timing and user-mode hardware counters cover three warm executions,
+with the median reported. Preparation, memory initialization and output
+verification take place outside the timed interval. The ratio to C++ divides
+native execution time by the time of the separately compiled Clang O3 reference. The
 [workload definitions](../test/bench/README.md) describe the output checks.
 
 | Kernel | Guest instructions | Host instructions / guest | Host cycles / guest | Guest M instructions/s | Native / Clang O3 time | Preparation ms | Artifact reload ms | Native bytes |

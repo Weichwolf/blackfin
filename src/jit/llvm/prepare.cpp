@@ -295,7 +295,7 @@ private:
   llvm::Value *timer_deadline_;
   llvm::Value *latched_interrupts_;
   llvm::Value *cycle_budget_;
-  llvm::Value *read_window_;
+  llvm::Value *read_windows_;
   llvm::Value *entry_cycles_;
   llvm::BasicBlock *resume_;
   llvm::BasicBlock *exit_;
@@ -322,7 +322,7 @@ Lowering::Lowering(llvm::Module &module) : builder_(module.getContext()) {
   remaining_ = function_->getArg(4);
   yield_ = function_->getArg(5);
   cycle_budget_ = function_->getArg(6);
-  read_window_ = function_->getArg(7);
+  read_windows_ = function_->getArg(7);
   const auto new_block = [&module, this](const char *name) {
     return llvm::BasicBlock::Create(module.getContext(), name, function_);
   };
@@ -1347,39 +1347,42 @@ llvm::Value *Lowering::load_memory(llvm::Value *address, MemoryWidth width) {
   }
   auto *const word = builder_.getInt32Ty();
   auto *const wide = builder_.getInt64Ty();
-  const auto member = [this](std::size_t offset) {
-    return builder_.CreateInBoundsGEP(
-        builder_.getInt8Ty(), read_window_, builder_.getInt64(offset));
-  };
-  auto *const first = builder_.CreateLoad(wide, member(offsetof(RamReadWindow, first)));
-  auto *const last = builder_.CreateLoad(wide, member(offsetof(RamReadWindow, last)));
   auto *const start = builder_.CreateZExt(address, wide);
   const auto size = static_cast<std::uint32_t>(width);
   auto *const end = builder_.CreateAdd(start, builder_.getInt64(size));
-  auto *const inside =
-      builder_.CreateAnd(builder_.CreateICmpUGE(start, first), builder_.CreateICmpULE(end, last));
   auto &context = builder_.getContext();
-  auto *const direct = llvm::BasicBlock::Create(context, "ram.read", function_);
-  auto *const fallback = llvm::BasicBlock::Create(context, "bus.read", function_);
   auto *const done = llvm::BasicBlock::Create(context, "read.done", function_);
-  builder_.CreateCondBr(inside, direct, fallback);
-  builder_.SetInsertPoint(direct);
-  auto *const base =
-      builder_.CreateLoad(builder_.getPtrTy(), member(offsetof(RamReadWindow, bytes)));
-  auto *const position =
-      builder_.CreateGEP(builder_.getInt8Ty(), base, builder_.CreateSub(start, first));
-  auto *const loaded =
-      builder_.CreateAlignedLoad(builder_.getIntNTy(size * 8), position, llvm::Align(1));
-  auto *const mapped = builder_.CreateZExtOrTrunc(loaded, word);
-  builder_.CreateBr(done);
-  builder_.SetInsertPoint(fallback);
+  llvm::IRBuilder<> join(done);
+  constexpr auto window_count = RamReadWindows{}.size();
+  auto *const result = join.CreatePHI(word, window_count + 1);
+  for (std::size_t index = 0; index < window_count; ++index) {
+    const auto window_offset = sizeof(RamReadWindow) * index;
+    const auto member = [this, window_offset](std::size_t offset) {
+      return builder_.CreateInBoundsGEP(
+          builder_.getInt8Ty(), read_windows_, builder_.getInt64(window_offset + offset));
+    };
+    auto *const first = builder_.CreateLoad(wide, member(offsetof(RamReadWindow, first)));
+    auto *const last = builder_.CreateLoad(wide, member(offsetof(RamReadWindow, last)));
+    auto *const inside =
+        builder_.CreateAnd(builder_.CreateICmpUGE(start, first), builder_.CreateICmpULE(end, last));
+    auto *const direct = llvm::BasicBlock::Create(context, "ram.read", function_);
+    auto *const next = llvm::BasicBlock::Create(context, "ram.check", function_);
+    builder_.CreateCondBr(inside, direct, next);
+    builder_.SetInsertPoint(direct);
+    auto *const base =
+        builder_.CreateLoad(builder_.getPtrTy(), member(offsetof(RamReadWindow, bytes)));
+    auto *const position =
+        builder_.CreateGEP(builder_.getInt8Ty(), base, builder_.CreateSub(start, first));
+    auto *const loaded =
+        builder_.CreateAlignedLoad(builder_.getIntNTy(size * 8), position, llvm::Align(1));
+    result->addIncoming(builder_.CreateZExtOrTrunc(loaded, word), direct);
+    builder_.CreateBr(done);
+    builder_.SetInsertPoint(next);
+  }
   auto *const value = runtime_call(operation, address);
-  auto *const external = builder_.GetInsertBlock();
+  result->addIncoming(value, builder_.GetInsertBlock());
   builder_.CreateBr(done);
   builder_.SetInsertPoint(done);
-  auto *const result = builder_.CreatePHI(word, 2);
-  result->addIncoming(mapped, direct);
-  result->addIncoming(value, external);
   return result;
 }
 
@@ -2127,16 +2130,16 @@ Stop PreparedBlock::run_from(State &state,
     if (pending != Stop::completed || state.registers.pc != address) { return pending; }
   }
   Runtime runtime{.state = state, .bus = bus};
-  static constexpr RamReadWindow empty_window;
-  const auto stop = static_cast<Stop>(
-      implementation_->entry(state.registers.values.data(),
-                             &state,
-                             &runtime,
-                             &Runtime::dispatch,
-                             &remaining,
-                             &yield,
-                             cycle_budget,
-                             bus.read_window == nullptr ? &empty_window : bus.read_window));
+  static constexpr RamReadWindows empty_windows{};
+  const auto &views = bus.read_windows == nullptr ? empty_windows : *bus.read_windows;
+  const auto stop = static_cast<Stop>(implementation_->entry(state.registers.values.data(),
+                                                             &state,
+                                                             &runtime,
+                                                             &Runtime::dispatch,
+                                                             &remaining,
+                                                             &yield,
+                                                             cycle_budget,
+                                                             views.data()));
   if (stop == Stop::idle && state.progress.cycles >= state.timer.deadline) {
     const auto continuation = state.registers.pc;
     const auto active = state.events.active;
