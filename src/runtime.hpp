@@ -20,8 +20,8 @@ enum class BusOperation : std::uint8_t {
 
 struct RamWindow {
   std::byte *bytes{};
-  std::uint64_t first{};
-  std::uint64_t last{};
+  std::uint32_t first{};
+  std::array<std::uint32_t, 3> end_offsets{};
 };
 
 using RamWindows = std::array<RamWindow, 3>;

@@ -39,6 +39,25 @@ mean of the two runs' median host-instruction counts per guest instruction.
 The full reference check passed all six workloads, including the
 instruction and cycle totals and the 13,209 interrupt deliveries in K6.
 
+## Native RAM bounds
+
+Two alternating Release pairs pinned to logical CPU 0 produced the same
+host instruction counts per guest instruction in each kernel.
+
+| Kernel | Address and end checks | Width-specific offset bound |
+| --- | ---: | ---: |
+| K1 FIR | 59.568 | 58.316 |
+| K2 biquads | 24.488 | 24.280 |
+| K3 FFT | 29.085 | 28.738 |
+| K4 indirect control | 22.000 | 21.885 |
+| K5 checked copy | 63.658 | 61.992 |
+| K6 FIR with deadlines and interrupts | 60.824 | 59.572 |
+
+The full reference check preserved each kernel's outputs, guest instruction
+and cycle totals, and all 13,209 interrupt deliveries in K6. In separate
+pinned K1 pairs, elapsed execution rose from 312.0 and 309.4 ms to 320.1 and
+321.2 ms. The firmware replay has its own timing measurements.
+
 ```sh
 cmake --preset release
 cmake --build --preset release --target blackfin-kernels

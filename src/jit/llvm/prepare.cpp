@@ -1352,9 +1352,9 @@ llvm::Value *Lowering::ram_position(llvm::Value *windows,
                                     llvm::Value *address,
                                     llvm::BasicBlock &hit) {
   auto &context = builder_.getContext();
-  auto *const bounds = builder_.getInt64Ty();
-  auto *const start = builder_.CreateZExt(address, bounds);
-  auto *const end = builder_.CreateAdd(start, builder_.getInt64(size));
+  auto *const bounds = builder_.getInt32Ty();
+  const auto limit_offset = offsetof(RamWindow, end_offsets) +
+                            (sizeof(std::uint32_t) * static_cast<unsigned>(std::countr_zero(size)));
   auto *const pointer = builder_.getPtrTy();
   llvm::IRBuilder<> join(&hit);
   constexpr auto window_count = RamWindows{}.size();
@@ -1366,16 +1366,17 @@ llvm::Value *Lowering::ram_position(llvm::Value *windows,
           builder_.getInt8Ty(), windows, builder_.getInt64(window_offset + offset));
     };
     auto *const first = builder_.CreateLoad(bounds, member(offsetof(RamWindow, first)));
-    auto *const last = builder_.CreateLoad(bounds, member(offsetof(RamWindow, last)));
-    auto *const inside =
-        builder_.CreateAnd(builder_.CreateICmpUGE(start, first), builder_.CreateICmpULE(end, last));
+    auto *const limit = builder_.CreateLoad(bounds, member(limit_offset));
+    // A wrapped offset is at least the largest possible window at this base.
+    auto *const offset = builder_.CreateSub(address, first);
+    auto *const inside = builder_.CreateICmpULT(offset, limit);
     auto *const matched = llvm::BasicBlock::Create(context, "ram.address", function_);
     auto *const next = llvm::BasicBlock::Create(context, "ram.check", function_);
     builder_.CreateCondBr(inside, matched, next);
     builder_.SetInsertPoint(matched);
     auto *const base = builder_.CreateLoad(pointer, member(offsetof(RamWindow, bytes)));
-    auto *const position =
-        builder_.CreateGEP(builder_.getInt8Ty(), base, builder_.CreateSub(start, first));
+    auto *const position = builder_.CreateGEP(
+        builder_.getInt8Ty(), base, builder_.CreateZExt(offset, builder_.getInt64Ty()));
     selected->addIncoming(position, matched);
     builder_.CreateBr(&hit);
     builder_.SetInsertPoint(next);
@@ -1974,10 +1975,10 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
   if (std::ranges::any_of(decoded, [](const Instruction &op) {
         return std::holds_alternative<Load>(op.operation);
       })) {
-    auto *const last = builder_.CreateInBoundsGEP(
-        builder_.getInt8Ty(), read_windows_, builder_.getInt64(offsetof(RamWindow, last)));
+    auto *const end_offset = builder_.CreateInBoundsGEP(
+        builder_.getInt8Ty(), read_windows_, builder_.getInt64(offsetof(RamWindow, end_offsets)));
     safe = builder_.CreateAnd(
-        safe, builder_.CreateIsNotNull(builder_.CreateLoad(builder_.getInt64Ty(), last)));
+        safe, builder_.CreateIsNotNull(builder_.CreateLoad(builder_.getInt32Ty(), end_offset)));
   }
   for (const unsigned index : {0U, 1U}) {
     auto *const relative_bottom =

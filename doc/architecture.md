@@ -120,6 +120,9 @@ select readable and writable regions separately. A single borrowed window or
 `Memory::fixed_mapped` supplies stable mapping geometry. The runtime handles
 device accesses, later windows and partial overlaps. For stable mappings a
 transfer wholly outside the mapped address bounds goes straight to `Io`.
+Each native view records an exclusive offset bound for each access width.
+One unsigned comparison checks the offset from the start of the view. A
+bound of zero rejects a width that cannot fit in that view.
 The direct views end below the core MMR range, where the timer and event registers have priority
 over RAM. A native store commits the bytes before notifying the owner, who
 can request a yield at retirement. Rebinding Memory updates the views used
