@@ -103,14 +103,16 @@ after the bytes of a mapped RAM store are committed. A consumer can request
 a yield there to revalidate a prepared instruction span that overlaps the
 store.
 
-The core can lower a load to a native memory instruction when its complete
-width fits in one of the first three eligible RAM views. A single borrowed
-window or `Memory::fixed_mapped` supplies stable mapping geometry. The
-runtime handles device accesses, later windows and partial overlaps. The
-direct views end below the core MMR range, where the timer and event registers
-have priority over RAM. Rebinding Memory updates the views used by existing
-native code. Arithmetic, alignment, event polling and bus faults use the same
-ISA rules across both paths.
+The core can lower a load or store to a native memory instruction when its
+complete width fits in one of the first three eligible RAM views. The views
+select readable and writable regions separately. A single borrowed window or
+`Memory::fixed_mapped` supplies stable mapping geometry. The runtime handles
+device accesses, later windows and partial overlaps. The direct views end
+below the core MMR range, where the timer and event registers have priority
+over RAM. A native store commits the bytes before notifying the owner, who
+can request a yield at retirement. Rebinding Memory updates the views used
+by existing native code. Alignment, event polling and bus faults use the
+same ISA rules across both paths.
 
 A supported 8-byte parallel bundle uses the register values from its entry.
 Memory callbacks run in slot order. The core commits the bundle's register

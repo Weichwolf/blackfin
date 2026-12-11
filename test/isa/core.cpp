@@ -278,6 +278,69 @@ bool check_fixed_reads_and_mapped_relocation() {
          fault.fault == blackfin::Fault{.reason = blackfin::FaultReason::memory, .address = entry};
 }
 
+bool check_fixed_write_notification() {
+  const std::array spans{
+      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(first)).subspan(2)}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image = blackfin::Core::compile({.identity = "fixed-stores", .variants = variants});
+  if (!image) { return false; }
+
+  struct Observer {
+    blackfin::Core *core{};
+    alignas(std::uint32_t) std::array<std::byte, 9> backing{};
+    std::array<std::byte, 4> stored{};
+    std::uint32_t address{};
+    blackfin::MemoryWidth width{};
+    unsigned writes{};
+  } observer;
+
+  const blackfin::Io io{
+      .owner = &observer,
+      .on_mapped_write =
+          [](void *owner, std::uint32_t address, blackfin::MemoryWidth width) noexcept {
+            auto &state = *static_cast<Observer *>(owner);
+            std::ranges::copy(std::span(state.backing).subspan(1, 4), state.stored.begin());
+            state.address = address;
+            state.width = width;
+            ++state.writes;
+            state.core->request_yield();
+          }};
+  constexpr auto first_window = ram_address;
+  constexpr auto second_window = ram_address + 0x40;
+  constexpr auto last_window = ram_address + 0x80;
+  const auto backing = std::span(observer.backing).subspan(1);
+  const std::array regions{blackfin::Ram{.first = first_window, .bytes = backing},
+                           blackfin::Ram{.first = second_window, .bytes = backing},
+                           blackfin::Ram{.first = last_window, .bytes = backing}};
+  blackfin::Core core(blackfin::Memory::fixed_mapped(regions), &io);
+  observer.core = &core;
+  core.reset(entry);
+  auto registers = core.registers();
+  constexpr auto word = 0x78563412U;
+  reg(registers, Register::p0) = last_window;
+  reg(registers, Register::r0) = word;
+  core.set_registers(registers);
+  core.install(*image, 0);
+  const auto result = core.run(2);
+  constexpr std::array expected{std::byte{0x12}, std::byte{0x34}, std::byte{0x56}, std::byte{0x78}};
+  registers = core.registers();
+  if (result.execution != ExecutionState::yielded || result.progress.instructions != 1 ||
+      registers.pc != entry + 2 || reg(registers, Register::p0) != last_window + 4 ||
+      observer.writes != 1 || observer.address != last_window ||
+      observer.width != blackfin::MemoryWidth::word || observer.stored != expected ||
+      backing[4] != std::byte{0}) {
+    return false;
+  }
+  auto restricted = regions;
+  restricted.back().writable = false;
+  core.set_memory(blackfin::Memory::fixed_mapped(restricted));
+  const auto fault = core.run(2);
+  return fault.execution == ExecutionState::fault && fault.progress.instructions == 0 &&
+         fault.fault ==
+             blackfin::Fault{.reason = blackfin::FaultReason::memory, .address = entry + 2} &&
+         observer.writes == 1 && backing[4] == std::byte{0};
+}
+
 bool check_mixed_width_entries() {
   constexpr auto word_boundary = 128U;
   constexpr auto long_start = word_boundary - 2;
@@ -427,8 +490,8 @@ bool check_interrupt_latched_by_read() {
 int main() try {
   if (!run_images_after_compile_threads_exit() || !run_image() || !reject_invalid_memory() ||
       !check_memory_fault_and_rebind() || !check_fixed_reads_and_mapped_relocation() ||
-      !check_mixed_width_entries() || !check_external_interrupt_before_resuming() ||
-      !check_interrupt_latched_by_read()) {
+      !check_fixed_write_notification() || !check_mixed_width_entries() ||
+      !check_external_interrupt_before_resuming() || !check_interrupt_latched_by_read()) {
     std::cerr << "Blackfin public Core or Memory contract failed\n";
     return EXIT_FAILURE;
   }
