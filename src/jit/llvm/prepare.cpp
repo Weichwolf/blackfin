@@ -46,6 +46,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -240,7 +241,7 @@ private:
   void latch_cycle_high(Register source);
   llvm::Value *advance_cycles(llvm::Value *elapsed);
   void
-  retire_run(llvm::Value *next_pc, llvm::Value *remaining, std::size_t count, llvm::Value *elapsed);
+  retire_run(llvm::Value &next_pc, llvm::Value *remaining, std::size_t count, llvm::Value *elapsed);
   llvm::Value *poll_events(llvm::Value &cycle, llvm::Value *next_pc, bool check_interrupts);
   bool memory_slot(const MemorySlot &slot, llvm::BasicBlock *retry, std::uint32_t prefix_cycles);
   bool parallel(std::uint32_t address,
@@ -348,6 +349,7 @@ private:
   void stack_registers(const StackRegisters &operation);
   void stack_frame(const StackFrame &operation);
   void interrupt_control(const InterruptControl &operation);
+  llvm::ConstantInt *loop_target(std::uint32_t address);
   void setup_loop(std::uint32_t address, const LoopSetup &operation);
   llvm::Value *next_address(std::uint32_t address, std::uint32_t sequential);
   llvm::Value *branch_target(std::uint32_t address, const Branch &operation);
@@ -394,6 +396,7 @@ private:
   llvm::BasicBlock *exit_;
   llvm::BasicBlock *next_;
   llvm::SwitchInst *targets_;
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> loop_edges_;
   std::vector<std::pair<llvm::SwitchInst *, llvm::ConstantInt *>> static_edges_;
 };
 
@@ -513,13 +516,13 @@ llvm::Value *Lowering::advance_cycles(llvm::Value *elapsed) {
   return cycle;
 }
 
-void Lowering::retire_run(llvm::Value *next_pc,
+void Lowering::retire_run(llvm::Value &next_pc,
                           llvm::Value *remaining,
                           std::size_t count,
                           llvm::Value *elapsed) {
   if (count == 0) { return; }
   advance_cycles(elapsed);
-  builder_.CreateStore(next_pc, pc_);
+  builder_.CreateStore(&next_pc, pc_);
   builder_.CreateStore(builder_.CreateSub(remaining, builder_.getInt64(count)), remaining_);
 }
 
@@ -1443,7 +1446,9 @@ void Lowering::shift(const DspWordShift &operation) {
 void Lowering::probable_branch(llvm::Value *condition,
                                llvm::BasicBlock *likely,
                                llvm::BasicBlock *unlikely) {
-  auto weights = llvm::MDBuilder(builder_.getContext()).createBranchWeights(100, 1);
+  constexpr unsigned likely_weight = 100;
+  auto *const weights =
+      llvm::MDBuilder(builder_.getContext()).createBranchWeights(likely_weight, 1);
   builder_.CreateCondBr(condition, likely, unlikely, weights);
 }
 
@@ -1752,8 +1757,10 @@ llvm::Value *Lowering::load_at(llvm::Value *address,
 
 llvm::Value *Lowering::modified_index(Register reg, llvm::Value *position, llvm::Value *delta) {
   const auto index = static_cast<unsigned>(reg) - static_cast<unsigned>(Register::i0);
-  auto *const base = read(static_cast<Register>(static_cast<unsigned>(Register::b0) + index));
-  auto *const length = read(static_cast<Register>(static_cast<unsigned>(Register::l0) + index));
+  constexpr std::array bases{Register::b0, Register::b1, Register::b2, Register::b3};
+  constexpr std::array lengths{Register::l0, Register::l1, Register::l2, Register::l3};
+  auto *const base = read(bases[index]);
+  auto *const length = read(lengths[index]);
   auto *const wide_type = builder_.getInt64Ty();
   auto *const wide_next = builder_.CreateAdd(builder_.CreateZExt(position, wide_type),
                                              builder_.CreateZExt(delta, wide_type));
@@ -1889,6 +1896,14 @@ void Lowering::interrupt_control(const InterruptControl &operation) {
       break;
     case InterruptOperation::raise: runtime_call(RuntimeOperation::raise_interrupt, operand); break;
   }
+}
+
+llvm::ConstantInt *Lowering::loop_target(std::uint32_t address) {
+  // The runtime loop registers still decide which PC wins on a shared bottom.
+  for (const auto &[bottom, top] : loop_edges_) {
+    if (bottom == address) { return builder_.getInt32(top); }
+  }
+  return nullptr;
 }
 
 void Lowering::setup_loop(std::uint32_t address, const LoopSetup &operation) {
@@ -2312,7 +2327,7 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
       builder_.SetInsertPoint(retry);
       // The guard covered the whole run. Publish only the completed prefix
       // before the scalar access observes the PC and cycles or raises a fault.
-      retire_run(builder_.getInt32(current), remaining, index, builder_.getInt32(retired_cycles));
+      retire_run(*builder_.getInt32(current), remaining, index, builder_.getInt32(retired_cycles));
       builder_.CreateBr(scalar_entries[index]);
       builder_.SetInsertPoint(fast);
       if (op.memory_slots) {
@@ -2342,7 +2357,8 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
     elapsed_cycles =
         builder_.CreateAdd(elapsed_cycles, builder_.getInt32(nominal_cycles(decoded.back())));
   }
-  retire_run(next_pc, remaining, decoded.size(), elapsed_cycles);
+  retire_run(*next_pc, remaining, decoded.size(), elapsed_cycles);
+  if (target == nullptr && retires_loop_at_end) { target = loop_target(last_address); }
   if (target != nullptr || retires_loop_at_end) {
     dispatch_next(*next_pc, pc, target, direct == nullptr);
   } else {
@@ -2353,6 +2369,20 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
 
 void Lowering::instructions(std::uint32_t address, std::span<const Instruction> decoded) {
   constexpr std::size_t minimum_run = 3;
+  // Interior entries resume in the scalar path. Give loop back edges their own guard.
+  std::unordered_set<std::uint32_t> loop_heads;
+  auto pc = address;
+  for (const auto &op : decoded) {
+    if (const auto *loop = std::get_if<LoopSetup>(&op.operation)) {
+      loop_heads.insert(pc + loop->top_offset);
+      loop_edges_.emplace_back(pc + loop->bottom_offset, pc + loop->top_offset);
+    } else if (const auto *branch = std::get_if<ConditionalBranch>(&op.operation)) {
+      if (branch->displacement < 0) {
+        loop_heads.insert(pc + static_cast<std::uint32_t>(branch->displacement));
+      }
+    }
+    pc += static_cast<std::uint32_t>(op.size_bytes);
+  }
   // Longer guards amortize retirement in blocks with repeated DSP products.
   const auto products = std::ranges::count_if(decoded, [](const Instruction &op) {
     return !op.memory_slots && (std::holds_alternative<DspMac>(op.operation) ||
@@ -2364,6 +2394,11 @@ void Lowering::instructions(std::uint32_t address, std::span<const Instruction> 
     const auto boundary = std::ranges::find_if_not(prefix, can_group);
     auto count = static_cast<std::size_t>(boundary - prefix.begin());
     if (boundary != prefix.end() && can_end_group(*boundary)) { ++count; }
+    pc = address;
+    for (std::size_t i = 1; i < count; ++i) {
+      pc += static_cast<std::uint32_t>(decoded[i - 1].size_bytes);
+      if (loop_heads.contains(pc)) { count = i; }
+    }
     if (count >= minimum_run) {
       address = guarded_run(address, decoded.first(count));
       decoded = decoded.subspan(count);

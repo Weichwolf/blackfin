@@ -95,3 +95,11 @@
   R1 = PACK(R0.L, R0.L);
   R2 = R1 +|+ R1;
   R3 = R2 +|+ R1;
+
+.section .text.loop_edge,"ax",@progbits
+  LSETUP (.Ledge_top, .Ledge_bottom) LC0 = P1;
+.Ledge_top:
+  R0 += 1;
+  R1 += 2;
+.Ledge_bottom:
+  [P0] = R1;

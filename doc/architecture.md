@@ -97,7 +97,8 @@ retirement checks both bottoms before updating either counter. Shared bottoms
 honor loop 1 priority and let loop 0 count when loop 1 finishes.
 
 The LLVM lowering can retire runs of three to eight register instructions
-and scalar RAM transfers together. The native guard checks the instruction
+and scalar RAM transfers together, extending to twelve in blocks with
+repeated standalone DSP products. The native guard checks the instruction
 and cycle budgets, the yield request, the timer deadline and active hardware
 loop bottoms. A run containing a store can retire an active loop bottom at
 its final instruction. Each grouped transfer checks alignment and its fixed
@@ -110,6 +111,14 @@ allows enough cycles for either outcome, and retirement uses the actual
 branch timing and the actual next PC.
 Entry inside the run and a guard that fails both use individual
 instruction retirement.
+
+Lowering starts a new run at hardware loop tops and at destinations of
+backward conditional branches in the decoded span. This lets a returning
+iteration use the guard again. When a grouped store or final MAC retires
+at a known hardware loop bottom, the generated code checks the actual
+next PC against the top from `LSETUP`. Matching PCs take a direct edge.
+Changing the loop registers or sharing the bottom can select another
+destination, which still goes through normal PC dispatch.
 
 The guest counter advances on instruction retirement while `SYSCFG.CCEN` is
 set. A read of `CYCLES` latches the high word for the next `CYCLES2` read.
