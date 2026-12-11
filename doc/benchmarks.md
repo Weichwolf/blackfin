@@ -249,6 +249,21 @@ times ranged from 1.672 to 1.887 ms. Each candidate run exceeded the
 1.451 ms period in 1,313 of 1,314 prepared steps. The six full kernel checks
 preserved the guest results and timing, including all 13,209 K6 interrupts.
 
+## Instruction budget in native SSA
+
+The native entry loads its instruction budget once. The generated block
+retires against a private LLVM SSA value and writes the remaining budget
+back on every exit, including faults, idle and yield.
+
+After this change, K1–K6 used 44.350, 17.159, 18.704, 19.269, 47.329 and
+45.842 host instructions per guest instruction on logical CPU 3. Their
+full reference outputs, guest cycles and interrupt counts matched.
+
+Four alternating warm SR-18 replay pairs on logical CPU 2 reduced post-boot
+host instructions from 18.387 to 18.014 billion. All 262,796 timestamped
+SPORT0 words and 133,509 stereo PCM frames matched. The 1.451 ms period
+was exceeded in 1,313 or 1,314 of the 1,314 prepared steps per run.
+
 ```sh
 cmake --preset release
 cmake --build --preset release --target blackfin-kernels

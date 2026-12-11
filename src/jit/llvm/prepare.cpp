@@ -23,6 +23,7 @@
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
@@ -39,6 +40,7 @@
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Target/TargetMachine.h>
+#include <llvm/Transforms/Utils/PromoteMemToReg.h>
 #include <memory>
 #include <optional>
 #include <span>
@@ -360,6 +362,7 @@ private:
                             llvm::Value *value = nullptr);
   llvm::BasicBlock *fault_block(llvm::Value *condition);
   void fail_if(llvm::Value *condition, Stop stop);
+  void return_with_progress(llvm::IRBuilder<> &path, llvm::Value *stop);
 
   // Architectural writes are emitted after both memory slots have executed.
   std::optional<std::vector<std::pair<Register, llvm::Value *>>> pending_writes_;
@@ -370,7 +373,8 @@ private:
   llvm::Value *pc_;
   llvm::Value *runtime_;
   llvm::Value *dispatch_;
-  llvm::Value *remaining_;
+  llvm::AllocaInst *remaining_;
+  llvm::Value *remaining_output_;
   llvm::Value *yield_;
   llvm::Value *cycles_high_;
   llvm::Value *elapsed_cycles_;
@@ -399,7 +403,7 @@ Lowering::Lowering(llvm::Module &module) : builder_(module.getContext()) {
       llvm::Function::Create(entry_type, llvm::Function::ExternalLinkage, entry_symbol, module);
   auto *const state = function_->getArg(0);
   auto *const bindings = function_->getArg(1);
-  remaining_ = function_->getArg(2);
+  remaining_output_ = function_->getArg(2);
   yield_ = function_->getArg(3);
   cycle_budget_ = function_->getArg(4);
   const auto new_block = [&module, this](const char *name) {
@@ -410,6 +414,8 @@ Lowering::Lowering(llvm::Module &module) : builder_(module.getContext()) {
   next_ = new_block("guest");
   exit_ = new_block("exit");
   builder_.SetInsertPoint(entry);
+  remaining_ = builder_.CreateAlloca(builder_.getInt64Ty());
+  builder_.CreateStore(builder_.CreateLoad(builder_.getInt64Ty(), remaining_output_), remaining_);
   // Only the pointers are immutable. Callbacks still see the live bus and state.
   const auto binding = [this, bindings, pointer](std::size_t offset) {
     auto *const field =
@@ -439,7 +445,7 @@ Lowering::Lowering(llvm::Module &module) : builder_(module.getContext()) {
   builder_.SetInsertPoint(resume_);
   targets_ = builder_.CreateSwitch(builder_.CreateLoad(word, pc_), exit_);
   builder_.SetInsertPoint(exit_);
-  builder_.CreateRet(builder_.getInt32(static_cast<std::uint32_t>(Stop::completed)));
+  return_with_progress(builder_, builder_.getInt32(static_cast<std::uint32_t>(Stop::completed)));
 }
 
 llvm::Value *Lowering::location(Register reg) {
@@ -1411,9 +1417,14 @@ llvm::BasicBlock *Lowering::fault_block(llvm::Value *condition) {
   return failure;
 }
 
+void Lowering::return_with_progress(llvm::IRBuilder<> &path, llvm::Value *stop) {
+  path.CreateStore(path.CreateLoad(path.getInt64Ty(), remaining_), remaining_output_);
+  path.CreateRet(stop);
+}
+
 void Lowering::fail_if(llvm::Value *condition, Stop stop) {
   llvm::IRBuilder<> failure(fault_block(condition));
-  failure.CreateRet(failure.getInt32(static_cast<std::uint32_t>(stop)));
+  return_with_progress(failure, failure.getInt32(static_cast<std::uint32_t>(stop)));
 }
 
 llvm::Value *
@@ -1427,7 +1438,7 @@ Lowering::runtime_call(RuntimeOperation operation, llvm::Value *address, llvm::V
                            value == nullptr ? builder_.getInt32(0) : value});
   auto *const status = builder_.CreateTrunc(result, builder_.getInt32Ty());
   llvm::IRBuilder<> failure(fault_block(builder_.CreateIsNotNull(status)));
-  failure.CreateRet(status);
+  return_with_progress(failure, status);
   return builder_.CreateTrunc(builder_.CreateLShr(result, 32U), builder_.getInt32Ty());
 }
 
@@ -2125,7 +2136,7 @@ void Lowering::instruction(std::uint32_t address,
   builder_.CreateStore(next_pc, pc_);
   builder_.CreateStore(builder_.CreateSub(remaining, builder_.getInt64(1)), remaining_);
   if (control != nullptr && *control == Control::idle) {
-    builder_.CreateRet(builder_.getInt32(static_cast<std::uint32_t>(Stop::idle)));
+    return_with_progress(builder_, builder_.getInt32(static_cast<std::uint32_t>(Stop::idle)));
     return;
   }
   next_pc = poll_events(*cycle, next_pc, check_interrupts);
@@ -2330,6 +2341,10 @@ void Lowering::finish() {
   }
   builder_.SetInsertPoint(next_);
   builder_.CreateBr(exit_);
+  // The Core owns the caller's budget and observes it when the native block returns.
+  // Promote the private counter so guest memory effects cannot make it spill to the ABI pointer.
+  llvm::DominatorTree tree(*function_);
+  llvm::PromoteMemToReg({remaining_}, tree);
 }
 
 std::unexpected<PreparationError> preparation_error(std::uint32_t address, std::string detail) {
