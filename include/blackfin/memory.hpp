@@ -24,15 +24,21 @@ public:
   [[nodiscard]] static Memory unified(std::span<std::byte> bytes);
   [[nodiscard]] static Memory window(Ram ram);
   [[nodiscard]] static Memory mapped(std::span<const Ram> regions);
+  // Fixed mappings lend descriptors whose addresses, spans and permissions stay fixed
+  // until the owner binds another Memory. The backing bytes remain writable as declared.
+  [[nodiscard]] static Memory fixed_mapped(std::span<const Ram> regions);
   [[nodiscard]] std::span<const Ram> regions() const noexcept;
 
 private:
+  friend class MemoryBus;
+
   explicit constexpr Memory(Ram ram) noexcept : ram_(ram) {}
 
   explicit constexpr Memory(std::span<const Ram> regions) noexcept : regions_(regions) {}
 
   Ram ram_{};
   std::span<const Ram> regions_;
+  bool fixed_regions_{};
 };
 
 enum class MemoryWidth : std::uint8_t { byte = 1, halfword = 2, word = 4 };

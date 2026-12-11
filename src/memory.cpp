@@ -4,6 +4,7 @@
 #include "memory_bus.hpp"
 #include "runtime.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -68,10 +69,35 @@ Memory Memory::mapped(std::span<const Ram> regions) {
   return Memory(regions);
 }
 
+Memory Memory::fixed_mapped(std::span<const Ram> regions) {
+  auto memory = mapped(regions);
+  memory.fixed_regions_ = true;
+  return memory;
+}
+
 std::span<const Ram> Memory::regions() const noexcept {
   if (!regions_.empty()) { return regions_; }
   if (ram_.bytes.empty()) { return {}; }
   return {&ram_, 1};
+}
+
+MemoryBus::MemoryBus(Memory memory, const Io *io) noexcept : memory_(memory), io_(io) {
+  set_memory(memory);
+}
+
+void MemoryBus::set_memory(Memory memory) noexcept {
+  memory_ = memory;
+  read_window_ = {};
+  if (!memory_.regions_.empty() && !memory_.fixed_regions_) { return; }
+  // Core registers take precedence over consumer RAM in the architecture's MMR window.
+  constexpr auto first_core_mmr = std::uint64_t{0xffe00000U};
+  for (const auto &region : memory_.regions()) {
+    if (!region.readable || region.first >= first_core_mmr) { continue; }
+    read_window_ = {.bytes = region.bytes.data(),
+                    .first = region.first,
+                    .last = std::min(end_of(region), first_core_mmr)};
+    break;
+  }
 }
 
 const Ram *MemoryBus::find(std::uint32_t address, MemoryWidth width) const noexcept {
@@ -144,6 +170,7 @@ bool MemoryBus::access(BusOperation operation,
 
 Bus MemoryBus::bindings() noexcept {
   return {
+      .read_window = &read_window_,
       .context = this,
       .access =
           [](void *owner, auto operation, auto address, auto value) noexcept {

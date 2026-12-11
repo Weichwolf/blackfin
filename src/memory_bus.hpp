@@ -8,11 +8,11 @@ namespace blackfin {
 
 class MemoryBus {
 public:
-  explicit MemoryBus(Memory memory, const Io *io) noexcept : memory_(memory), io_(io) {}
+  explicit MemoryBus(Memory memory, const Io *io) noexcept;
 
   [[nodiscard]] Bus bindings() noexcept;
 
-  void set_memory(Memory memory) noexcept { memory_ = memory; }
+  void set_memory(Memory memory) noexcept;
 
 private:
   [[nodiscard]] const Ram *find(std::uint32_t address, MemoryWidth width) const noexcept;
@@ -24,6 +24,7 @@ private:
   access(BusOperation operation, std::uint32_t address, std::uint32_t value) const noexcept;
 
   Memory memory_;
+  RamReadWindow read_window_;
   const Io *io_;
 };
 
