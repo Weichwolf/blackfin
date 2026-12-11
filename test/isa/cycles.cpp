@@ -396,6 +396,47 @@ bool guarded_dsp_loop(const blackfin::NativeImage &image) {
          reg(result, Register::r3) == packed_triple;
 }
 
+bool guarded_loop_edge() {
+  // GNU as 2.42, -mcpu=bf531, from .text.loop_edge in cycles.s.
+  constexpr auto code =
+      std::to_array<std::uint8_t>({0xa2, 0xe0, 0x04, 0x10, 0x08, 0x64, 0x11, 0x64, 0x01, 0x93});
+  constexpr auto store_address = 0x8000U;
+  constexpr auto top = entry + 4U;
+  const std::array spans{
+      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(code))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image = blackfin::Core::compile({.identity = "loop-edge", .variants = variants});
+  if (!image) { return false; }
+
+  std::array<std::byte, 4> data{};
+  const std::array memory{blackfin::Ram{.first = store_address, .bytes = data}};
+  blackfin::Core core(blackfin::Memory::fixed_mapped(memory));
+  core.install(*image, 0);
+  for (const auto target : {top, top + 2U}) {
+    core.reset(entry);
+    data.fill(std::byte{});
+    auto registers = core.registers();
+    registers.values[static_cast<std::size_t>(Register::p0)] = store_address;
+    registers.values[static_cast<std::size_t>(Register::p1)] = 3;
+    core.set_registers(registers);
+    if (core.run(1).progress.instructions != 1) { return false; }
+    registers = core.registers();
+    if (reg(registers, Register::lt0) != top) { return false; }
+    // Resuming after LSETUP can replace the predicted edge with an interior PC.
+    registers.values[static_cast<std::size_t>(Register::lt0)] = target;
+    core.set_registers(registers);
+    const auto run = core.run(16);
+    const auto visits = target == top ? 3U : 1U;
+    if (run.execution != ExecutionState::transfer || run.progress.instructions != 6U + visits ||
+        core.registers().pc != entry + code.size() ||
+        reg(core.registers(), Register::r0) != visits ||
+        reg(core.registers(), Register::lc0) != 0 || data.front() != std::byte{6}) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool forward_targets() {
   constexpr auto far_entry = 0x1500U;
   constexpr auto overlap_entry = 0x1600U;
@@ -464,7 +505,7 @@ int main() {
       !cycle_deadlines(*image, guarded_conditional_entry, 1) || !extended_timing() ||
       !cycle_deadlines(*image, guarded_dsp_entry, signed_halfword_max) ||
       !guarded_dsp_loop(*image) || !guarded_call() || !guarded_direct_branches() ||
-      !forward_targets()) {
+      !guarded_loop_edge() || !forward_targets()) {
     std::cerr << "Blackfin cycle-counter test failed\n";
     return EXIT_FAILURE;
   }

@@ -264,6 +264,34 @@ host instructions from 18.387 to 18.014 billion. All 262,796 timestamped
 SPORT0 words and 133,509 stereo PCM frames matched. The 1.451 ms period
 was exceeded in 1,313 or 1,314 of the 1,314 prepared steps per run.
 
+### Native loop entries
+
+Two alternating pairs on logical CPU 4 compared the loop entry and
+back-edge changes with `e7a229c`. Both pairs gave the same retired
+host instruction counts per guest instruction to three decimal places.
+Elapsed times varied across runs under concurrent load.
+
+| Kernel | Before | With loop entries and direct back edges |
+| --- | ---: | ---: |
+| K1 FIR | 45.626 | 42.257 |
+| K2 biquads | 17.473 | 17.473 |
+| K3 FFT | 19.018 | 18.729 |
+| K4 indirect control | 19.851 | 19.851 |
+| K5 checked copy | 47.330 | 43.999 |
+| K6 FIR with deadlines and interrupts | 47.147 | 43.810 |
+
+Splitting groups at loop tops alone left these six counts unchanged.
+Linking the actual next PC to the decoded top reduced instruction counts
+by 7.4% on K1 and 7.1% on K6.
+
+Four alternating pairs of prepared SR-18 firmware replays on logical CPU
+2 preserved all 262,796 timestamped SPORT0 words and 133,509 stereo PCM
+frames. Post-boot host instructions fell from 18.056 to 17.907 billion.
+Across the four runs per revision, the median step time fell from 1.590
+to 1.496 ms and the median number of late steps fell from 1,150 to 837
+of 1,314. The median p99 increased from 2.726 to 3.082 ms. Both revisions
+missed the 1.451 ms budget at 44.1 kHz and 64 frames.
+
 ```sh
 cmake --preset release
 cmake --build --preset release --target blackfin-kernels
