@@ -4,6 +4,7 @@
 #include "decode.hpp"
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -39,6 +40,10 @@ constexpr auto code = std::to_array<std::uint8_t>(
 
 constexpr auto byte_align_packet =
     std::to_array<std::uint8_t>({0x0d, 0xce, 0x11, 0x40, 0x02, 0x91, 0x00, 0x00});
+
+// Two R0 increments, then R0 = R1 + R2 (NS) || R2 = [P0] || R3 = [I0].
+constexpr auto guarded_load_packet = std::to_array<std::uint8_t>(
+    {0x08, 0x64, 0x08, 0x64, 0x04, 0xcc, 0x0a, 0x00, 0x02, 0x91, 0x03, 0x9d});
 
 struct Access {
   bool write;
@@ -241,6 +246,70 @@ bool malformed_quad_arithmetic() noexcept {
   return duplicate_sum && duplicate_difference &&
          reject_packet(quad, blackfin::DecodeError::invalid_encoding);
 }
+
+bool guarded_bundle_loads() {
+  constexpr auto packet = entry + 4U;
+  constexpr blackfin::Progress prefix{.instructions = 2, .cycles = 2};
+  constexpr auto first_value = 0x78563412U;
+  constexpr auto wrapped_sum = 0x80000000U;
+  const std::array spans{
+      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(guarded_load_packet))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image = blackfin::Core::compile({.identity = "bundle-guard", .variants = variants});
+  if (!image) { return false; }
+
+  const auto little_bytes = [](std::uint32_t word) {
+    if constexpr (std::endian::native == std::endian::big) { word = std::byteswap(word); }
+    return std::bit_cast<std::array<std::byte, sizeof(word)>>(word);
+  };
+  auto first_ram = little_bytes(first_value);
+  auto second_ram = little_bytes(first_dag_word);
+  const std::array windows{blackfin::Ram{.first = p0, .bytes = first_ram},
+                           blackfin::Ram{.first = i0, .bytes = second_ram}};
+
+  blackfin::Core mapped(blackfin::Memory::fixed_mapped(windows));
+  mapped.set_registers(initial_registers());
+  mapped.install(*image, 0);
+  const auto completed = mapped.run_until(4, 16);
+  auto registers = mapped.registers();
+  if (completed.execution != ExecutionState::transfer ||
+      completed.progress != blackfin::Progress{.instructions = 3, .cycles = 3} ||
+      reg(registers, Register::r0) != wrapped_sum || reg(registers, Register::r2) != first_value ||
+      reg(registers, Register::r3) != first_dag_word || reg(registers, Register::i0) != i0) {
+    return false;
+  }
+
+  struct Observer {
+    blackfin::Core *core{};
+    bool saw_prefix{};
+    unsigned reads{};
+  } observer;
+
+  const blackfin::Io io{
+      .owner = &observer,
+      .read = [](void *owner, std::uint32_t address, MemoryWidth width, std::uint32_t &) noexcept {
+        auto &seen = *static_cast<Observer *>(owner);
+        auto registers_at_read = seen.core->registers();
+        ++seen.reads;
+        seen.saw_prefix = address == i0 && width == MemoryWidth::word &&
+                          registers_at_read.pc == packet && seen.core->progress().cycles == 2 &&
+                          reg(registers_at_read, Register::r0) == 2 &&
+                          reg(registers_at_read, Register::r2) == 1;
+        return false;
+      }};
+  blackfin::Core faulting(blackfin::Memory::fixed_mapped(std::span(windows).first<1>()), &io);
+  observer.core = &faulting;
+  faulting.set_registers(initial_registers());
+  faulting.install(*image, 0);
+  const auto fault = faulting.run_until(4, 16);
+  registers = faulting.registers();
+  return fault.execution == ExecutionState::fault && fault.progress == prefix &&
+         fault.fault ==
+             blackfin::Fault{.reason = blackfin::FaultReason::memory, .address = packet} &&
+         observer.reads == 1 && observer.saw_prefix && reg(registers, Register::i0) == i0 &&
+         reg(registers, Register::r0) == 2 && reg(registers, Register::r2) == 1;
+}
+
 }
 
 int main() {
@@ -249,7 +318,7 @@ int main() {
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
   const auto image = blackfin::Core::compile({.identity = "bundle", .variants = variants});
   if (!image || !run_bundles(*image) || !reject_load(*image) || !malformed_packets() ||
-      !malformed_quad_arithmetic() || !byte_alignment()) {
+      !malformed_quad_arithmetic() || !byte_alignment() || !guarded_bundle_loads()) {
     std::cerr << "Blackfin multi-issue instruction test failed\n";
     return EXIT_FAILURE;
   }

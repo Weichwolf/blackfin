@@ -108,8 +108,16 @@ bool plain_register(Register reg) noexcept {
 }
 
 bool can_group(const Instruction &decoded) noexcept {
+  // A guarded bundle may retry as a whole. Memory lanes cannot have written
+  // anything before a later lane requests that retry.
+  if (decoded.memory_slots &&
+      (std::endian::native != std::endian::little ||
+       std::ranges::any_of(*decoded.memory_slots, [](const MemorySlot &slot) {
+         return std::holds_alternative<Store>(slot);
+       }))) {
+    return false;
+  }
   // These operations leave the loop registers and event state untouched.
-  if (decoded.memory_slots) { return false; }
   const auto &op = decoded.operation;
   if (const auto *load = std::get_if<ImmediateLoad>(&op)) {
     return plain_register(load->destination);
@@ -222,6 +230,7 @@ private:
   void
   instruction(std::uint32_t address, const Instruction &decoded, llvm::BasicBlock *entry = nullptr);
   std::uint32_t guarded_run(std::uint32_t address, std::span<const Instruction> decoded);
+  llvm::Value *guard_memory_reads(std::span<const Instruction> decoded, llvm::Value *safe);
   llvm::Value *location(Register reg);
   llvm::Value *read(Register reg);
   void write(Register reg, llvm::Value *value);
@@ -230,10 +239,12 @@ private:
   void
   retire_run(llvm::Value *next_pc, llvm::Value *remaining, std::size_t count, llvm::Value *elapsed);
   llvm::Value *poll_events(llvm::Value &cycle, llvm::Value *next_pc, bool check_interrupts);
-  bool memory_slot(const MemorySlot &slot);
+  bool memory_slot(const MemorySlot &slot, llvm::BasicBlock *retry, std::uint32_t prefix_cycles);
   bool parallel(std::uint32_t address,
                 const Instruction &decoded,
-                const std::array<MemorySlot, 2> &slots);
+                const std::array<MemorySlot, 2> &slots,
+                llvm::BasicBlock *retry = nullptr,
+                std::uint32_t prefix_cycles = 0);
   void load(const ImmediateLoad &operation);
   void
   load(const Load &operation, llvm::BasicBlock *retry = nullptr, std::uint32_t prefix_cycles = 0);
@@ -2037,9 +2048,11 @@ bool Lowering::effects(std::uint32_t address, const Instruction &decoded) {
   return false;
 }
 
-bool Lowering::memory_slot(const MemorySlot &slot) {
+bool Lowering::memory_slot(const MemorySlot &slot,
+                           llvm::BasicBlock *retry,
+                           std::uint32_t prefix_cycles) {
   if (const auto *memory = std::get_if<Load>(&slot)) {
-    load(*memory);
+    load(*memory, retry, prefix_cycles);
     return true;
   }
   if (const auto *transfer = std::get_if<Store>(&slot)) {
@@ -2051,11 +2064,13 @@ bool Lowering::memory_slot(const MemorySlot &slot) {
 
 bool Lowering::parallel(std::uint32_t address,
                         const Instruction &decoded,
-                        const std::array<MemorySlot, 2> &slots) {
+                        const std::array<MemorySlot, 2> &slots,
+                        llvm::BasicBlock *retry,
+                        std::uint32_t prefix_cycles) {
   pending_writes_.emplace();
   effects(address, decoded);
-  const bool first = memory_slot(slots[0]);
-  const bool second = memory_slot(slots[1]);
+  const bool first = memory_slot(slots[0], retry, prefix_cycles);
+  const bool second = memory_slot(slots[1], retry, prefix_cycles);
   for (const auto &[reg, value] : *pending_writes_) { builder_.CreateStore(value, location(reg)); }
   pending_writes_.reset();
   return first || second;
@@ -2158,6 +2173,25 @@ void Lowering::dispatch_next(llvm::Value &next_pc,
       builder_.CreateICmpEQ(&next_pc, builder_.getInt32(sequential)), next_, resume_);
 }
 
+llvm::Value *Lowering::guard_memory_reads(std::span<const Instruction> decoded, llvm::Value *safe) {
+  if (std::ranges::any_of(decoded,
+                          [](const Instruction &op) { return op.memory_slots.has_value(); })) {
+    // Scalar bundles check latched interrupts after either memory lane.
+    safe = builder_.CreateAnd(
+        safe,
+        builder_.CreateIsNull(builder_.CreateLoad(builder_.getInt32Ty(), latched_interrupts_)));
+  }
+  if (std::ranges::any_of(decoded, [](const Instruction &op) {
+        return std::holds_alternative<Load>(op.operation) || op.memory_slots.has_value();
+      })) {
+    auto *const end_offset = builder_.CreateInBoundsGEP(
+        builder_.getInt8Ty(), read_windows_, builder_.getInt64(offsetof(RamWindow, end_offsets)));
+    safe = builder_.CreateAnd(
+        safe, builder_.CreateIsNotNull(builder_.CreateLoad(builder_.getInt32Ty(), end_offset)));
+  }
+  return safe;
+}
+
 std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instruction> decoded) {
   auto &context = builder_.getContext();
   auto *const guard = next_;
@@ -2192,14 +2226,7 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
   safe = builder_.CreateAnd(safe, builder_.CreateICmpUGT(final_cycle, elapsed));
   safe = builder_.CreateAnd(safe, builder_.CreateICmpULT(final_cycle, deadline));
   safe = builder_.CreateAnd(safe, within_cycles);
-  if (std::ranges::any_of(decoded, [](const Instruction &op) {
-        return std::holds_alternative<Load>(op.operation);
-      })) {
-    auto *const end_offset = builder_.CreateInBoundsGEP(
-        builder_.getInt8Ty(), read_windows_, builder_.getInt64(offsetof(RamWindow, end_offsets)));
-    safe = builder_.CreateAnd(
-        safe, builder_.CreateIsNotNull(builder_.CreateLoad(builder_.getInt32Ty(), end_offset)));
-  }
+  safe = guard_memory_reads(decoded, safe);
   const bool has_store = std::ranges::any_of(
       decoded, [](const Instruction &op) { return std::holds_alternative<Store>(op.operation); });
   const bool retires_loop_at_end =
@@ -2225,7 +2252,7 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
     const auto &op = prefix[index];
     const auto *const read = std::get_if<Load>(&op.operation);
     const auto *const write = std::get_if<Store>(&op.operation);
-    if (read != nullptr || write != nullptr) {
+    if (read != nullptr || write != nullptr || op.memory_slots) {
       auto *const fast = builder_.GetInsertBlock();
       auto *const retry = llvm::BasicBlock::Create(context, "ram.retry", function_, exit_);
       builder_.SetInsertPoint(retry);
@@ -2234,7 +2261,9 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
       retire_run(builder_.getInt32(current), remaining, index, builder_.getInt32(retired_cycles));
       builder_.CreateBr(scalar_entries[index]);
       builder_.SetInsertPoint(fast);
-      if (read != nullptr) {
+      if (op.memory_slots) {
+        parallel(current, op, *op.memory_slots, retry, retired_cycles);
+      } else if (read != nullptr) {
         load(*read, retry, retired_cycles);
       } else {
         store(*write, retry);

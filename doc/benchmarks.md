@@ -233,6 +233,22 @@ frames. The 64-frame workload still exceeds the 1.451 ms period for at least
 1,314 of 1,315 post-boot steps in each candidate run. The full kernel check
 reproduced all six guest results and all 13,209 K6 interrupts.
 
+## Load-only DSP bundles in guarded runs
+
+A guarded run can include a bundle with load-only memory lanes. The bundle
+commits its DSP and load results together. If a lane needs an external read
+or faults, the completed prefix retires and scalar execution retries the
+whole bundle at its original PC and cycle. The bundle fixture exercises two
+mapped RAM lanes and a second lane that reaches an external callback and
+faults. It fails if the guarded path omits prefix retirement.
+
+Four alternating warm SR-18 replay pairs on logical CPU 2 reduced post-boot
+host instructions from 18.631 to 18.387 billion. All 262,796 timestamped
+SPORT0 words and 133,509 stereo PCM frames matched. Candidate median step
+times ranged from 1.672 to 1.887 ms. Each candidate run exceeded the
+1.451 ms period in 1,313 of 1,314 prepared steps. The six full kernel checks
+preserved the guest results and timing, including all 13,209 K6 interrupts.
+
 ```sh
 cmake --preset release
 cmake --build --preset release --target blackfin-kernels
