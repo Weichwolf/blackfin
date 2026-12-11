@@ -197,6 +197,8 @@ private:
   void write(Register reg, llvm::Value *value);
   void latch_cycle_high(Register source);
   llvm::Value *advance_cycles(llvm::Value *elapsed);
+  void
+  retire_run(llvm::Value *next_pc, llvm::Value *remaining, std::size_t count, llvm::Value *elapsed);
   llvm::Value *poll_events(llvm::Value &cycle, llvm::Value *next_pc, bool check_interrupts);
   bool memory_slot(const MemorySlot &slot);
   bool parallel(std::uint32_t address,
@@ -442,6 +444,16 @@ llvm::Value *Lowering::advance_cycles(llvm::Value *elapsed) {
 
   builder_.SetInsertPoint(continuation);
   return cycle;
+}
+
+void Lowering::retire_run(llvm::Value *next_pc,
+                          llvm::Value *remaining,
+                          std::size_t count,
+                          llvm::Value *elapsed) {
+  if (count == 0) { return; }
+  advance_cycles(elapsed);
+  builder_.CreateStore(next_pc, pc_);
+  builder_.CreateStore(builder_.CreateSub(remaining, builder_.getInt64(count)), remaining_);
 }
 
 llvm::Value *
@@ -1358,7 +1370,7 @@ void Lowering::require_aligned(llvm::Value *address,
                                Stop fault,
                                llvm::BasicBlock *retry) {
   const auto mask = static_cast<std::uint32_t>(width) - 1U;
-  const auto misaligned = builder_.CreateIsNotNull(builder_.CreateAnd(address, mask));
+  auto *const misaligned = builder_.CreateIsNotNull(builder_.CreateAnd(address, mask));
   if (retry == nullptr) {
     fail_if(misaligned, fault);
   } else {
@@ -2147,11 +2159,7 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
       builder_.SetInsertPoint(retry);
       // The guard covered the whole run. Publish only the completed prefix
       // before the scalar access observes the PC and cycles or raises a fault.
-      if (index != 0) {
-        advance_cycles(builder_.getInt32(retired_cycles));
-        builder_.CreateStore(builder_.getInt32(current), pc_);
-        builder_.CreateStore(builder_.CreateSub(remaining, builder_.getInt64(index)), remaining_);
-      }
+      retire_run(builder_.getInt32(current), remaining, index, builder_.getInt32(retired_cycles));
       builder_.CreateBr(scalar_entries[index]);
       builder_.SetInsertPoint(fast);
       if (read != nullptr) {
@@ -2174,9 +2182,7 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
     elapsed_cycles = builder_.CreateAdd(elapsed_cycles, decision.cycles);
     target = decision.target;
   }
-  advance_cycles(elapsed_cycles);
-  builder_.CreateStore(next_pc, pc_);
-  builder_.CreateStore(builder_.CreateSub(remaining, budget), remaining_);
+  retire_run(next_pc, remaining, decoded.size(), elapsed_cycles);
   if (target != nullptr || has_store) {
     dispatch_next(*next_pc, pc, target, true);
   } else {
