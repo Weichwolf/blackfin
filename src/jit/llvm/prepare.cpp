@@ -77,7 +77,7 @@ using NativeEntry = std::uint32_t (*)(State *,
                                       std::uint64_t *,
                                       const std::uint8_t *,
                                       std::uint64_t,
-                                      const RamWindow *,
+                                      const NativeReads *,
                                       const NativeWrites *);
 
 bool requires_supervisor(Register reg) noexcept {
@@ -200,7 +200,8 @@ private:
                 const Instruction &decoded,
                 const std::array<MemorySlot, 2> &slots);
   void load(const ImmediateLoad &operation);
-  void load(const Load &operation, llvm::BasicBlock *retry = nullptr);
+  void
+  load(const Load &operation, llvm::BasicBlock *retry = nullptr, std::uint32_t prefix_cycles = 0);
   void logical(const LogicalImmediate &operation);
   bool move(const RegisterMove &operation);
   void write_register_move(Register destination, llvm::Value *value);
@@ -271,8 +272,14 @@ private:
   llvm::Value *load_at(llvm::Value *address,
                        MemoryWidth width,
                        bool sign_extend = false,
-                       llvm::BasicBlock *retry = nullptr);
-  llvm::Value *load_memory(llvm::Value *address, MemoryWidth width, llvm::BasicBlock *retry);
+                       llvm::BasicBlock *retry = nullptr,
+                       std::uint32_t prefix_cycles = 0);
+  llvm::Value *load_memory(llvm::Value *address,
+                           MemoryWidth width,
+                           llvm::BasicBlock *retry,
+                           std::uint32_t prefix_cycles);
+  llvm::Value *
+  read_register_view(llvm::Value *address, MemoryWidth width, std::uint32_t prefix_cycles);
   llvm::Value *modified_index(Register reg, llvm::Value *position, llvm::Value *delta);
   void update_pointer(
       Register reg, llvm::Value *base, PointerUpdate action, MemoryWidth width, Register modifier);
@@ -310,6 +317,7 @@ private:
   llvm::Value *timer_deadline_;
   llvm::Value *latched_interrupts_;
   llvm::Value *cycle_budget_;
+  llvm::Value *native_reads_;
   llvm::Value *read_windows_;
   llvm::Value *native_writes_;
   llvm::Value *entry_cycles_;
@@ -337,7 +345,7 @@ Lowering::Lowering(llvm::Module &module) : builder_(module.getContext()) {
   remaining_ = function_->getArg(3);
   yield_ = function_->getArg(4);
   cycle_budget_ = function_->getArg(5);
-  read_windows_ = function_->getArg(6);
+  native_reads_ = function_->getArg(6);
   native_writes_ = function_->getArg(7);
   const auto new_block = [&module, this](const char *name) {
     return llvm::BasicBlock::Create(module.getContext(), name, function_);
@@ -347,6 +355,8 @@ Lowering::Lowering(llvm::Module &module) : builder_(module.getContext()) {
   next_ = new_block("guest");
   exit_ = new_block("exit");
   builder_.SetInsertPoint(entry);
+  read_windows_ = builder_.CreateInBoundsGEP(
+      builder_.getInt8Ty(), native_reads_, builder_.getInt64(offsetof(NativeReads, windows)));
   const auto state_member = [this, state](std::size_t offset) {
     return builder_.CreateInBoundsGEP(builder_.getInt8Ty(), state, builder_.getInt64(offset));
   };
@@ -1435,7 +1445,47 @@ RuntimeOperation read_operation(MemoryWidth width) noexcept {
 }
 
 llvm::Value *
-Lowering::load_memory(llvm::Value *address, MemoryWidth width, llvm::BasicBlock *retry) {
+Lowering::read_register_view(llvm::Value *address, MemoryWidth width, std::uint32_t prefix_cycles) {
+  auto &context = builder_.getContext();
+  auto *const miss = llvm::BasicBlock::Create(context, "register.miss", function_);
+  auto *const timed = llvm::BasicBlock::Create(context, "register.timed", function_);
+  auto *const hit = llvm::BasicBlock::Create(context, "register.hit", function_);
+  auto *const done = llvm::BasicBlock::Create(context, "register.done", function_);
+  const auto index = static_cast<unsigned>(std::countr_zero(static_cast<unsigned>(width)));
+  const auto entry = offsetof(NativeReads, registers) + (sizeof(RegisterRead) * index);
+  const auto member = [this, entry](std::size_t offset) {
+    return builder_.CreateInBoundsGEP(
+        builder_.getInt8Ty(), native_reads_, builder_.getInt64(entry + offset));
+  };
+  auto *const word = builder_.getInt32Ty();
+  auto *const pointer = builder_.getPtrTy();
+  auto *const expected = builder_.CreateLoad(word, member(offsetof(RegisterRead, address)));
+  auto *const deadline = builder_.CreateLoad(pointer, member(offsetof(RegisterRead, valid_until)));
+  auto *const matches = builder_.CreateAnd(builder_.CreateICmpEQ(address, expected),
+                                           builder_.CreateIsNotNull(deadline));
+  builder_.CreateCondBr(matches, timed, miss);
+  builder_.SetInsertPoint(timed);
+  auto *const ticks = builder_.getInt64Ty();
+  auto *const now = builder_.CreateLoad(ticks, elapsed_cycles_);
+  auto *const read_cycle = builder_.CreateAdd(now, builder_.getInt64(prefix_cycles));
+  auto *const limit = builder_.CreateLoad(ticks, deadline);
+  builder_.CreateCondBr(builder_.CreateICmpULT(read_cycle, limit), hit, miss);
+  builder_.SetInsertPoint(hit);
+  auto *const value = builder_.CreateLoad(pointer, member(offsetof(RegisterRead, value)));
+  builder_.CreateBr(done);
+  builder_.SetInsertPoint(miss);
+  builder_.CreateBr(done);
+  builder_.SetInsertPoint(done);
+  auto *const result = builder_.CreatePHI(pointer, 2);
+  result->addIncoming(value, hit);
+  result->addIncoming(llvm::ConstantPointerNull::get(pointer), miss);
+  return result;
+}
+
+llvm::Value *Lowering::load_memory(llvm::Value *address,
+                                   MemoryWidth width,
+                                   llvm::BasicBlock *retry,
+                                   std::uint32_t prefix_cycles) {
   const auto operation = read_operation(width);
   if constexpr (std::endian::native != std::endian::little) {
     return runtime_call(operation, address);
@@ -1444,32 +1494,45 @@ Lowering::load_memory(llvm::Value *address, MemoryWidth width, llvm::BasicBlock 
   const auto size = static_cast<std::uint32_t>(width);
   auto &context = builder_.getContext();
   auto *const direct = llvm::BasicBlock::Create(context, "ram.read", function_);
-  auto *const position = ram_position(read_windows_, size, address, *direct);
-  if (retry != nullptr) {
-    builder_.CreateBr(retry);
-    builder_.SetInsertPoint(direct);
-    auto *const value =
-        builder_.CreateAlignedLoad(builder_.getIntNTy(size * 8), position, llvm::Align(1));
-    return builder_.CreateZExtOrTrunc(value, word);
-  }
+  auto *const register_hit = llvm::BasicBlock::Create(context, "register.read", function_);
+  auto *const slow = llvm::BasicBlock::Create(context, "read.slow", function_);
   auto *const done = llvm::BasicBlock::Create(context, "read.done", function_);
-  auto *const value = runtime_call(operation, address);
-  auto *const external = builder_.GetInsertBlock();
+  auto *const position = ram_position(read_windows_, size, address, *direct);
+  auto *const snapshot = read_register_view(address, width, prefix_cycles);
+  builder_.CreateCondBr(builder_.CreateIsNotNull(snapshot), register_hit, slow);
+  builder_.SetInsertPoint(register_hit);
+  auto *const value = builder_.CreateLoad(word, snapshot);
+  const auto mask = std::numeric_limits<std::uint32_t>::max() >> ((4U - size) * 8U);
+  auto *const mmr = builder_.CreateAnd(value, mask);
   builder_.CreateBr(done);
   builder_.SetInsertPoint(direct);
   auto *const loaded =
       builder_.CreateAlignedLoad(builder_.getIntNTy(size * 8), position, llvm::Align(1));
   auto *const mapped = builder_.CreateZExtOrTrunc(loaded, word);
   builder_.CreateBr(done);
+  builder_.SetInsertPoint(slow);
+  llvm::Value *fallback{};
+  llvm::BasicBlock *external{};
+  if (retry != nullptr) {
+    builder_.CreateBr(retry);
+  } else {
+    fallback = runtime_call(operation, address);
+    external = builder_.GetInsertBlock();
+    builder_.CreateBr(done);
+  }
   builder_.SetInsertPoint(done);
-  auto *const result = builder_.CreatePHI(word, 2);
+  auto *const result = builder_.CreatePHI(word, retry == nullptr ? 3 : 2);
   result->addIncoming(mapped, direct);
-  result->addIncoming(value, external);
+  result->addIncoming(mmr, register_hit);
+  if (fallback != nullptr) { result->addIncoming(fallback, external); }
   return result;
 }
 
-llvm::Value *
-Lowering::load_at(llvm::Value *address, MemoryWidth width, bool extend, llvm::BasicBlock *retry) {
+llvm::Value *Lowering::load_at(llvm::Value *address,
+                               MemoryWidth width,
+                               bool extend,
+                               llvm::BasicBlock *retry,
+                               std::uint32_t prefix_cycles) {
   const auto size = static_cast<std::uint32_t>(width);
   auto *const misaligned = builder_.CreateIsNotNull(builder_.CreateAnd(address, size - 1U));
   if (retry != nullptr) {
@@ -1479,7 +1542,7 @@ Lowering::load_at(llvm::Value *address, MemoryWidth width, bool extend, llvm::Ba
   } else {
     fail_if(misaligned, Stop::misaligned_load);
   }
-  auto *const raw = load_memory(address, width, retry);
+  auto *const raw = load_memory(address, width, retry, prefix_cycles);
   if (width == MemoryWidth::word) { return raw; }
   auto *const limited = builder_.CreateTrunc(raw, builder_.getIntNTy(8U * size));
   return extend ? builder_.CreateSExt(limited, builder_.getInt32Ty())
@@ -1529,11 +1592,12 @@ void Lowering::store(const Store &operation) {
       operation.address, base, operation.update, store_width(operation.part), operation.modifier);
 }
 
-void Lowering::load(const Load &operation, llvm::BasicBlock *retry) {
+void Lowering::load(const Load &operation, llvm::BasicBlock *retry, std::uint32_t prefix_cycles) {
   auto *const base = read(operation.address);
   auto *const address = builder_.CreateAdd(
       base, builder_.getInt32(static_cast<std::uint32_t>(operation.displacement)));
-  auto *const value = load_at(address, operation.width, operation.sign_extend, retry);
+  auto *const value =
+      load_at(address, operation.width, operation.sign_extend, retry, prefix_cycles);
   if (operation.part == LoadPart::word) {
     write(operation.destination, value);
   } else {
@@ -2008,7 +2072,7 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
       }
       builder_.CreateBr(scalar_entries[index]);
       builder_.SetInsertPoint(fast);
-      load(*read, retry);
+      load(*read, retry, retired_cycles);
     } else {
       effects(current, op);
     }
@@ -2252,18 +2316,12 @@ Stop PreparedBlock::run_entered(State &state,
     if (pending != Stop::completed || state.registers.pc != address) { return pending; }
   }
   Runtime runtime{.state = state, .bus = bus};
-  static constexpr RamWindows empty_windows{};
-  const auto &views = bus.read_windows == nullptr ? empty_windows : *bus.read_windows;
+  static constexpr NativeReads empty_reads{};
+  const auto *reads = bus.native_reads == nullptr ? &empty_reads : bus.native_reads;
   static constexpr NativeWrites empty_writes{};
   const auto *writes = bus.native_writes == nullptr ? &empty_writes : bus.native_writes;
-  const auto stop = static_cast<Stop>(implementation_->entry(&state,
-                                                             &runtime,
-                                                             &Runtime::dispatch,
-                                                             &remaining,
-                                                             &yield,
-                                                             cycle_budget,
-                                                             views.data(),
-                                                             writes));
+  const auto stop = static_cast<Stop>(implementation_->entry(
+      &state, &runtime, &Runtime::dispatch, &remaining, &yield, cycle_budget, reads, writes));
   if (stop == Stop::idle && state.progress.cycles >= state.timer.deadline) {
     const auto continuation = state.registers.pc;
     const auto active = state.events.active;

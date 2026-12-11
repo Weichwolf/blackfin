@@ -129,6 +129,13 @@ can request a yield at retirement. Rebinding Memory updates the views used
 by existing native code. Alignment, event polling and bus faults use the
 same ISA rules across both paths.
 
+The owner can supply `Io::register_reads` for external register reads with
+no effects before a known cycle. Each byte, halfword or word entry lends
+the value and its exclusive deadline for one address. The core uses the
+callback at and after that cycle, including when a grouped instruction
+reaches the deadline after retiring its prefix. RAM mappings and core MMRs
+take precedence over the external entries.
+
 A supported 8-byte parallel bundle uses the register values from its entry.
 Memory callbacks run in slot order. The core commits the bundle's register
 writes and advances the PC after both slots succeed, then checks for pending

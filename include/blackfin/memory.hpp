@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -42,6 +43,14 @@ private:
 };
 
 enum class MemoryWidth : std::uint8_t { byte = 1, halfword = 2, word = 4 };
+
+// The owner keeps both pointer targets alive and updates them on the Core thread.
+struct RegisterRead {
+  std::uint32_t address{};
+  const std::uint32_t *value{};
+  const std::uint64_t *valid_until{};
+};
+
 enum class Synchronization : std::uint8_t { core, system };
 
 // Callbacks run synchronously on the Core owner thread. External reads and
@@ -54,6 +63,10 @@ struct Io {
   bool (*synchronize)(void *, Synchronization) noexcept {};
   // Runs after a successful mapped RAM write, with the new bytes in place.
   void (*on_mapped_write)(void *, std::uint32_t, MemoryWidth) noexcept {};
+  // One optional side-effect-free external read for each width, ordered by
+  // byte, halfword and word. The value must equal the callback result before
+  // the exclusive core-cycle deadline. At the deadline the callback runs.
+  std::array<RegisterRead, 3> register_reads{};
 };
 
 }

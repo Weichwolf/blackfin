@@ -300,19 +300,27 @@ bool check_guarded_read_prefix() {
     bool prefix_retired{};
   } observer;
 
+  std::uint64_t deadline = 2;
+  auto status = io_value;
   const blackfin::Io io{
-      .owner = &observer, .read = [](void *owner, auto address, auto width, auto &value) noexcept {
-        if (address != io_address || width != blackfin::MemoryWidth::word) { return false; }
-        auto &probe = *static_cast<Observer *>(owner);
-        auto registers = probe.core->registers();
-        probe.prefix_retired = registers.pc == entry + 4 && probe.core->progress().cycles == 2 &&
-                               reg(registers, Register::cycles) == 2 &&
-                               reg(registers, Register::r0) == 8;
-        ++probe.reads;
-        value = io_value;
-        probe.core->request_yield();
-        return true;
-      }};
+      .owner = &observer,
+      .read =
+          [](void *owner, auto address, auto width, auto &value) noexcept {
+            if (address != io_address || width != blackfin::MemoryWidth::word) { return false; }
+            auto &probe = *static_cast<Observer *>(owner);
+            auto registers = probe.core->registers();
+            probe.prefix_retired =
+                registers.pc == entry + 4 && probe.core->progress().cycles == 2 &&
+                reg(registers, Register::cycles) == 2 && reg(registers, Register::r0) == 8;
+            ++probe.reads;
+            value = io_value;
+            probe.core->request_yield();
+            return true;
+          },
+      .register_reads = {blackfin::RegisterRead{},
+                         blackfin::RegisterRead{},
+                         blackfin::RegisterRead{
+                             .address = io_address, .value = &status, .valid_until = &deadline}}};
   std::array<std::byte, 4> ram{std::byte{7}};
   blackfin::Core core(blackfin::Memory::window({.first = ram_address, .bytes = ram}), &io);
   observer.core = &core;
@@ -334,6 +342,16 @@ bool check_guarded_read_prefix() {
       reg(registers, Register::r1) != io_value || reg(registers, Register::r2) != 0) {
     return false;
   }
+  deadline = 3;
+  status ^= 0x100U;
+  initialize(io_address);
+  const auto cached = core.run(4);
+  registers = core.registers();
+  if (cached.progress != blackfin::Progress{.instructions = 4, .cycles = 4} ||
+      observer.reads != 1 || reg(registers, Register::r0) != 8 ||
+      reg(registers, Register::r1) != status || reg(registers, Register::r2) != 1) {
+    return false;
+  }
   initialize(ram_address);
   const auto mapped = core.run(4);
   registers = core.registers();
@@ -345,12 +363,24 @@ bool check_guarded_read_prefix() {
   initialize(ram_address + 1);
   const auto fault = core.run(4);
   registers = core.registers();
-  return fault.execution == ExecutionState::fault &&
-         fault.progress == blackfin::Progress{.instructions = 2, .cycles = 2} &&
-         fault.fault == blackfin::Fault{.reason = blackfin::FaultReason::misaligned_load,
-                                        .address = entry + 4} &&
-         registers.pc == entry + 4 && reg(registers, Register::cycles) == 2 &&
-         reg(registers, Register::r0) == 8 && reg(registers, Register::r1) == 0 &&
+  if (fault.execution != ExecutionState::fault ||
+      fault.progress != blackfin::Progress{.instructions = 2, .cycles = 2} ||
+      fault.fault !=
+          blackfin::Fault{.reason = blackfin::FaultReason::misaligned_load, .address = entry + 4} ||
+      registers.pc != entry + 4 || reg(registers, Register::cycles) != 2 ||
+      reg(registers, Register::r0) != 8 || reg(registers, Register::r1) != 0 ||
+      observer.reads != 1) {
+    return false;
+  }
+  const std::array windows{blackfin::Ram{.first = ram_address, .bytes = ram},
+                           blackfin::Ram{.first = io_address, .bytes = ram, .readable = false}};
+  core.set_memory(blackfin::Memory::fixed_mapped(windows));
+  initialize(io_address);
+  const auto denied = core.run(4);
+  return denied.execution == ExecutionState::fault &&
+         denied.progress == blackfin::Progress{.instructions = 2, .cycles = 2} &&
+         denied.fault ==
+             blackfin::Fault{.reason = blackfin::FaultReason::memory, .address = entry + 4} &&
          observer.reads == 1;
 }
 

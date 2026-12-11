@@ -5,6 +5,7 @@
 #include "runtime.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -97,7 +98,7 @@ MemoryBus::MemoryBus(Memory memory, const Io *io) noexcept : memory_(memory), io
 
 void MemoryBus::set_memory(Memory memory) noexcept {
   memory_ = memory;
-  read_windows_ = {};
+  native_reads_ = {};
   native_writes_.windows = {};
   if (!memory_.regions_.empty() && !memory_.fixed_regions_) {
     first_mapped_ = 0;
@@ -120,11 +121,22 @@ void MemoryBus::set_memory(Memory memory) noexcept {
         .bytes = region.bytes.data(),
         .first = region.first,
         .end_offsets = {length, length >= 2 ? length - 1 : 0, length >= 4 ? length - 3 : 0}};
-    if (region.readable && read_index < read_windows_.size()) {
-      read_windows_[read_index++] = window;
+    if (region.readable && read_index < native_reads_.windows.size()) {
+      native_reads_.windows[read_index++] = window;
     }
     if (region.writable && write_index < native_writes_.windows.size()) {
       native_writes_.windows[write_index++] = window;
+    }
+  }
+  if (io_ == nullptr || io_->read == nullptr) { return; }
+  constexpr std::array widths{MemoryWidth::byte, MemoryWidth::halfword, MemoryWidth::word};
+  for (std::size_t i = 0; i < widths.size(); ++i) {
+    const auto &view = io_->register_reads[i];
+    const auto width = widths[i];
+    const auto mask = static_cast<std::uint32_t>(width) - 1U;
+    if (view.value != nullptr && view.valid_until != nullptr && view.address < first_core_mmr &&
+        (view.address & mask) == 0 && find(view.address, width) == nullptr) {
+      native_reads_.registers[i] = view;
     }
   }
 }
@@ -200,7 +212,7 @@ bool MemoryBus::access(BusOperation operation,
 
 Bus MemoryBus::bindings() noexcept {
   return {
-      .read_windows = &read_windows_,
+      .native_reads = &native_reads_,
       .native_writes = &native_writes_,
       .context = this,
       .access =
