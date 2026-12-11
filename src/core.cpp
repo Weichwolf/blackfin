@@ -194,6 +194,7 @@ struct Core::Impl {
   Impl(Memory mapped_memory, const Io *io) noexcept : memory(mapped_memory, io) {}
 
   MemoryBus memory;
+  const Bus bus{memory.bindings()};
   State state{};
   NativeImage image;
   const NativeVariant *installed{};
@@ -320,16 +321,16 @@ RunResult Core::run_with_limit(std::uint64_t instruction_budget,
   const auto initial_cycles = state.progress.cycles;
   auto cycle_budget = std::numeric_limits<std::uint64_t>::max();
   if (cycle) { cycle_budget = *cycle > initial_cycles ? *cycle - initial_cycles : 0; }
-  const auto bus = impl_->memory.bindings();
   state.execution = ExecutionState::yielded;
   while (remaining != 0 && impl_->yield == 0 &&
          state.progress.cycles - initial_cycles < cycle_budget) {
     const auto address = state.registers.pc;
     const auto *span = impl_->installed == nullptr ? nullptr : impl_->installed->find(address);
     const auto cycles_left = cycle_budget - (state.progress.cycles - initial_cycles);
-    const auto stop = span == nullptr
-                          ? Stop::wrong_entry
-                          : span->block.run_from(state, bus, remaining, impl_->yield, cycles_left);
+    const auto stop =
+        span == nullptr
+            ? Stop::wrong_entry
+            : span->block.run_from(state, impl_->bus, remaining, impl_->yield, cycles_left);
     if (stop == Stop::completed) { continue; }
     // A linear scan may have consumed this halfword as part of an instruction.
     // Give the consumer a chance to prepare the actual entry.
