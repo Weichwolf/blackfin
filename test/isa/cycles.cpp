@@ -18,6 +18,7 @@ using blackfin::Registers;
 constexpr auto entry = 0x1000U;
 constexpr auto timing_entry = 0x1100U;
 constexpr auto guarded_call_entry = 0x1200U;
+constexpr auto register_run_entry = 0x1800U;
 
 // GNU as 2.42, -mcpu=bf531, from cycles.s. Omit the alignment NOP.
 constexpr auto code = std::to_array<std::uint8_t>(
@@ -47,6 +48,9 @@ constexpr auto far_target_code = std::to_array<std::uint8_t>(
 // The taken branch enters the second halfword of a 32-bit immediate load.
 constexpr auto overlapping_target_code = std::to_array<std::uint8_t>(
     {0x00, 0x0c, 0x03, 0x18, 0x60, 0x00, 0x08, 0xe1, 0x19, 0x64, 0x51, 0x00});
+// R0 += 1, R1 += 3, R2 += 1, R0 += 2.
+constexpr auto register_run_code =
+    std::to_array<std::uint8_t>({0x08, 0x64, 0x19, 0x64, 0x0a, 0x64, 0x10, 0x64});
 
 std::uint32_t reg(const Registers &registers, Register name) noexcept {
   return registers.values[static_cast<std::size_t>(name)];
@@ -129,6 +133,46 @@ bool cycle_deadlines(const blackfin::NativeImage &image, std::uint32_t address) 
   const auto expected = stepped.run(instruction_limit);
   const auto limited = bounded.run_until(last_deadline, instruction_limit);
   return limited.progress == expected.progress && bounded.state() == stepped.state();
+}
+
+bool register_run_boundaries(const blackfin::NativeImage &image) {
+  constexpr auto loop_bottom = register_run_entry + 2U;
+  constexpr auto counter_low = 0xfffffffdU;
+  blackfin::Core core;
+  core.install(image, 0);
+  core.reset(register_run_entry);
+  auto registers = core.registers();
+  registers.values[static_cast<std::size_t>(Register::syscfg)] |= 2U;
+  registers.values[static_cast<std::size_t>(Register::cycles)] = counter_low;
+  core.set_registers(registers);
+  const auto run = core.run(8);
+  if (run.execution != ExecutionState::transfer ||
+      run.progress != blackfin::Progress{.instructions = 4, .cycles = 4} ||
+      core.registers().pc != register_run_entry + register_run_code.size() ||
+      reg(core.registers(), Register::r0) != 3 || reg(core.registers(), Register::cycles) != 1 ||
+      core.registers().cycles_high != 1) {
+    return false;
+  }
+
+  for (const auto [count, top, bottom] :
+       {std::array{Register::lc0, Register::lt0, Register::lb0},
+        std::array{Register::lc1, Register::lt1, Register::lb1}}) {
+    auto loop = registers;
+    loop.values[static_cast<std::size_t>(count)] = 2;
+    loop.values[static_cast<std::size_t>(top)] = register_run_entry;
+    loop.values[static_cast<std::size_t>(bottom)] = loop_bottom;
+    core.reset(register_run_entry);
+    core.set_registers(loop);
+    const auto result = core.run(8);
+    if (result.execution != ExecutionState::transfer ||
+        result.progress != blackfin::Progress{.instructions = 6, .cycles = 6} ||
+        reg(core.registers(), Register::r0) != 4 || reg(core.registers(), Register::r1) != 6 ||
+        reg(core.registers(), count) != 0 || reg(core.registers(), Register::cycles) != 3 ||
+        core.registers().cycles_high != 1) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool extended_timing() {
@@ -285,11 +329,14 @@ bool forward_targets() {
 int main() {
   const std::array spans{
       blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(code))},
-      blackfin::CodeSpan{.address = timing_entry, .bytes = std::as_bytes(std::span(timing_code))}};
+      blackfin::CodeSpan{.address = timing_entry, .bytes = std::as_bytes(std::span(timing_code))},
+      blackfin::CodeSpan{.address = register_run_entry,
+                         .bytes = std::as_bytes(std::span(register_run_code))}};
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
   const auto image = blackfin::Core::compile({.identity = "cycle-counter", .variants = variants});
   if (!image || !read_counter(*image) || !nominal_timing(*image) ||
       !cycle_deadlines(*image, entry) || !cycle_deadlines(*image, timing_entry) ||
+      !cycle_deadlines(*image, register_run_entry) || !register_run_boundaries(*image) ||
       !extended_timing() || !guarded_call() || !forward_targets()) {
     std::cerr << "Blackfin cycle-counter test failed\n";
     return EXIT_FAILURE;
