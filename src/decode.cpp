@@ -590,6 +590,10 @@ std::expected<MemorySlot, DecodeError> decode_slot(std::span<const std::byte, ha
   if (!decoded) { return std::unexpected(decoded.error()); }
   if (const auto *load = std::get_if<Load>(&decoded->operation)) { return *load; }
   if (const auto *store = std::get_if<Store>(&decoded->operation)) { return *store; }
+  if (const auto *dag = std::get_if<DagAdd>(&decoded->operation)) {
+    if (second) { return std::unexpected(DecodeError::invalid_encoding); }
+    return *dag;
+  }
   return std::unexpected(DecodeError::unsupported);
 }
 
@@ -606,6 +610,7 @@ std::uint64_t slot_writes(const MemorySlot &operation) noexcept {
     return register_bit(load->destination) | address_write(*load);
   }
   if (const auto *store = std::get_if<Store>(&operation)) { return address_write(*store); }
+  if (const auto *dag = std::get_if<DagAdd>(&operation)) { return register_bit(dag->index); }
   return 0;
 }
 
@@ -752,7 +757,6 @@ std::expected<Instruction, DecodeError> decode_register_alu(std::uint16_t prefix
   }
   const auto pointer_op = opcode & 7U;
   if (pointer_op == 2U) { return std::unexpected(DecodeError::invalid_encoding); }
-  if (pointer_op == 5U) { return std::unexpected(DecodeError::unsupported); }
   return Instruction{.size_bytes = halfword_bytes,
                      .operation = PointerCompute{
                          .destination = bank_register(Register::p0, prefix & data_register_mask),
@@ -791,12 +795,14 @@ std::expected<Instruction, DecodeError> decode_dag_memory(std::uint16_t prefix) 
   constexpr auto modify_immediate_mask = 0xfff0U;
   constexpr auto modify_immediate = 0x9f60U;
   if ((prefix & modify_register_mask) == modify_register) {
-    constexpr auto reverse_or_subtract = 0x0090U;
-    if ((prefix & reverse_or_subtract) != 0) { return std::unexpected(DecodeError::unsupported); }
+    constexpr auto subtract = 0x0010U;
+    constexpr auto reverse_carry = 0x0080U;
+    if ((prefix & subtract) != 0) { return std::unexpected(DecodeError::unsupported); }
     return Instruction{.size_bytes = halfword_bytes,
                        .operation =
                            DagAdd{.index = bank_register(Register::i0, prefix & 3U),
-                                  .modifier = bank_register(Register::m0, (prefix >> 2U) & 3U)}};
+                                  .modifier = bank_register(Register::m0, (prefix >> 2U) & 3U),
+                                  .reverse_carry = (prefix & reverse_carry) != 0}};
   }
   if ((prefix & modify_immediate_mask) == modify_immediate) {
     return std::unexpected(DecodeError::unsupported);

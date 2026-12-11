@@ -12,3 +12,11 @@
 .section .text.advance,"ax"
   I1 += M0;
   I1 += M1;
+
+.section .text.reverse,"ax"
+.rept 8
+  P4 += P0 (BREV);
+  I1 += M2 (BREV);
+.endr
+  I1 = P5;
+  MNOP || I1 += M2 (BREV) || R2 = [I1];
