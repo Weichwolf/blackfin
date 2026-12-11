@@ -418,6 +418,7 @@ RunResult Core::run_with_limit(std::uint64_t instruction_budget,
   auto cycle_budget = std::numeric_limits<std::uint64_t>::max();
   if (cycle) { cycle_budget = *cycle > initial_cycles ? *cycle - initial_cycles : 0; }
   state.execution = ExecutionState::yielded;
+  NativeExecution execution(state, impl_->bus);
   const NativeSpan *resolved{};
   while (remaining != 0 && impl_->yield == 0 &&
          state.progress.cycles - initial_cycles < cycle_budget) {
@@ -429,9 +430,9 @@ RunResult Core::run_with_limit(std::uint64_t instruction_budget,
       admitted = span != nullptr && span->accepts_entry(address);
     }
     const auto cycles_left = cycle_budget - (state.progress.cycles - initial_cycles);
-    const auto stop =
-        admitted ? span->block.run_entered(state, impl_->bus, remaining, impl_->yield, cycles_left)
-                 : Stop::wrong_entry;
+    const auto stop = admitted
+                          ? span->block.run_entered(execution, remaining, impl_->yield, cycles_left)
+                          : Stop::wrong_entry;
     if (stop == Stop::completed) { continue; }
     // A linear scan may have consumed this halfword as part of an instruction.
     // Give the consumer a chance to prepare the actual entry.
