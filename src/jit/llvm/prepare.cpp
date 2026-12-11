@@ -29,6 +29,7 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Value.h>
 #include <llvm/IR/Verifier.h>
+#include <llvm/Support/Alignment.h>
 #include <llvm/Support/Error.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/TargetSelect.h>
@@ -72,7 +73,8 @@ using NativeEntry = std::uint32_t (*)(std::uint32_t *,
                                       Dispatch,
                                       std::uint64_t *,
                                       const std::uint8_t *,
-                                      std::uint64_t);
+                                      std::uint64_t,
+                                      const RamReadWindow *);
 
 bool requires_supervisor(Register reg) noexcept {
   return reg >= Register::usp && reg <= Register::reti;
@@ -253,6 +255,7 @@ private:
   void store(const Store &operation);
   void store_at(llvm::Value *address, llvm::Value *value, StorePart part);
   llvm::Value *load_at(llvm::Value *address, MemoryWidth width, bool sign_extend = false);
+  llvm::Value *load_memory(llvm::Value *address, MemoryWidth width);
   llvm::Value *modified_index(Register reg, llvm::Value *position, llvm::Value *delta);
   void update_pointer(
       Register reg, llvm::Value *base, PointerUpdate action, MemoryWidth width, Register modifier);
@@ -286,6 +289,7 @@ private:
   llvm::Value *timer_deadline_;
   llvm::Value *latched_interrupts_;
   llvm::Value *cycle_budget_;
+  llvm::Value *read_window_;
   llvm::Value *entry_cycles_;
   llvm::BasicBlock *resume_;
   llvm::BasicBlock *exit_;
@@ -299,7 +303,9 @@ Lowering::Lowering(llvm::Module &module) : builder_(module.getContext()) {
   dispatch_type_ =
       llvm::FunctionType::get(builder_.getInt64Ty(), {pointer, word, word, word}, false);
   auto *const entry_type = llvm::FunctionType::get(
-      word, {pointer, pointer, pointer, pointer, pointer, pointer, builder_.getInt64Ty()}, false);
+      word,
+      {pointer, pointer, pointer, pointer, pointer, pointer, builder_.getInt64Ty(), pointer},
+      false);
   function_ =
       llvm::Function::Create(entry_type, llvm::Function::ExternalLinkage, entry_symbol, module);
   registers_ = function_->getArg(0);
@@ -309,6 +315,7 @@ Lowering::Lowering(llvm::Module &module) : builder_(module.getContext()) {
   remaining_ = function_->getArg(4);
   yield_ = function_->getArg(5);
   cycle_budget_ = function_->getArg(6);
+  read_window_ = function_->getArg(7);
   const auto new_block = [&module, this](const char *name) {
     return llvm::BasicBlock::Create(module.getContext(), name, function_);
   };
@@ -1317,13 +1324,63 @@ void Lowering::store_at(llvm::Value *address, llvm::Value *value, StorePart part
   }
 }
 
+RuntimeOperation read_operation(MemoryWidth width) noexcept {
+  switch (width) {
+    case MemoryWidth::byte: return RuntimeOperation::read_byte;
+    case MemoryWidth::halfword: return RuntimeOperation::read_halfword;
+    case MemoryWidth::word: return RuntimeOperation::read_word;
+  }
+  std::unreachable();
+}
+
+llvm::Value *Lowering::load_memory(llvm::Value *address, MemoryWidth width) {
+  const auto operation = read_operation(width);
+  if constexpr (std::endian::native != std::endian::little) {
+    return runtime_call(operation, address);
+  }
+  auto *const word = builder_.getInt32Ty();
+  auto *const wide = builder_.getInt64Ty();
+  const auto member = [this](std::size_t offset) {
+    return builder_.CreateInBoundsGEP(
+        builder_.getInt8Ty(), read_window_, builder_.getInt64(offset));
+  };
+  auto *const first = builder_.CreateLoad(wide, member(offsetof(RamReadWindow, first)));
+  auto *const last = builder_.CreateLoad(wide, member(offsetof(RamReadWindow, last)));
+  auto *const start = builder_.CreateZExt(address, wide);
+  const auto size = static_cast<std::uint32_t>(width);
+  auto *const end = builder_.CreateAdd(start, builder_.getInt64(size));
+  auto *const inside =
+      builder_.CreateAnd(builder_.CreateICmpUGE(start, first), builder_.CreateICmpULE(end, last));
+  auto &context = builder_.getContext();
+  auto *const direct = llvm::BasicBlock::Create(context, "ram.read", function_);
+  auto *const fallback = llvm::BasicBlock::Create(context, "bus.read", function_);
+  auto *const done = llvm::BasicBlock::Create(context, "read.done", function_);
+  builder_.CreateCondBr(inside, direct, fallback);
+  builder_.SetInsertPoint(direct);
+  auto *const base =
+      builder_.CreateLoad(builder_.getPtrTy(), member(offsetof(RamReadWindow, bytes)));
+  auto *const position =
+      builder_.CreateGEP(builder_.getInt8Ty(), base, builder_.CreateSub(start, first));
+  auto *const loaded =
+      builder_.CreateAlignedLoad(builder_.getIntNTy(size * 8), position, llvm::Align(1));
+  auto *const mapped = builder_.CreateZExtOrTrunc(loaded, word);
+  builder_.CreateBr(done);
+  builder_.SetInsertPoint(fallback);
+  auto *const value = runtime_call(operation, address);
+  auto *const external = builder_.GetInsertBlock();
+  builder_.CreateBr(done);
+  builder_.SetInsertPoint(done);
+  auto *const result = builder_.CreatePHI(word, 2);
+  result->addIncoming(mapped, direct);
+  result->addIncoming(value, external);
+  return result;
+}
+
 llvm::Value *Lowering::load_at(llvm::Value *address, MemoryWidth width, bool extend) {
   const auto size = static_cast<std::uint32_t>(width);
   fail_if(builder_.CreateIsNotNull(builder_.CreateAnd(address, size - 1U)), Stop::misaligned_load);
-  if (width == MemoryWidth::word) { return runtime_call(RuntimeOperation::read_word, address); }
-  const auto operation =
-      width == MemoryWidth::byte ? RuntimeOperation::read_byte : RuntimeOperation::read_halfword;
-  auto *const raw = runtime_call(operation, address);
+  auto *const raw = load_memory(address, width);
+  if (width == MemoryWidth::word) { return raw; }
   auto *const limited = builder_.CreateTrunc(raw, builder_.getIntNTy(8U * size));
   return extend ? builder_.CreateSExt(limited, builder_.getInt32Ty())
                 : builder_.CreateZExt(limited, builder_.getInt32Ty());
@@ -2030,13 +2087,16 @@ Stop PreparedBlock::run_from(State &state,
     if (pending != Stop::completed || state.registers.pc != address) { return pending; }
   }
   Runtime runtime{.state = state, .bus = bus};
-  const auto stop = static_cast<Stop>(implementation_->entry(state.registers.values.data(),
-                                                             &state,
-                                                             &runtime,
-                                                             &Runtime::dispatch,
-                                                             &remaining,
-                                                             &yield,
-                                                             cycle_budget));
+  static constexpr RamReadWindow empty_window;
+  const auto stop = static_cast<Stop>(
+      implementation_->entry(state.registers.values.data(),
+                             &state,
+                             &runtime,
+                             &Runtime::dispatch,
+                             &remaining,
+                             &yield,
+                             cycle_budget,
+                             bus.read_window == nullptr ? &empty_window : bus.read_window));
   if (stop == Stop::idle && state.progress.cycles >= state.timer.deadline) {
     const auto continuation = state.registers.pc;
     const auto active = state.events.active;

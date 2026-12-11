@@ -206,7 +206,8 @@ bool check_memory_fault_and_rebind() {
   std::array<std::byte, 2> tail{};
   Peripheral peripheral;
   const blackfin::Io io{.owner = &peripheral, .read = Peripheral::read};
-  blackfin::Core core(blackfin::Memory::window({.first = io_address + 2, .bytes = tail}), &io);
+  const std::array regions{blackfin::Ram{.first = io_address + 2, .bytes = tail}};
+  blackfin::Core core(blackfin::Memory::fixed_mapped(regions), &io);
   peripheral.core = &core;
   core.reset(entry);
   auto registers = core.registers();
@@ -222,6 +223,52 @@ bool check_memory_fault_and_rebind() {
   core.set_memory(blackfin::Memory::external());
   core.set_registers(registers);
   return core.run(1).execution == ExecutionState::yielded && peripheral.reads == 1;
+}
+
+bool check_fixed_reads_and_mapped_relocation() {
+  const std::array spans{
+      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(second)).first(2)}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image = blackfin::Core::compile({.identity = "fixed-reads", .variants = variants});
+  if (!image) { return false; }
+  constexpr auto core_interrupt_mask = 0xffe02104U;
+  alignas(std::uint32_t) std::array<std::byte, 5> backing{
+      std::byte{0}, std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
+  std::array<std::byte, 4> replacement{std::byte{5}, std::byte{6}, std::byte{7}, std::byte{8}};
+  std::array regions{blackfin::Ram{.first = ram_address, .bytes = std::span(backing).subspan(1)},
+                     blackfin::Ram{.first = core_interrupt_mask, .bytes = replacement}};
+  blackfin::Core core(blackfin::Memory::fixed_mapped(regions));
+  core.install(*image, 0);
+  const auto read = [&](std::uint32_t address, std::uint32_t expected) {
+    core.reset(entry);
+    auto registers = core.registers();
+    reg(registers, Register::p1) = address;
+    core.set_registers(registers);
+    const auto result = core.run(1);
+    registers = core.registers();
+    return result.execution == ExecutionState::yielded && result.progress.instructions == 1 &&
+           reg(registers, Register::r1) == expected;
+  };
+  constexpr auto original_word = 0x04030201U;
+  constexpr auto replacement_word = 0x08070605U;
+  if (!read(ram_address, original_word) ||
+      !read(core_interrupt_mask, blackfin::CoreEvents::reset_mask)) {
+    return false;
+  }
+  core.set_memory(blackfin::Memory::fixed_mapped(std::span(regions).last(1)));
+  if (!read(core_interrupt_mask, blackfin::CoreEvents::reset_mask)) { return false; }
+  core.set_memory(blackfin::Memory::mapped(regions));
+  regions.front().bytes = replacement;
+  if (!read(ram_address, replacement_word)) { return false; }
+  regions.front().readable = false;
+  core.set_memory(blackfin::Memory::fixed_mapped(regions));
+  core.reset(entry);
+  auto registers = core.registers();
+  reg(registers, Register::p1) = ram_address;
+  core.set_registers(registers);
+  const auto fault = core.run(1);
+  return fault.execution == ExecutionState::fault && fault.progress.instructions == 0 &&
+         fault.fault == blackfin::Fault{.reason = blackfin::FaultReason::memory, .address = entry};
 }
 
 bool check_mixed_width_entries() {
@@ -372,8 +419,9 @@ bool check_interrupt_latched_by_read() {
 
 int main() try {
   if (!run_images_after_compile_threads_exit() || !run_image() || !reject_invalid_memory() ||
-      !check_memory_fault_and_rebind() || !check_mixed_width_entries() ||
-      !check_external_interrupt_before_resuming() || !check_interrupt_latched_by_read()) {
+      !check_memory_fault_and_rebind() || !check_fixed_reads_and_mapped_relocation() ||
+      !check_mixed_width_entries() || !check_external_interrupt_before_resuming() ||
+      !check_interrupt_latched_by_read()) {
     std::cerr << "Blackfin public Core or Memory contract failed\n";
     return EXIT_FAILURE;
   }

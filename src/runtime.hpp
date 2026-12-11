@@ -4,6 +4,7 @@
 #include "blackfin/core.hpp"
 #include "blackfin/memory.hpp"
 
+#include <cstddef>
 #include <cstdint>
 
 namespace blackfin {
@@ -16,7 +17,14 @@ enum class BusOperation : std::uint8_t {
   system_sync
 };
 
+struct RamReadWindow {
+  const std::byte *bytes{};
+  std::uint64_t first{};
+  std::uint64_t last{};
+};
+
 struct Bus {
+  const RamReadWindow *read_window{};
   void *context{};
   bool (*access)(void *, BusOperation, std::uint32_t address, std::uint32_t value) noexcept {};
   // Provide the requested little-endian value in the low bits and return true on success.
