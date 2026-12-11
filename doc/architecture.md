@@ -80,12 +80,14 @@ retirement checks both bottoms before updating either counter. Shared bottoms
 honor loop 1 priority and let loop 0 count when loop 1 finishes.
 
 The LLVM lowering can retire runs of three to eight register instructions
-and scalar RAM loads together. The native guard checks for sufficient
-instruction and cycle budget, a clear yield request, a timer deadline
-beyond the run and no active hardware loop bottom inside it. Each grouped
-load checks alignment and membership in a fixed readable window. A load
-that needs the scalar path first retires the completed prefix. The scalar
-load then sees the exact guest PC and cycle count for I/O or a fault.
+and scalar RAM transfers together. The native guard checks the instruction
+and cycle budgets, the yield request, the timer deadline and active hardware
+loop bottoms. A run containing a store can retire an active loop bottom at
+its final instruction. Each grouped transfer checks alignment and its fixed
+RAM window. A grouped store also checks if the mapped write needs an observer.
+A transfer that needs scalar execution first retires the completed prefix.
+The scalar instruction then sees the exact guest PC and cycle count for I/O,
+a mapped-write notification or a fault.
 The last instruction in a run may be a conditional branch. The guard
 allows enough cycles for either outcome, and retirement uses the actual
 branch timing and the actual next PC.

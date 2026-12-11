@@ -562,14 +562,17 @@ bool check_fixed_write_notification() {
 
 bool check_mapped_write_range() {
   const std::array spans{
-      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(first)).subspan(2)}};
+      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(first))}};
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
   const auto image =
       blackfin::Core::compile({.identity = "mapped-write-range", .variants = variants});
   if (!image) { return false; }
 
   struct Notification {
+    blackfin::Core *core{};
     std::uint32_t address{};
+    std::uint32_t pc{};
+    std::uint64_t cycles{};
     unsigned count{};
   } notification;
 
@@ -579,13 +582,21 @@ bool check_mapped_write_range() {
                             [](void *owner, std::uint32_t address, blackfin::MemoryWidth) noexcept {
                               auto &received = *static_cast<Notification *>(owner);
                               received.address = address;
+                              received.pc = received.core->registers().pc;
+                              received.cycles = received.core->progress().cycles;
                               ++received.count;
                             },
                         .mapped_write_range = &watched};
   std::array<std::byte, 8> backing{};
   const std::array regions{blackfin::Ram{.first = ram_address, .bytes = backing}};
-  constexpr auto stored = std::byte{0x17};
-  constexpr auto word = 0x17171717U;
+  constexpr std::array expected{std::byte{1},
+                                std::byte{},
+                                std::byte{},
+                                std::byte{},
+                                std::byte{1},
+                                std::byte{},
+                                std::byte{},
+                                std::byte{}};
 
   struct Case {
     blackfin::MappedWriteRange range;
@@ -604,20 +615,35 @@ bool check_mapped_write_range() {
     core.install(*image, 0);
     for (const auto &test : cases) {
       watched = test.range;
-      notification = {};
+      notification = {.core = &core};
       backing.fill(std::byte{0});
       core.reset(entry);
       auto registers = core.registers();
       reg(registers, Register::p0) = ram_address;
-      reg(registers, Register::r0) = word;
       core.set_registers(registers);
-      const auto result = core.run(3);
+      const auto result = core.run(4);
       const auto count = test.notified_address == 0 ? 0U : 1U;
-      if (result.execution != ExecutionState::transfer || result.progress.instructions != 2 ||
+      const auto cycles = count == 0 ? 0U : 1U + (test.notified_address - ram_address) / 4;
+      if (result.execution != ExecutionState::transfer ||
+          result.progress != blackfin::Progress{.instructions = 3, .cycles = 3} ||
           notification.count != count || notification.address != test.notified_address ||
-          !std::ranges::all_of(backing, [](std::byte value) { return value == stored; })) {
+          notification.pc != (count == 0 ? 0U : entry + 2 * cycles) ||
+          notification.cycles != cycles || backing != expected) {
         return false;
       }
+    }
+    core.reset(entry);
+    auto registers = core.registers();
+    reg(registers, Register::p0) = ram_address + 1;
+    core.set_registers(registers);
+    const auto fault = core.run(4);
+    registers = core.registers();
+    if (fault.execution != ExecutionState::fault ||
+        fault.progress != blackfin::Progress{.instructions = 1, .cycles = 1} ||
+        fault.fault != blackfin::Fault{.reason = blackfin::FaultReason::misaligned_store,
+                                       .address = entry + 2} ||
+        reg(registers, Register::r0) != 1 || backing != expected || notification.count != 0) {
+      return false;
     }
   }
   return true;

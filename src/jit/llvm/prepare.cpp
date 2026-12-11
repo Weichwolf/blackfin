@@ -117,6 +117,11 @@ bool can_group(const Instruction &decoded) noexcept {
     return std::endian::native == std::endian::little && plain_register(load->destination) &&
            (plain_register(address) || (address >= Register::i0 && address <= Register::i3));
   }
+  if (const auto *store = std::get_if<Store>(&op)) {
+    const auto address = store->address;
+    return std::endian::native == std::endian::little && plain_register(store->source) &&
+           (plain_register(address) || (address >= Register::i0 && address <= Register::i3));
+  }
   if (const auto *move = std::get_if<RegisterMove>(&op)) {
     return plain_register(move->source) && plain_register(move->destination);
   }
@@ -260,9 +265,17 @@ private:
   llvm::Value *nz(llvm::Value *value);
   llvm::Value *flag(llvm::Value *condition, std::uint32_t bits);
   void update_status(std::uint32_t mask, llvm::Value *bits);
-  void store(const Store &operation);
-  void store_at(llvm::Value *address, llvm::Value *value, StorePart part);
-  void store_memory(llvm::Value *address, MemoryWidth width, llvm::Value *value);
+  void store(const Store &operation, llvm::BasicBlock *retry = nullptr);
+  void store_at(llvm::Value *address,
+                llvm::Value *value,
+                StorePart part,
+                llvm::BasicBlock *retry = nullptr);
+  void store_memory(llvm::Value *address,
+                    MemoryWidth width,
+                    llvm::Value *value,
+                    llvm::BasicBlock *retry);
+  void
+  require_aligned(llvm::Value *address, MemoryWidth width, Stop fault, llvm::BasicBlock *retry);
   llvm::Value *ram_position(llvm::Value *windows,
                             std::uint32_t size,
                             llvm::Value *address,
@@ -1340,12 +1353,29 @@ MemoryWidth store_width(StorePart part) noexcept {
   std::unreachable();
 }
 
-void Lowering::store_at(llvm::Value *address, llvm::Value *value, StorePart part) {
-  const auto width = store_width(part);
+void Lowering::require_aligned(llvm::Value *address,
+                               MemoryWidth width,
+                               Stop fault,
+                               llvm::BasicBlock *retry) {
   const auto mask = static_cast<std::uint32_t>(width) - 1U;
-  fail_if(builder_.CreateIsNotNull(builder_.CreateAnd(address, mask)), Stop::misaligned_store);
+  const auto misaligned = builder_.CreateIsNotNull(builder_.CreateAnd(address, mask));
+  if (retry == nullptr) {
+    fail_if(misaligned, fault);
+  } else {
+    auto *const aligned = llvm::BasicBlock::Create(builder_.getContext(), "ram.aligned", function_);
+    builder_.CreateCondBr(misaligned, retry, aligned);
+    builder_.SetInsertPoint(aligned);
+  }
+}
+
+void Lowering::store_at(llvm::Value *address,
+                        llvm::Value *value,
+                        StorePart part,
+                        llvm::BasicBlock *retry) {
+  const auto width = store_width(part);
+  require_aligned(address, width, Stop::misaligned_store, retry);
   if (part == StorePart::high_half) { value = builder_.CreateLShr(value, 16U); }
-  store_memory(address, width, value);
+  store_memory(address, width, value, retry);
 }
 
 RuntimeOperation write_operation(MemoryWidth width) noexcept {
@@ -1394,7 +1424,10 @@ llvm::Value *Lowering::ram_position(llvm::Value *windows,
   return selected;
 }
 
-void Lowering::store_memory(llvm::Value *address, MemoryWidth width, llvm::Value *value) {
+void Lowering::store_memory(llvm::Value *address,
+                            MemoryWidth width,
+                            llvm::Value *value,
+                            llvm::BasicBlock *retry) {
   const auto operation = write_operation(width);
   const auto size = static_cast<std::uint32_t>(width);
   auto *const word = builder_.getInt32Ty();
@@ -1416,10 +1449,15 @@ void Lowering::store_memory(llvm::Value *address, MemoryWidth width, llvm::Value
   };
   auto *const position =
       ram_position(member(offsetof(NativeWrites, windows)), size, address, *direct);
-  fallback();
-  builder_.CreateBr(done);
+  if (retry == nullptr) {
+    fallback();
+    builder_.CreateBr(done);
+  } else {
+    builder_.CreateBr(retry);
+  }
   builder_.SetInsertPoint(direct);
-  builder_.CreateAlignedStore(written, position, llvm::Align(1));
+  const auto commit = [&] { builder_.CreateAlignedStore(written, position, llvm::Align(1)); };
+  if (retry == nullptr) { commit(); }
   auto *const pointer = builder_.getPtrTy();
   auto *const io = builder_.CreateLoad(pointer, member(offsetof(NativeWrites, io)));
   auto *const check_callback = llvm::BasicBlock::Create(context, "ram.check.notify", function_);
@@ -1452,15 +1490,20 @@ void Lowering::store_memory(llvm::Value *address, MemoryWidth width, llvm::Value
   auto *const callback = builder_.CreateLoad(pointer, binding(offsetof(Io, on_mapped_write)));
   builder_.CreateCondBr(builder_.CreateIsNotNull(callback), notify, done);
   builder_.SetInsertPoint(notify);
-  auto *const owner = builder_.CreateLoad(pointer, binding(offsetof(Io, owner)));
-  auto *const byte = builder_.getInt8Ty();
-  auto *const signature =
-      llvm::FunctionType::get(builder_.getVoidTy(), {pointer, word, byte}, false);
-  auto *const call = builder_.CreateCall(
-      signature, callback, {owner, address, builder_.getInt8(static_cast<std::uint8_t>(width))});
-  call->addParamAttr(2, llvm::Attribute::ZExt);
-  builder_.CreateBr(done);
+  if (retry == nullptr) {
+    auto *const owner = builder_.CreateLoad(pointer, binding(offsetof(Io, owner)));
+    auto *const byte = builder_.getInt8Ty();
+    auto *const signature =
+        llvm::FunctionType::get(builder_.getVoidTy(), {pointer, word, byte}, false);
+    auto *const call = builder_.CreateCall(
+        signature, callback, {owner, address, builder_.getInt8(static_cast<std::uint8_t>(width))});
+    call->addParamAttr(2, llvm::Attribute::ZExt);
+    builder_.CreateBr(done);
+  } else {
+    builder_.CreateBr(retry);
+  }
   builder_.SetInsertPoint(done);
+  if (retry != nullptr) { commit(); }
 }
 
 RuntimeOperation read_operation(MemoryWidth width) noexcept {
@@ -1562,14 +1605,7 @@ llvm::Value *Lowering::load_at(llvm::Value *address,
                                llvm::BasicBlock *retry,
                                std::uint32_t prefix_cycles) {
   const auto size = static_cast<std::uint32_t>(width);
-  auto *const misaligned = builder_.CreateIsNotNull(builder_.CreateAnd(address, size - 1U));
-  if (retry != nullptr) {
-    auto *const aligned = llvm::BasicBlock::Create(builder_.getContext(), "ram.aligned", function_);
-    builder_.CreateCondBr(misaligned, retry, aligned);
-    builder_.SetInsertPoint(aligned);
-  } else {
-    fail_if(misaligned, Stop::misaligned_load);
-  }
+  require_aligned(address, width, Stop::misaligned_load, retry);
   auto *const raw = load_memory(address, width, retry, prefix_cycles);
   if (width == MemoryWidth::word) { return raw; }
   auto *const limited = builder_.CreateTrunc(raw, builder_.getIntNTy(8U * size));
@@ -1611,11 +1647,11 @@ void Lowering::update_pointer(
   write(reg, next);
 }
 
-void Lowering::store(const Store &operation) {
+void Lowering::store(const Store &operation, llvm::BasicBlock *retry) {
   auto *const base = read(operation.address);
   auto *const address = builder_.CreateAdd(
       base, builder_.getInt32(static_cast<std::uint32_t>(operation.displacement)));
-  store_at(address, read(operation.source), operation.part);
+  store_at(address, read(operation.source), operation.part, retry);
   update_pointer(
       operation.address, base, operation.update, store_width(operation.part), operation.modifier);
 }
@@ -2082,11 +2118,17 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
     safe = builder_.CreateAnd(
         safe, builder_.CreateIsNotNull(builder_.CreateLoad(builder_.getInt32Ty(), end_offset)));
   }
+  const bool has_store = std::ranges::any_of(
+      decoded, [](const Instruction &op) { return std::holds_alternative<Store>(op.operation); });
+  const auto last_address = pc - static_cast<std::uint32_t>(decoded.back().size_bytes);
+  // A store group can retire a hardware loop at its last instruction.
+  // An earlier active bottom still requires scalar execution.
+  const auto before_bottom = (has_store ? last_address : pc) - address;
   for (const unsigned index : {0U, 1U}) {
     auto *const relative_bottom =
         builder_.CreateSub(read(loop_register(Register::lb0, index)), builder_.getInt32(address));
     auto *const outside_run =
-        builder_.CreateICmpUGE(relative_bottom, builder_.getInt32(pc - address));
+        builder_.CreateICmpUGE(relative_bottom, builder_.getInt32(before_bottom));
     auto *const inactive = builder_.CreateIsNull(read(loop_register(Register::lc0, index)));
     safe = builder_.CreateAnd(safe, builder_.CreateOr(outside_run, inactive));
   }
@@ -2097,12 +2139,14 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
   std::uint32_t retired_cycles{};
   for (std::size_t index = 0; index < prefix.size(); ++index) {
     const auto &op = prefix[index];
-    if (const auto *read = std::get_if<Load>(&op.operation)) {
+    const auto *const read = std::get_if<Load>(&op.operation);
+    const auto *const write = std::get_if<Store>(&op.operation);
+    if (read != nullptr || write != nullptr) {
       auto *const fast = builder_.GetInsertBlock();
       auto *const retry = llvm::BasicBlock::Create(context, "ram.retry", function_, exit_);
       builder_.SetInsertPoint(retry);
       // The guard covered the whole run. Publish only the completed prefix
-      // before the scalar load observes the PC and cycles or raises a fault.
+      // before the scalar access observes the PC and cycles or raises a fault.
       if (index != 0) {
         advance_cycles(builder_.getInt32(retired_cycles));
         builder_.CreateStore(builder_.getInt32(current), pc_);
@@ -2110,14 +2154,18 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
       }
       builder_.CreateBr(scalar_entries[index]);
       builder_.SetInsertPoint(fast);
-      load(*read, retry, retired_cycles);
+      if (read != nullptr) {
+        load(*read, retry, retired_cycles);
+      } else {
+        store(*write, retry);
+      }
     } else {
       effects(current, op);
     }
     retired_cycles += nominal_cycles(op);
     current += static_cast<std::uint32_t>(op.size_bytes);
   }
-  llvm::Value *next_pc = builder_.getInt32(pc);
+  auto *next_pc = has_store ? next_address(last_address, pc) : builder_.getInt32(pc);
   llvm::Value *elapsed_cycles = builder_.getInt32(retired_cycles);
   llvm::ConstantInt *target = nullptr;
   if (branch != nullptr) {
@@ -2129,7 +2177,7 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
   advance_cycles(elapsed_cycles);
   builder_.CreateStore(next_pc, pc_);
   builder_.CreateStore(builder_.CreateSub(remaining, budget), remaining_);
-  if (target != nullptr) {
+  if (target != nullptr || has_store) {
     dispatch_next(*next_pc, pc, target, true);
   } else {
     builder_.CreateBr(next_);

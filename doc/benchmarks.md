@@ -102,6 +102,28 @@ and all 13,209 K6 interrupts. In a separate SR-18 replay, borrowing
 stable lookup handles reduced the post-boot host instruction count from
 21.308 to 20.808 billion across the same 1,315 steps.
 
+## Fixed RAM stores in guarded runs
+
+Two alternating pairs on logical CPU 2 measured these host instruction
+counts per guest instruction. The full check reproduced every kernel's
+result, timing counts and all 13,209 K6 interrupts. Grouping the short copy
+loop in K5 includes retirement of its hardware loop bottom.
+
+| Kernel | Before | After |
+| --- | ---: | ---: |
+| K1 FIR | 58.316 | 58.316 |
+| K2 biquads | 24.256 | 22.343 |
+| K3 FFT | 28.763 | 28.336 |
+| K4 indirect control | 21.577 | 21.577 |
+| K5 checked copy | 61.992 | 47.663 |
+| K6 FIR with deadlines and interrupts | 59.632 | 59.628 |
+
+Two paired SR-18 firmware replays used 20.141 billion host instructions
+after startup, down from 20.808 billion. Cold compilation and warm loading
+preserved all 262,796 timestamped SPORT0 words and 133,509 PCM frames.
+The 1,315 post-boot steps in both candidate runs exceeded the 1.451 ms
+period for 64 frames at 44.1 kHz.
+
 ```sh
 cmake --preset release
 cmake --build --preset release --target blackfin-kernels
