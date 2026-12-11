@@ -623,11 +623,11 @@ bool check_mapped_write_range() {
       core.set_registers(registers);
       const auto result = core.run(4);
       const auto count = test.notified_address == 0 ? 0U : 1U;
-      const auto cycles = count == 0 ? 0U : 1U + (test.notified_address - ram_address) / 4;
+      const auto cycles = count == 0 ? 0U : 1U + ((test.notified_address - ram_address) / 4);
       if (result.execution != ExecutionState::transfer ||
           result.progress != blackfin::Progress{.instructions = 3, .cycles = 3} ||
           notification.count != count || notification.address != test.notified_address ||
-          notification.pc != (count == 0 ? 0U : entry + 2 * cycles) ||
+          notification.pc != (count == 0 ? 0U : entry + (2 * cycles)) ||
           notification.cycles != cycles || backing != expected) {
         return false;
       }
