@@ -74,6 +74,15 @@ guest instruction and cycle totals, and all K6 interrupt deliveries.
 | K5 checked copy | 61.992 | 61.992 |
 | K6 FIR with deadlines and interrupts | 59.572 | 59.572 |
 
+## Conditional branches in guarded runs
+
+Two alternating Release pairs on logical CPU 2 reproduced the host
+instruction counts per guest instruction and the native code sizes for
+all six kernels after admitting conditional branches at the end of
+guarded runs. The full reference check preserved each output and timing
+count, including all 13,209 K6 interrupts. The SR-18 firmware replay
+exercises the additional grouped branches.
+
 ```sh
 cmake --preset release
 cmake --build --preset release --target blackfin-kernels

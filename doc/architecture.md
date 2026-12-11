@@ -82,6 +82,9 @@ beyond the run and no active hardware loop bottom inside it. Each grouped
 load checks alignment and membership in a fixed readable window. A load
 that needs the scalar path first retires the completed prefix. The scalar
 load then sees the exact guest PC and cycle count for I/O or a fault.
+The last instruction in a run may be a conditional branch. The guard
+allows enough cycles for either outcome, and retirement uses the actual
+branch timing and the actual next PC.
 Entry inside the run and a guard that fails both use individual
 instruction retirement.
 

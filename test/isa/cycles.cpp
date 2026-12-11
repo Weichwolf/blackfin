@@ -19,6 +19,7 @@ constexpr auto entry = 0x1000U;
 constexpr auto timing_entry = 0x1100U;
 constexpr auto guarded_call_entry = 0x1200U;
 constexpr auto register_run_entry = 0x1800U;
+constexpr auto guarded_conditional_entry = 0x1900U;
 
 // GNU as 2.42, -mcpu=bf531, from cycles.s. Omit the alignment NOP.
 constexpr auto code = std::to_array<std::uint8_t>(
@@ -51,6 +52,8 @@ constexpr auto overlapping_target_code = std::to_array<std::uint8_t>(
 // R0 += 1, R1 += 3, R2 += 1, R0 += 2.
 constexpr auto register_run_code =
     std::to_array<std::uint8_t>({0x08, 0x64, 0x19, 0x64, 0x0a, 0x64, 0x10, 0x64});
+constexpr auto guarded_conditional_code =
+    std::to_array<std::uint8_t>({0x08, 0x64, 0x10, 0x0c, 0x02, 0x18, 0x11, 0x64, 0x22, 0x64});
 
 std::uint32_t reg(const Registers &registers, Register name) noexcept {
   return registers.values[static_cast<std::size_t>(name)];
@@ -102,15 +105,23 @@ bool nominal_timing(const blackfin::NativeImage &image) {
          reg(core.registers(), Register::cycles) == measured_counter + 1;
 }
 
-bool cycle_deadlines(const blackfin::NativeImage &image, std::uint32_t address) {
+bool cycle_deadlines(const blackfin::NativeImage &image,
+                     std::uint32_t address,
+                     std::uint32_t initial_r0 = 0) {
   blackfin::Core stepped;
   blackfin::Core bounded;
   stepped.install(image, 0);
   bounded.install(image, 0);
+  const auto start = [address, initial_r0](blackfin::Core &core) {
+    core.reset(address);
+    auto registers = core.registers();
+    registers.values[static_cast<std::size_t>(Register::r0)] = initial_r0;
+    core.set_registers(registers);
+  };
   constexpr auto last_deadline = 26U;
   for (std::uint64_t deadline = 0; deadline <= last_deadline; ++deadline) {
-    stepped.reset(address);
-    bounded.reset(address);
+    start(stepped);
+    start(bounded);
     static_cast<void>(stepped.run(0));
     while (stepped.progress().cycles < deadline) {
       if (stepped.run(1).execution != ExecutionState::yielded) { break; }
@@ -127,8 +138,8 @@ bool cycle_deadlines(const blackfin::NativeImage &image, std::uint32_t address) 
       }
     }
   }
-  stepped.reset(address);
-  bounded.reset(address);
+  start(stepped);
+  start(bounded);
   constexpr auto instruction_limit = 3U;
   const auto expected = stepped.run(instruction_limit);
   const auto limited = bounded.run_until(last_deadline, instruction_limit);
@@ -331,13 +342,17 @@ int main() {
       blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(code))},
       blackfin::CodeSpan{.address = timing_entry, .bytes = std::as_bytes(std::span(timing_code))},
       blackfin::CodeSpan{.address = register_run_entry,
-                         .bytes = std::as_bytes(std::span(register_run_code))}};
+                         .bytes = std::as_bytes(std::span(register_run_code))},
+      blackfin::CodeSpan{.address = guarded_conditional_entry,
+                         .bytes = std::as_bytes(std::span(guarded_conditional_code))}};
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
   const auto image = blackfin::Core::compile({.identity = "cycle-counter", .variants = variants});
   if (!image || !read_counter(*image) || !nominal_timing(*image) ||
       !cycle_deadlines(*image, entry) || !cycle_deadlines(*image, timing_entry) ||
       !cycle_deadlines(*image, register_run_entry) || !register_run_boundaries(*image) ||
-      !extended_timing() || !guarded_call() || !forward_targets()) {
+      !cycle_deadlines(*image, guarded_conditional_entry) ||
+      !cycle_deadlines(*image, guarded_conditional_entry, 1) || !extended_timing() ||
+      !guarded_call() || !forward_targets()) {
     std::cerr << "Blackfin cycle-counter test failed\n";
     return EXIT_FAILURE;
   }
