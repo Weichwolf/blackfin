@@ -349,7 +349,7 @@ enum class DspWordShiftMode : std::uint8_t { arithmetic, saturating_arithmetic, 
 struct DspWordShift {
   Register destination;
   Register source;
-  Register count;
+  std::variant<std::int32_t, Register> count;
   DspWordShiftMode mode;
   bool operator==(const DspWordShift &) const = default;
 };
