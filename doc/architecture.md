@@ -60,12 +60,14 @@ undefined reset values start at zero in the model. A programmed zero count
 expires on the next prescaled tick.
 [Blackfin hardware reference, core timer](https://www.analog.com/media/en/dsp-documentation/processor-manuals/ADSP-BF533_hwr_rev3.6.pdf#page=663)
 
-`Memory` describes borrowed byte-addressed RAM. The core checks alignment and
-window permissions before accessing RAM, and dispatches unmapped addresses to
-`Io`. Each callback transfers one guest value of the requested width. A rejected
-scalar read leaves its destination and post-update pointer unchanged. A failed
-access or alignment fault leaves the PC at the faulting instruction. `CSYNC`
-and `SSYNC` invoke the synchronization callback when present.
+`Memory` describes borrowed byte-addressed RAM. The core checks guest alignment
+and window permissions before transferring little-endian values of the
+requested width. The host backing span can start at any byte. The core
+dispatches unmapped addresses to `Io`. Each callback transfers one guest value
+of the requested width. A rejected scalar read leaves its destination and
+post-update pointer unchanged. A failed access or alignment fault leaves the
+PC at the faulting instruction. `CSYNC` and `SSYNC` invoke the synchronization
+callback when present.
 
 A supported 8-byte parallel bundle uses the register values from its entry.
 Memory callbacks run in slot order. The core commits the bundle's register
