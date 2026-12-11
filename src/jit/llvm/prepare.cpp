@@ -69,7 +69,8 @@ constexpr auto starts_per_word = static_cast<unsigned>(std::numeric_limits<std::
 constexpr auto accumulator_bits = 40U;
 constexpr auto condition_flag = 1U << 5U;
 constexpr auto cycle_counter_enable = 1U << 1U;
-constexpr std::size_t maximum_guarded_run = 8;
+constexpr std::size_t standard_guarded_run = 8;
+constexpr std::size_t maximum_guarded_run = 12;
 constexpr auto mispredicted_cycles = 9U;
 constexpr auto entry_symbol = "blackfin_block";
 
@@ -2269,8 +2270,14 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
 
 void Lowering::instructions(std::uint32_t address, std::span<const Instruction> decoded) {
   constexpr std::size_t minimum_run = 3;
+  // Longer guards amortize retirement in blocks with repeated DSP products.
+  const auto products = std::ranges::count_if(decoded, [](const Instruction &op) {
+    return !op.memory_slots && (std::holds_alternative<DspMac>(op.operation) ||
+                                std::holds_alternative<DspMultiply>(op.operation));
+  });
+  const auto limit = products >= 2 ? maximum_guarded_run : standard_guarded_run;
   while (!decoded.empty()) {
-    const auto prefix = decoded.first(std::min(decoded.size(), maximum_guarded_run));
+    const auto prefix = decoded.first(std::min(decoded.size(), limit));
     const auto boundary = std::ranges::find_if_not(prefix, can_group);
     auto count = static_cast<std::size_t>(boundary - prefix.begin());
     if (boundary != prefix.end() && can_end_group(*boundary)) { ++count; }

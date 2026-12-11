@@ -53,9 +53,11 @@ constexpr auto far_target_code = std::to_array<std::uint8_t>(
 // The taken branch enters the second halfword of a 32-bit immediate load.
 constexpr auto overlapping_target_code = std::to_array<std::uint8_t>(
     {0x00, 0x0c, 0x03, 0x18, 0x60, 0x00, 0x08, 0xe1, 0x19, 0x64, 0x51, 0x00});
-// R0 += 1, R1 += 3, R2 += 1, R0 += 2.
-constexpr auto register_run_code =
-    std::to_array<std::uint8_t>({0x08, 0x64, 0x19, 0x64, 0x0a, 0x64, 0x10, 0x64});
+constexpr auto register_run_code = std::to_array<std::uint8_t>({
+    0x08, 0x64, 0x19, 0x64, 0x0a, 0x64, 0x10, 0x64, 0x0b, 0x64, 0x0b, 0x64,
+    0x0b, 0x64, 0x0b, 0x64, 0x0b, 0x64, 0x0b, 0x64, 0x0b, 0x64, 0x0b, 0x64,
+    0x0b, 0x64, 0x00, 0xc3, 0x01, 0x21, 0x00, 0xc3, 0x41, 0x21,
+});
 constexpr auto guarded_conditional_code =
     std::to_array<std::uint8_t>({0x08, 0x64, 0x10, 0x0c, 0x02, 0x18, 0x11, 0x64, 0x22, 0x64});
 constexpr auto guarded_direct_code =
@@ -156,7 +158,6 @@ bool cycle_deadlines(const blackfin::NativeImage &image,
 }
 
 bool register_run_boundaries(const blackfin::NativeImage &image) {
-  constexpr auto loop_bottom = register_run_entry + 2U;
   constexpr auto counter_low = 0xfffffffdU;
   blackfin::Core core;
   core.install(image, 0);
@@ -165,29 +166,47 @@ bool register_run_boundaries(const blackfin::NativeImage &image) {
   registers.values[static_cast<std::size_t>(Register::syscfg)] |= 2U;
   registers.values[static_cast<std::size_t>(Register::cycles)] = counter_low;
   core.set_registers(registers);
-  const auto run = core.run(8);
+  const auto run = core.run(16);
   if (run.execution != ExecutionState::transfer ||
-      run.progress != blackfin::Progress{.instructions = 4, .cycles = 4} ||
+      run.progress != blackfin::Progress{.instructions = 15, .cycles = 15} ||
       core.registers().pc != register_run_entry + register_run_code.size() ||
-      reg(core.registers(), Register::r0) != 3 || reg(core.registers(), Register::cycles) != 1 ||
-      core.registers().cycles_high != 1) {
+      reg(core.registers(), Register::r0) != 3 || reg(core.registers(), Register::r3) != 9 ||
+      reg(core.registers(), Register::r4) != 9 || reg(core.registers(), Register::r5) != 9 ||
+      reg(core.registers(), Register::cycles) != 12 || core.registers().cycles_high != 1) {
     return false;
   }
 
+  constexpr auto early_loop_bottom = register_run_entry + 2U;
+  constexpr auto late_loop_bottom = register_run_entry + (2U * 9U);
+  constexpr auto early_loop_cycles = 17U;
+  constexpr auto late_loop_cycles = 25U;
+  constexpr auto late_loop_counter = 22U;
+  constexpr auto early_product = 24U;
+  constexpr auto late_product = 36U;
+  constexpr auto loop_budget = 32U;
   for (const auto [count, top, bottom] :
        {std::array{Register::lc0, Register::lt0, Register::lb0},
         std::array{Register::lc1, Register::lt1, Register::lb1}}) {
+    const bool late = count == Register::lc1;
     auto loop = registers;
     loop.values[static_cast<std::size_t>(count)] = 2;
     loop.values[static_cast<std::size_t>(top)] = register_run_entry;
-    loop.values[static_cast<std::size_t>(bottom)] = loop_bottom;
+    loop.values[static_cast<std::size_t>(bottom)] = late ? late_loop_bottom : early_loop_bottom;
     core.reset(register_run_entry);
     core.set_registers(loop);
-    const auto result = core.run(8);
+    const auto result = core.run(loop_budget);
+    const auto expected_cycles = late ? late_loop_cycles : early_loop_cycles;
+    const auto expected_product = late ? late_product : early_product;
     if (result.execution != ExecutionState::transfer ||
-        result.progress != blackfin::Progress{.instructions = 6, .cycles = 6} ||
-        reg(core.registers(), Register::r0) != 4 || reg(core.registers(), Register::r1) != 6 ||
-        reg(core.registers(), count) != 0 || reg(core.registers(), Register::cycles) != 3 ||
+        result.progress !=
+            blackfin::Progress{.instructions = expected_cycles, .cycles = expected_cycles} ||
+        reg(core.registers(), Register::r0) != (late ? 6U : 4U) ||
+        reg(core.registers(), Register::r1) != 6 ||
+        reg(core.registers(), Register::r3) != (late ? 15U : 9U) ||
+        reg(core.registers(), Register::r4) != expected_product ||
+        reg(core.registers(), Register::r5) != expected_product ||
+        reg(core.registers(), count) != 0 ||
+        reg(core.registers(), Register::cycles) != (late ? late_loop_counter : 14U) ||
         core.registers().cycles_high != 1) {
       return false;
     }
