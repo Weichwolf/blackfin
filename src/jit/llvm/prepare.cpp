@@ -63,14 +63,11 @@ constexpr auto cycle_counter_enable = 1U << 1U;
 constexpr auto entry_symbol = "blackfin_block";
 using Dispatch = decltype(&Runtime::dispatch);
 using NativeEntry = std::uint32_t (*)(std::uint32_t *,
-                                      std::uint32_t *,
+                                      State *,
                                       Runtime *,
                                       Dispatch,
                                       std::uint64_t *,
                                       const std::uint8_t *,
-                                      std::uint32_t *,
-                                      std::uint64_t *,
-                                      const std::uint64_t *,
                                       std::uint64_t);
 
 bool requires_supervisor(Register reg) noexcept {
@@ -156,7 +153,7 @@ private:
   void write(Register reg, llvm::Value *value);
   void latch_cycle_high(Register source);
   llvm::Value *advance_cycles(llvm::Value *elapsed);
-  llvm::Value *poll_timer(llvm::Value &cycle, llvm::Value *next_pc);
+  llvm::Value *poll_events(llvm::Value &cycle, llvm::Value *next_pc, bool check_interrupts);
   bool memory_slot(const MemorySlot &slot);
   bool parallel(std::uint32_t address,
                 const Instruction &decoded,
@@ -257,6 +254,7 @@ private:
   llvm::Value *cycles_high_;
   llvm::Value *elapsed_cycles_;
   llvm::Value *timer_deadline_;
+  llvm::Value *latched_interrupts_;
   llvm::Value *cycle_budget_;
   llvm::Value *entry_cycles_;
   llvm::BasicBlock *resume_;
@@ -270,30 +268,17 @@ Lowering::Lowering(llvm::Module &module) : builder_(module.getContext()) {
   auto *const word = builder_.getInt32Ty();
   dispatch_type_ =
       llvm::FunctionType::get(builder_.getInt64Ty(), {pointer, word, word, word}, false);
-  auto *const entry_type = llvm::FunctionType::get(word,
-                                                   {pointer,
-                                                    pointer,
-                                                    pointer,
-                                                    pointer,
-                                                    pointer,
-                                                    pointer,
-                                                    pointer,
-                                                    pointer,
-                                                    pointer,
-                                                    builder_.getInt64Ty()},
-                                                   false);
+  auto *const entry_type = llvm::FunctionType::get(
+      word, {pointer, pointer, pointer, pointer, pointer, pointer, builder_.getInt64Ty()}, false);
   function_ =
       llvm::Function::Create(entry_type, llvm::Function::ExternalLinkage, entry_symbol, module);
   registers_ = function_->getArg(0);
-  pc_ = function_->getArg(1);
+  auto *const state = function_->getArg(1);
   runtime_ = function_->getArg(2);
   dispatch_ = function_->getArg(3);
   remaining_ = function_->getArg(4);
   yield_ = function_->getArg(5);
-  cycles_high_ = function_->getArg(6);
-  elapsed_cycles_ = function_->getArg(7);
-  timer_deadline_ = function_->getArg(8);
-  cycle_budget_ = function_->getArg(9);
+  cycle_budget_ = function_->getArg(6);
   const auto new_block = [&module, this](const char *name) {
     return llvm::BasicBlock::Create(module.getContext(), name, function_);
   };
@@ -302,6 +287,14 @@ Lowering::Lowering(llvm::Module &module) : builder_(module.getContext()) {
   next_ = new_block("guest");
   exit_ = new_block("exit");
   builder_.SetInsertPoint(entry);
+  const auto state_member = [this, state](std::size_t offset) {
+    return builder_.CreateInBoundsGEP(builder_.getInt8Ty(), state, builder_.getInt64(offset));
+  };
+  pc_ = state_member(offsetof(State, registers) + offsetof(Registers, pc));
+  cycles_high_ = state_member(offsetof(State, registers) + offsetof(Registers, cycles_high));
+  elapsed_cycles_ = state_member(offsetof(State, progress) + offsetof(Progress, cycles));
+  timer_deadline_ = state_member(offsetof(State, timer) + offsetof(CoreTimer, deadline));
+  latched_interrupts_ = state_member(offsetof(State, events) + offsetof(CoreEvents, latched));
   entry_cycles_ = builder_.CreateLoad(builder_.getInt64Ty(), elapsed_cycles_);
   builder_.CreateBr(resume_);
   builder_.SetInsertPoint(resume_);
@@ -359,13 +352,19 @@ llvm::Value *Lowering::advance_cycles(llvm::Value *elapsed) {
   return cycle;
 }
 
-llvm::Value *Lowering::poll_timer(llvm::Value &cycle, llvm::Value *next_pc) {
+llvm::Value *
+Lowering::poll_events(llvm::Value &cycle, llvm::Value *next_pc, bool check_interrupts) {
   auto *const initial = builder_.GetInsertBlock();
-  auto *const due = llvm::BasicBlock::Create(builder_.getContext(), "timer", function_, exit_);
+  auto *const due = llvm::BasicBlock::Create(builder_.getContext(), "events", function_, exit_);
   auto *const resume =
-      llvm::BasicBlock::Create(builder_.getContext(), "after.timer", function_, exit_);
+      llvm::BasicBlock::Create(builder_.getContext(), "after.events", function_, exit_);
   auto *const deadline = builder_.CreateLoad(builder_.getInt64Ty(), timer_deadline_);
-  builder_.CreateCondBr(builder_.CreateICmpUGE(&cycle, deadline), due, resume);
+  auto *pending = builder_.CreateICmpUGE(&cycle, deadline);
+  if (check_interrupts) {
+    auto *const latched = builder_.CreateLoad(builder_.getInt32Ty(), latched_interrupts_);
+    pending = builder_.CreateOr(pending, builder_.CreateIsNotNull(latched));
+  }
+  builder_.CreateCondBr(pending, due, resume);
 
   builder_.SetInsertPoint(due);
   runtime_call(RuntimeOperation::service_interrupts);
@@ -1701,12 +1700,7 @@ void Lowering::instruction(std::uint32_t address, const Instruction &decoded) {
     builder_.CreateRet(builder_.getInt32(static_cast<std::uint32_t>(Stop::idle)));
     return;
   }
-  if (check_interrupts) {
-    runtime_call(RuntimeOperation::service_interrupts);
-    next_pc = builder_.CreateLoad(builder_.getInt32Ty(), pc_);
-  } else {
-    next_pc = poll_timer(*cycle, next_pc);
-  }
+  next_pc = poll_events(*cycle, next_pc, check_interrupts);
   fail_if(builder_.CreateICmpUGE(builder_.CreateSub(cycle, entry_cycles_), cycle_budget_),
           Stop::yielded);
   if (target != nullptr) {
@@ -1860,14 +1854,11 @@ Stop PreparedBlock::run_from(State &state,
   if (pending != Stop::completed || state.registers.pc != address) { return pending; }
   Runtime runtime{.state = state, .bus = bus};
   const auto stop = static_cast<Stop>(implementation_->entry(state.registers.values.data(),
-                                                             &state.registers.pc,
+                                                             &state,
                                                              &runtime,
                                                              &Runtime::dispatch,
                                                              &remaining,
                                                              &yield,
-                                                             &state.registers.cycles_high,
-                                                             &state.progress.cycles,
-                                                             &state.timer.deadline,
                                                              cycle_budget));
   if (stop == Stop::idle && state.progress.cycles >= state.timer.deadline) {
     const auto continuation = state.registers.pc;

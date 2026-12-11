@@ -281,12 +281,54 @@ bool check_external_interrupt_before_resuming() {
          fault.fault.address == registers.pc && core.state().events.latched == event_bit;
 }
 
+bool check_interrupt_latched_by_read() {
+  constexpr auto read_pc = 0x1030U;
+  constexpr auto handler_pc = 0x1040U;
+  constexpr auto event = 10U;
+  constexpr auto startup_and_read = 11U;
+  auto code = external_event;
+  std::ranges::copy(std::span(second).first<2>(), code.begin() + (read_pc - entry));
+  const std::array spans{
+      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(code))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image =
+      blackfin::Core::compile({.identity = "interrupt-from-read", .variants = variants});
+  if (!image) { return false; }
+
+  blackfin::Core *owner{};
+  const blackfin::Io io{.owner = &owner,
+                        .read = [](void *context, auto address, auto width, auto &value) noexcept {
+                          if (address != io_address || width != blackfin::MemoryWidth::word) {
+                            return false;
+                          }
+                          (*static_cast<blackfin::Core **>(context))->latch_interrupt(event);
+                          value = io_value;
+                          return true;
+                        }};
+  blackfin::Core core(blackfin::Memory::external(), &io);
+  owner = &core;
+  core.reset(entry);
+  auto registers = core.registers();
+  reg(registers, Register::p1) = io_address;
+  core.set_registers(registers);
+  core.install(*image, 0);
+
+  const auto result = core.run(startup_and_read);
+  registers = core.registers();
+  constexpr auto bit = 1U << event;
+  return result.execution == ExecutionState::yielded &&
+         result.progress.instructions == startup_and_read && registers.pc == handler_pc &&
+         reg(registers, Register::r1) == io_value &&
+         reg(registers, Register::reti) == read_pc + 2 && (core.state().events.active & bit) != 0 &&
+         core.state().events.latched == 0;
+}
+
 }
 
 int main() try {
   if (!run_images_after_compile_threads_exit() || !run_image() || !reject_invalid_memory() ||
       !check_memory_fault_and_rebind() || !check_mixed_width_entries() ||
-      !check_external_interrupt_before_resuming()) {
+      !check_external_interrupt_before_resuming() || !check_interrupt_latched_by_read()) {
     std::cerr << "Blackfin public Core or Memory contract failed\n";
     return EXIT_FAILURE;
   }
