@@ -149,6 +149,13 @@ bool extended_timing() {
       !cycle_deadlines(*extended, timing_entry)) {
     return false;
   }
+  const blackfin::CodeLocation start{.variant = 0, .address = timing_entry};
+  if (basic->prepared_span_size(start) != first_branch - timing_entry ||
+      limited->prepared_span_size(start) != first_branch - timing_entry ||
+      stopped->prepared_span_size(start) != taken_target - timing_entry ||
+      stopped->prepared_span_size({.variant = 0, .address = taken_target}) != 0) {
+    return false;
+  }
 
   blackfin::Core core;
   for (const auto *image : {&*basic, &*limited}) {

@@ -78,6 +78,16 @@ bool run_image() {
   if (!image || image->report().identity != "test-image" || image->report().native_bytes == 0) {
     return false;
   }
+  constexpr auto second_address = entry + first.size();
+  if (image->prepared_span_size({.variant = 4, .address = entry}) != first.size() ||
+      image->prepared_span_size({.variant = 4, .address = second_address}) != second.size() ||
+      image->prepared_span_size({.variant = 9, .address = entry}) != infinite.size() ||
+      image->prepared_span_size({.variant = 4, .address = entry + 2}) != 0 ||
+      image->prepared_span_size({.variant = 9, .address = second_address}) != 0 ||
+      image->prepared_span_size({.variant = 0, .address = entry}) != 0 ||
+      blackfin::NativeImage{}.prepared_span_size({.variant = 4, .address = entry}) != 0) {
+    return false;
+  }
   std::array<std::byte, 8> ram{};
   Peripheral peripheral;
   const blackfin::Io io{.owner = &peripheral, .read = Peripheral::read};
