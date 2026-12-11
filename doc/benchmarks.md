@@ -21,6 +21,24 @@ K6 includes deadline calls and all 13,209 checked IVG10 deliveries. The
 measurements describe standalone core workloads on this host. Firmware and
 audio deadlines use consumer-specific tests.
 
+## Guarded RAM loads
+
+Two alternating Release pairs on the same host and logical CPU 0
+compared guarded RAM loads with revision `e3c14ef`. Each value is the
+mean of the two runs' median host-instruction counts per guest instruction.
+
+| Kernel | Before | Guarded loads |
+| --- | ---: | ---: |
+| K1 FIR | 59.568 | 59.568 |
+| K2 biquads | 28.145 | 24.488 |
+| K3 FFT | 33.223 | 29.085 |
+| K4 indirect control | 23.615 | 22.000 |
+| K5 checked copy | 63.658 | 63.658 |
+| K6 FIR with deadlines and interrupts | 60.747 | 60.722 |
+
+The full reference check passed all six workloads, including the
+instruction and cycle totals and the 13,209 interrupt deliveries in K6.
+
 ```sh
 cmake --preset release
 cmake --build --preset release --target blackfin-kernels

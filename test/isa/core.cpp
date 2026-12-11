@@ -278,6 +278,76 @@ bool check_fixed_reads_and_mapped_relocation() {
          fault.fault == blackfin::Fault{.reason = blackfin::FaultReason::memory, .address = entry};
 }
 
+bool check_guarded_read_prefix() {
+  // R0 = [P0]; R0 += 1; R1 = [P1]; R2 += 1
+  constexpr auto code =
+      std::to_array<std::uint8_t>({0x00, 0xa0, 0x08, 0x64, 0x09, 0xa0, 0x0a, 0x64});
+  const std::array spans{
+      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(code))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image = blackfin::Core::compile({.identity = "guarded-reads", .variants = variants});
+  if (!image) { return false; }
+
+  struct Observer {
+    blackfin::Core *core{};
+    unsigned reads{};
+    bool prefix_retired{};
+  } observer;
+
+  const blackfin::Io io{
+      .owner = &observer, .read = [](void *owner, auto address, auto width, auto &value) noexcept {
+        if (address != io_address || width != blackfin::MemoryWidth::word) { return false; }
+        auto &probe = *static_cast<Observer *>(owner);
+        auto registers = probe.core->registers();
+        probe.prefix_retired = registers.pc == entry + 4 && probe.core->progress().cycles == 2 &&
+                               reg(registers, Register::cycles) == 2 &&
+                               reg(registers, Register::r0) == 8;
+        ++probe.reads;
+        value = io_value;
+        probe.core->request_yield();
+        return true;
+      }};
+  std::array<std::byte, 4> ram{std::byte{7}};
+  blackfin::Core core(blackfin::Memory::window({.first = ram_address, .bytes = ram}), &io);
+  observer.core = &core;
+  core.install(*image, 0);
+  const auto initialize = [&](std::uint32_t address) {
+    core.reset(entry);
+    auto registers = core.registers();
+    reg(registers, Register::p0) = ram_address;
+    reg(registers, Register::p1) = address;
+    reg(registers, Register::syscfg) |= 2U;
+    core.set_registers(registers);
+  };
+  initialize(io_address);
+  const auto callback = core.run(4);
+  auto registers = core.registers();
+  if (callback.execution != ExecutionState::yielded ||
+      callback.progress != blackfin::Progress{.instructions = 3, .cycles = 3} ||
+      !observer.prefix_retired || observer.reads != 1 || registers.pc != entry + 6 ||
+      reg(registers, Register::r1) != io_value || reg(registers, Register::r2) != 0) {
+    return false;
+  }
+  initialize(ram_address);
+  const auto mapped = core.run(4);
+  registers = core.registers();
+  if (mapped.progress != blackfin::Progress{.instructions = 4, .cycles = 4} ||
+      reg(registers, Register::r0) != 8 || reg(registers, Register::r1) != 7 ||
+      reg(registers, Register::r2) != 1 || observer.reads != 1) {
+    return false;
+  }
+  initialize(ram_address + 1);
+  const auto fault = core.run(4);
+  registers = core.registers();
+  return fault.execution == ExecutionState::fault &&
+         fault.progress == blackfin::Progress{.instructions = 2, .cycles = 2} &&
+         fault.fault == blackfin::Fault{.reason = blackfin::FaultReason::misaligned_load,
+                                        .address = entry + 4} &&
+         registers.pc == entry + 4 && reg(registers, Register::cycles) == 2 &&
+         reg(registers, Register::r0) == 8 && reg(registers, Register::r1) == 0 &&
+         observer.reads == 1;
+}
+
 bool check_fixed_write_notification() {
   const std::array spans{
       blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(first)).subspan(2)}};
@@ -490,8 +560,9 @@ bool check_interrupt_latched_by_read() {
 int main() try {
   if (!run_images_after_compile_threads_exit() || !run_image() || !reject_invalid_memory() ||
       !check_memory_fault_and_rebind() || !check_fixed_reads_and_mapped_relocation() ||
-      !check_fixed_write_notification() || !check_mixed_width_entries() ||
-      !check_external_interrupt_before_resuming() || !check_interrupt_latched_by_read()) {
+      !check_guarded_read_prefix() || !check_fixed_write_notification() ||
+      !check_mixed_width_entries() || !check_external_interrupt_before_resuming() ||
+      !check_interrupt_latched_by_read()) {
     std::cerr << "Blackfin public Core or Memory contract failed\n";
     return EXIT_FAILURE;
   }
