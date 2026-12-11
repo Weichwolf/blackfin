@@ -84,8 +84,12 @@ cycle budget and a pointer to its bindings. The bindings carry the runtime
 callback and both memory views. Their pointers stay fixed during a native
 call. The bus and register values behind those pointers retain their normal
 runtime behavior.
-A synchronous callback can
-request a yield after the current instruction. `IDLE` returns a waiting state
+A synchronous callback can request a yield after the current instruction.
+The core checks the flag before native entry. Instructions that can invoke
+the owner poll it after retirement and interrupt service. A guarded memory
+access that needs an owner callback takes the scalar path first, so a
+successful grouped run can finish without another flag load.
+`IDLE` returns a waiting state
 with its continuation PC. The board models wakeup before calling
 `resume_from_stop`. Snapshots capture CPU state and the selected image, with RAM
 under the memory owner's control. [LLVM ORCv2](https://releases.llvm.org/19.1.0/docs/ORCv2.html)
@@ -99,7 +103,7 @@ honor loop 1 priority and let loop 0 count when loop 1 finishes.
 The LLVM lowering can retire runs of three to eight register instructions
 and scalar RAM transfers together, extending to twelve in blocks with
 repeated standalone DSP products. The native guard checks the instruction
-and cycle budgets, the yield request, the timer deadline and active hardware
+and cycle budgets, the timer deadline and active hardware
 loop bottoms. A run containing a store can retire an active loop bottom at
 its final instruction. Each grouped transfer checks alignment and its fixed
 RAM window. A grouped store also checks if the mapped write needs an observer.

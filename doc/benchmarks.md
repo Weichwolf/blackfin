@@ -292,6 +292,22 @@ to 1.496 ms and the median number of late steps fell from 1,150 to 837
 of 1,314. The median p99 increased from 2.726 to 3.082 ms. Both revisions
 missed the 1.451 ms budget at 44.1 kHz and 64 frames.
 
+### Synchronous yields
+
+Checking the yield flag at callback-capable instruction retirement reduced
+host instructions per guest instruction across all six full controls.
+Against `bd41e92` on logical CPU 4, K1–K6 went from 42.257, 17.473,
+18.729, 19.851, 43.999 and 43.810 to 41.583, 16.618, 18.381, 18.889,
+42.998 and 43.122 respectively.
+
+Eight alternating warm replay pairs across logical CPUs 0 and 2 preserved
+all 262,796 timed SPORT0 words and 133,509 stereo PCM frames. Post-boot
+host instructions fell from 17.907 to 17.480 billion in each pair. The
+median of four step medians on CPU 0 fell from 1.408 to 1.345 ms. On CPU
+2 it rose from 1.696 to 2.302 ms during concurrent work. The candidate
+missed 308–401 of 1,314 periods on CPU 0 and 446–1,314 on CPU 2 at
+44.1 kHz and 64 frames.
+
 ```sh
 cmake --preset release
 cmake --build --preset release --target blackfin-kernels
