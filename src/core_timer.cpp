@@ -59,10 +59,6 @@ void write_scale(State &state, std::uint8_t scale) noexcept {
 
 }
 
-bool timer_address(std::uint32_t address) noexcept {
-  return address - static_cast<std::uint32_t>(TimerRegister::control) < 4U * sizeof(std::uint32_t);
-}
-
 std::optional<std::uint32_t> read_timer(const State &state, std::uint32_t address) noexcept {
   const auto &timer = state.timer;
   switch (static_cast<TimerRegister>(address)) {

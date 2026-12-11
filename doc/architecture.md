@@ -118,8 +118,9 @@ The core can lower a load or store to a native memory instruction when its
 complete width fits in one of the first three eligible RAM views. The views
 select readable and writable regions separately. A single borrowed window or
 `Memory::fixed_mapped` supplies stable mapping geometry. The runtime handles
-device accesses, later windows and partial overlaps. The direct views end
-below the core MMR range, where the timer and event registers have priority
+device accesses, later windows and partial overlaps. For stable mappings a
+transfer wholly outside the mapped address bounds goes straight to `Io`.
+The direct views end below the core MMR range, where the timer and event registers have priority
 over RAM. A native store commits the bytes before notifying the owner, who
 can request a yield at retirement. Rebinding Memory updates the views used
 by existing native code. Alignment, event polling and bus faults use the
