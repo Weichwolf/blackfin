@@ -401,7 +401,7 @@ bool check_native_transfer_lookup() {
                                 blackfin::CodeVariant{.id = 7, .spans = hidden_entry}};
   const auto first_image =
       blackfin::Core::compile({.identity = "lookup-source", .variants = sources});
-  const auto second_image =
+  auto second_image =
       blackfin::Core::compile({.identity = "lookup-target", .variants = destinations});
   if (!first_image || !second_image) { return false; }
 
@@ -409,6 +409,8 @@ bool check_native_transfer_lookup() {
     blackfin::NativeTarget target;
     std::uint32_t address{};
     unsigned calls{};
+    blackfin::Core *snapshot_core{};
+    std::optional<blackfin::Snapshot> snapshot{};
   } resolver{.target = {.image = &*second_image, .variant = 4}};
 
   const blackfin::NativeLookup lookup{.owner = &resolver,
@@ -416,6 +418,9 @@ bool check_native_transfer_lookup() {
                                         auto &r = *static_cast<Resolver *>(owner);
                                         r.address = address;
                                         ++r.calls;
+                                        if (r.snapshot_core != nullptr && r.calls == 2) {
+                                          r.snapshot = r.snapshot_core->save();
+                                        }
                                         return r.target;
                                       }};
   blackfin::Core core;
@@ -448,6 +453,34 @@ bool check_native_transfer_lookup() {
     if (transfer.execution != ExecutionState::transfer || resolver.calls != 1 ||
         transfer.progress != blackfin::Progress{.instructions = 2, .cycles = 6} ||
         core.registers().pc != destination) {
+      return false;
+    }
+  }
+  // The final image must survive release of the consumer's handle. A snapshot
+  // from within lookup also retains the image active before that transfer.
+  begin();
+  resolver.target.variant = 4;
+  resolver.snapshot_core = &core;
+  auto stable_lookup = lookup;
+  stable_lookup.images_stable_for_run = true;
+  const auto transfer = core.run_until(20, 16, stable_lookup);
+  if (transfer.execution != ExecutionState::transfer ||
+      transfer.progress != blackfin::Progress{.instructions = 4, .cycles = 8} ||
+      resolver.calls != 2 || !resolver.snapshot || core.registers().pc != destination + 4) {
+    return false;
+  }
+  *second_image = {};
+  const auto retained = core.save();
+  for (const auto *snapshot :
+       std::array<const blackfin::Snapshot *, 2>{&retained, &*resolver.snapshot}) {
+    core.restore(*snapshot);
+    registers = core.registers();
+    registers.pc = destination + 2;
+    core.set_registers(registers);
+    const auto resumed = core.run(1);
+    registers = core.registers();
+    if (resumed.execution != ExecutionState::yielded || resumed.progress.instructions != 1 ||
+        reg(registers, Register::r0) != 4) {
       return false;
     }
   }

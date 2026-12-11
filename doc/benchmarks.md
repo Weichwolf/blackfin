@@ -92,6 +92,16 @@ full reference check matched the outputs, instruction counts, cycle counts
 and all 13,209 K6 interrupt deliveries. The SR-18 replay uses the range
 filter in the mapped store path.
 
+## Native lookup image lifetime
+
+In two alternating pairs on logical CPU 2, K1–K5 retired the same host
+instructions per guest instruction to three decimal places. K6 measured
+59.597 before the change and 59.632 after it. Native code sizes were
+identical. The full check reproduced each kernel result, timing counts
+and all 13,209 K6 interrupts. In a separate SR-18 replay, borrowing
+stable lookup handles reduced the post-boot host instruction count from
+21.308 to 20.808 billion across the same 1,315 steps.
+
 ```sh
 cmake --preset release
 cmake --build --preset release --target blackfin-kernels
