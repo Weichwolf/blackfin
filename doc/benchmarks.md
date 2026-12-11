@@ -335,6 +335,34 @@ late steps ranged from 461 to 620 versus 333 to 642 previously. Both
 builds exceeded the 1.451 ms period. This comparison kept the SR-18
 cache at revision `5939670` for both cores.
 
+### Resolving native transfers
+
+A candidate entered the selected span directly after a read-only lookup.
+It serviced interrupts once before consulting the consumer and repeated
+the entry checks if the interrupt redirected the PC. A regression test
+compares the complete core state after one handler instruction with and
+without a lookup at the interrupt boundary.
+
+The comparison used `ab855ef` and SR-18 `dbc23be` on logical CPU 0.
+Each prepared replay loaded 2,952 native blocks and compared all 262,796
+timed SPORT0 words and 133,509 stereo frames against the corresponding
+control. Each configuration used 1,315 post-startup periods at 44.1 kHz
+and 64 frames. The table gives medians over alternating pairs. The live
+configuration preloaded and indexed entries and used the causal audio
+filter. Both ran offline without a JACK server.
+
+| Conversion | Core | Billion host instructions | Billion host cycles | Median ms | p99 ms | Late periods |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Offline, 4 pairs | Control | 17.539 | 6.989 | 1.377 | 2.267 | 395 |
+| Offline, 4 pairs | Direct | 17.217 | 7.341 | 1.372 | 2.822 | 442 |
+| Live, 8 pairs | Control | 16.748 | 6.715 | 1.326 | 2.236 | 281.5 |
+| Live, 8 pairs | Direct | 16.427 | 6.705 | 1.335 | 2.290 | 294 |
+
+All pairs preserved the trace and PCM. One direct live-filter run exceeded
+the 1.451 ms deadline on all 1,315 steps and remains in the results. The
+lower instruction count did not translate into fewer missed deadlines in
+either comparison. Keep the existing transfer path.
+
 ```sh
 cmake --preset release
 cmake --build --preset release --target blackfin-kernels
