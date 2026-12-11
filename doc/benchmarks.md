@@ -83,6 +83,15 @@ guarded runs. The full reference check preserved each output and timing
 count, including all 13,209 K6 interrupts. The SR-18 firmware replay
 exercises the additional grouped branches.
 
+## Mapped write notification ranges
+
+Both Release versions retired the same number of host instructions per
+guest instruction across the six kernels in two alternating pairs on
+logical CPU 2. The generated code grew by 40–144 bytes per kernel. The
+full reference check matched the outputs, instruction counts, cycle counts
+and all 13,209 K6 interrupt deliveries. The SR-18 replay uses the range
+filter in the mapped store path.
+
 ```sh
 cmake --preset release
 cmake --build --preset release --target blackfin-kernels

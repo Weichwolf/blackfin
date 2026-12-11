@@ -51,6 +51,17 @@ struct RegisterRead {
   const std::uint64_t *valid_until{};
 };
 
+// Half-open guest byte range used to restrict mapped write notifications.
+struct MappedWriteRange {
+  std::uint32_t first{};
+  std::uint64_t end{};
+
+  [[nodiscard]] constexpr bool overlaps(std::uint32_t address, MemoryWidth width) const noexcept {
+    return address < end && first < end &&
+           first < std::uint64_t{address} + static_cast<std::uint32_t>(width);
+  }
+};
+
 enum class Synchronization : std::uint8_t { core, system };
 
 // Callbacks run synchronously on the Core owner thread. External reads and
@@ -67,6 +78,9 @@ struct Io {
   // byte, halfword and word. The value must equal the callback result before
   // the exclusive core-cycle deadline. At the deadline the callback runs.
   std::array<RegisterRead, 3> register_reads{};
+  // If present, notify only when a mapped write overlaps this live range.
+  // The owner keeps it alive and updates it on the Core thread.
+  const MappedWriteRange *mapped_write_range{};
 };
 
 }

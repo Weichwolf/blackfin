@@ -179,7 +179,8 @@ bool MemoryBus::write(MemoryWidth width,
     case MemoryWidth::halfword: store(destination, static_cast<std::uint16_t>(value)); break;
     case MemoryWidth::word: store(destination, value); break;
   }
-  if (io_ != nullptr && io_->on_mapped_write != nullptr) {
+  if (io_ != nullptr && io_->on_mapped_write != nullptr &&
+      (io_->mapped_write_range == nullptr || io_->mapped_write_range->overlaps(address, width))) {
     io_->on_mapped_write(io_->owner, address, width);
   }
   return true;

@@ -116,6 +116,10 @@ callback when present. The optional `Io::on_mapped_write` notification runs
 after the bytes of a mapped RAM store are committed. A consumer can request
 a yield there to revalidate a prepared instruction span that overlaps the
 store.
+`Io::mapped_write_range` can restrict that callback to stores that overlap a
+half-open guest byte range. Both write paths read the current bounds on the
+core thread. The range can follow the active prepared span and include the
+last byte of the guest address space.
 
 The core can lower a load or store to a native memory instruction when its
 complete width fits in one of the first three eligible RAM views. The views

@@ -1423,11 +1423,32 @@ void Lowering::store_memory(llvm::Value *address, MemoryWidth width, llvm::Value
   auto *const pointer = builder_.getPtrTy();
   auto *const io = builder_.CreateLoad(pointer, member(offsetof(NativeWrites, io)));
   auto *const check_callback = llvm::BasicBlock::Create(context, "ram.check.notify", function_);
-  builder_.CreateCondBr(builder_.CreateIsNotNull(io), check_callback, done);
-  builder_.SetInsertPoint(check_callback);
+  auto *const check_watch = llvm::BasicBlock::Create(context, "ram.check.watch", function_);
+  builder_.CreateCondBr(builder_.CreateIsNotNull(io), check_watch, done);
+  builder_.SetInsertPoint(check_watch);
   const auto binding = [this, io](std::size_t offset) {
     return builder_.CreateInBoundsGEP(builder_.getInt8Ty(), io, builder_.getInt64(offset));
   };
+  auto *const range = builder_.CreateLoad(pointer, binding(offsetof(Io, mapped_write_range)));
+  auto *const check_end = llvm::BasicBlock::Create(context, "ram.watch.end", function_);
+  builder_.CreateCondBr(builder_.CreateIsNull(range), check_callback, check_end);
+  builder_.SetInsertPoint(check_end);
+  const auto bounds = [this, range](std::size_t offset) {
+    return builder_.CreateInBoundsGEP(builder_.getInt8Ty(), range, builder_.getInt64(offset));
+  };
+  auto *const wide = builder_.getInt64Ty();
+  auto *const start = builder_.CreateZExt(address, wide);
+  auto *const end = builder_.CreateLoad(wide, bounds(offsetof(MappedWriteRange, end)));
+  auto *const check_first = llvm::BasicBlock::Create(context, "ram.watch.first", function_);
+  builder_.CreateCondBr(builder_.CreateICmpULT(start, end), check_first, done);
+  builder_.SetInsertPoint(check_first);
+  auto *const first = builder_.CreateZExt(
+      builder_.CreateLoad(word, bounds(offsetof(MappedWriteRange, first))), wide);
+  auto *const write_end = builder_.CreateAdd(start, builder_.getInt64(size));
+  auto *const overlaps = builder_.CreateAnd(builder_.CreateICmpULT(first, end),
+                                            builder_.CreateICmpULT(first, write_end));
+  builder_.CreateCondBr(overlaps, check_callback, done);
+  builder_.SetInsertPoint(check_callback);
   auto *const callback = builder_.CreateLoad(pointer, binding(offsetof(Io, on_mapped_write)));
   builder_.CreateCondBr(builder_.CreateIsNotNull(callback), notify, done);
   builder_.SetInsertPoint(notify);
@@ -2026,7 +2047,7 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
 
   next_ = scalar;
   std::array<llvm::BasicBlock *, maximum_guarded_run> scalar_entries{};
-  auto entry = scalar_entries.begin();
+  auto *entry = scalar_entries.data();
   auto pc = address;
   const auto *const branch = std::get_if<ConditionalBranch>(&decoded.back().operation);
   const auto prefix = branch == nullptr ? decoded : decoded.first(decoded.size() - 1);
