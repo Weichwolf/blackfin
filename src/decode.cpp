@@ -366,12 +366,17 @@ std::expected<Instruction, DecodeError> decode_accumulator_shift(std::uint16_t s
 std::expected<Instruction, DecodeError> decode_dsp_shift(std::uint16_t suffix) noexcept {
   const auto mode = suffix >> 14U;
   constexpr auto half_selection = 0x3000U;
-  if ((suffix & half_selection) != 0 || mode == 1) {
-    return std::unexpected(DecodeError::unsupported);
-  }
+  if ((suffix & half_selection) != 0) { return std::unexpected(DecodeError::unsupported); }
   const auto destination = data_register(suffix >> 9U);
   const auto source = data_register(suffix);
   const auto amount = (suffix >> 3U) & 0x3fU;
+  if (mode == 1) {
+    return Instruction{.size_bytes = word_bytes,
+                       .operation = DspWordShift{.destination = destination,
+                                                 .source = source,
+                                                 .count = signed_field(amount, 0x20U),
+                                                 .mode = DspWordShiftMode::saturating_arithmetic}};
+  }
   if (mode == 3) {
     return Instruction{.size_bytes = word_bytes,
                        .operation = Rotate{.destination = destination,

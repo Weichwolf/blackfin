@@ -104,3 +104,6 @@
   R0 = ALIGN24(R1,R2);
   R0 = ALIGN8(R0,R2);
   R0 = ALIGN24(R1,R0);
+  R0 = R1 << 1 (S);
+  R0 = R1 << 31 (S);
+  .short 0xc682, 0x4101; /* Signed immediate count -32. */

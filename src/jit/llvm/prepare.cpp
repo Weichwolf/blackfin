@@ -260,7 +260,7 @@ private:
   void shift(const DataShift &operation);
   void shift(const RegisterShift &operation);
   void shift(const DspWordShift &operation);
-  llvm::Value *signed_shift_count(Register source);
+  llvm::Value *signed_shift_count(const std::variant<std::int32_t, Register> &source);
   ArithmeticResult
   compute_arithmetic(llvm::Value *left, llvm::Value *right, bool subtract, bool saturate);
   llvm::Value *arithmetic(llvm::Value *left, llvm::Value *right, bool subtract, bool saturate);
@@ -1200,10 +1200,7 @@ void Lowering::multiply(const DspMultiply &operation) {
 void Lowering::rotate(const Rotate &operation) {
   auto *const source = read(operation.source);
   constexpr auto rotation_bits = word_bits + 1U;
-  const auto *const immediate = std::get_if<std::int32_t>(&operation.amount);
-  auto *const amount = immediate != nullptr
-                           ? builder_.getInt64(static_cast<std::uint64_t>(*immediate))
-                           : signed_shift_count(std::get<Register>(operation.amount));
+  auto *const amount = signed_shift_count(operation.amount);
   auto *const width = builder_.getInt64(rotation_bits);
   auto *const count = builder_.CreateSelect(
       builder_.CreateIsNeg(amount), builder_.CreateAdd(amount, width), amount);
@@ -1305,10 +1302,13 @@ void Lowering::shift(const RegisterShift &operation) {
   write(operation.destination, result);
 }
 
-llvm::Value *Lowering::signed_shift_count(Register source) {
+llvm::Value *Lowering::signed_shift_count(const std::variant<std::int32_t, Register> &source) {
+  if (const auto *immediate = std::get_if<std::int32_t>(&source)) {
+    return builder_.getInt64(static_cast<std::uint64_t>(*immediate));
+  }
   constexpr auto shift_count_bits = 6U;
   return builder_.CreateSExt(
-      builder_.CreateTrunc(read(source), builder_.getIntNTy(shift_count_bits)),
+      builder_.CreateTrunc(read(std::get<Register>(source)), builder_.getIntNTy(shift_count_bits)),
       builder_.getInt64Ty());
 }
 
