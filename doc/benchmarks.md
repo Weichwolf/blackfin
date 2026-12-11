@@ -163,6 +163,30 @@ warm loading preserved all 262,796 timestamped SPORT0 words and
 varied in both directions. Each run exceeded the 1.451 ms period in
 1,314 of its 1,315 post-boot steps.
 
+## Register-only DSP operations in guarded runs
+
+Standalone DSP register operations can share instruction, cycle and
+event guards with surrounding scalar operations. A terminal MAC can
+retire the active hardware loop, which lets the FIR tap loads and MAC
+execute under one guard. An earlier loop bottom requires scalar execution.
+
+Two alternating Release pairs on logical CPU 0 gave these host
+instruction counts per guest instruction:
+
+| Kernel | Baseline | Grouped DSP |
+| --- | ---: | ---: |
+| K1 | 58.937 | 45.029 |
+| K2 | 22.464 | 19.623 |
+| K3 | 28.204 | 22.653 |
+| K4 | 20.423 | 20.423 |
+| K5 | 48.330 | 48.330 |
+| K6 | 60.178 | 46.547 |
+
+The full kernel check reproduced each output, guest cycle count and
+all 13,209 K6 interrupts. The cycle fixture compares packed arithmetic
+at each cycle and instruction limit against single stepping and checks
+an active hardware loop ending within the run.
+
 ```sh
 cmake --preset release
 cmake --build --preset release --target blackfin-kernels
