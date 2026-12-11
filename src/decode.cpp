@@ -181,6 +181,30 @@ std::expected<Instruction, DecodeError> decode_dsp_unary_or_extrema(std::uint16_
                                                                     : BinaryOperation::maximum}};
 }
 
+std::expected<Instruction, DecodeError>
+decode_dsp_vector_unary(unsigned opcode, bool high, std::uint16_t suffix) noexcept {
+  constexpr auto unsupported_modifiers = 0x3000U;
+  if (high || (suffix & unsupported_modifiers) != 0) {
+    return std::unexpected(DecodeError::unsupported);
+  }
+  const auto mode = suffix >> 14U;
+  const auto destination = data_register(suffix >> 9U);
+  const auto source = data_register(suffix >> 3U);
+  if (opcode == 6U && mode == 2U) {
+    return Instruction{.size_bytes = word_bytes,
+                       .operation = DataUnary{.destination = destination,
+                                              .source = source,
+                                              .operation = UnaryOperation::vector_absolute}};
+  }
+  if (opcode != 15U || mode != 3U) { return std::unexpected(DecodeError::unsupported); }
+  constexpr auto reserved = 0x01c7U;
+  if ((suffix & reserved) != 0) { return std::unexpected(DecodeError::invalid_encoding); }
+  return Instruction{.size_bytes = word_bytes,
+                     .operation = DataUnary{.destination = destination,
+                                            .source = source,
+                                            .operation = UnaryOperation::vector_negate}};
+}
+
 Instruction decode_pack_halves(std::uint16_t suffix) noexcept {
   constexpr auto high_source_high_half = 0x8000U;
   constexpr auto low_source_high_half = 0x4000U;
@@ -244,6 +268,7 @@ decode_dsp_arithmetic(unsigned opcode, bool high, std::uint16_t suffix) noexcept
                                                                       : BinaryOperation::subtract,
                                                .saturate = saturate}};
   }
+  if (opcode == 6U || opcode == 15U) { return decode_dsp_vector_unary(opcode, high, suffix); }
   if (opcode == 7U && !high && !cross) { return decode_dsp_unary_or_extrema(suffix); }
   if (opcode == 8U || opcode == 9U || opcode == 11U) {
     return decode_accumulator_alu(opcode, high, suffix);
@@ -253,14 +278,6 @@ decode_dsp_arithmetic(unsigned opcode, bool high, std::uint16_t suffix) noexcept
                        .operation = DataUnary{.destination = destination,
                                               .source = mode == 0 ? Register::a0x : Register::a1x,
                                               .operation = UnaryOperation::move_low_half}};
-  }
-  if (opcode == 15U && mode == 3U && !high && !cross && !saturate) {
-    constexpr auto reserved = 0x01c7U;
-    if ((suffix & reserved) != 0) { return std::unexpected(DecodeError::invalid_encoding); }
-    return Instruction{.size_bytes = word_bytes,
-                       .operation = DataUnary{.destination = destination,
-                                              .source = left,
-                                              .operation = UnaryOperation::vector_negate}};
   }
   return std::unexpected(DecodeError::unsupported);
 }

@@ -107,3 +107,4 @@
   R0 = R1 << 1 (S);
   R0 = R1 << 31 (S);
   .short 0xc682, 0x4101; /* Signed immediate count -32. */
+  R0 = ABS R1 (V);

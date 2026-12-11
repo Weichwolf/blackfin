@@ -114,6 +114,7 @@ enum class UnaryOperation : std::uint8_t {
   dsp_negate,
   dsp_saturating_negate,
   vector_negate,
+  vector_absolute,
 };
 
 struct DataUnary {

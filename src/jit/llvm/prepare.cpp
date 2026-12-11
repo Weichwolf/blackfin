@@ -223,6 +223,8 @@ private:
   void count_sign_bits(const SignBits &operation);
   void dsp_negate(const DataUnary &operation, llvm::Value *source);
   void vector_negate(const DataUnary &operation, llvm::Value *source);
+  SaturationResult saturating_absolute(llvm::Value *source);
+  void vector_absolute(const DataUnary &operation, llvm::Value *source);
   void pack_halves(const PackHalves &operation);
   void bit_field(const BitField &operation);
   llvm::Value *field_mask(llvm::Value *length);
@@ -757,6 +759,10 @@ void Lowering::unary(const DataUnary &operation) {
     vector_negate(operation, source);
     return;
   }
+  if (kind == UnaryOperation::vector_absolute) {
+    vector_absolute(operation, source);
+    return;
+  }
   if (kind == UnaryOperation::dsp_negate || kind == UnaryOperation::dsp_saturating_negate) {
     dsp_negate(operation, source);
     return;
@@ -769,16 +775,11 @@ void Lowering::unary(const DataUnary &operation) {
     return;
   }
   if (kind == UnaryOperation::absolute) {
-    constexpr auto sign_bit = 1U << (word_bits - 1U);
-    auto *const overflowed = builder_.CreateICmpEQ(source, builder_.getInt32(sign_bit));
-    auto *const magnitude =
-        builder_.CreateSelect(negative(source), builder_.CreateNeg(source), source);
-    auto *const result =
-        builder_.CreateSelect(overflowed, builder_.getInt32(sign_bit - 1U), magnitude);
-    auto *const overflow = flag(overflowed, overflow_flags | overflow_sticky);
+    const auto result = saturating_absolute(source);
+    auto *const overflow = flag(result.overflow, overflow_flags | overflow_sticky);
     update_status(zero_flag | negative_flag | overflow_flags,
-                  builder_.CreateOr(nz(result), overflow));
-    write(operation.destination, result);
+                  builder_.CreateOr(nz(result.value), overflow));
+    write(operation.destination, result.value);
     return;
   }
   llvm::Value *result = nullptr;
@@ -799,6 +800,30 @@ void Lowering::unary(const DataUnary &operation) {
     update_status(zero_flag | negative_flag | carry_flags | overflow_flags, nz(result));
   }
   write(operation.destination, result);
+}
+
+SaturationResult Lowering::saturating_absolute(llvm::Value *source) {
+  const auto width = source->getType()->getIntegerBitWidth();
+  const auto sign_bit = std::uint64_t{1} << (width - 1U);
+  auto *const overflow = builder_.CreateICmpEQ(source, builder_.getIntN(width, sign_bit));
+  auto *const magnitude =
+      builder_.CreateSelect(negative(source), builder_.CreateNeg(source), source);
+  return {.value =
+              builder_.CreateSelect(overflow, builder_.getIntN(width, sign_bit - 1U), magnitude),
+          .overflow = overflow};
+}
+
+void Lowering::vector_absolute(const DataUnary &operation, llvm::Value *source) {
+  const auto high = saturating_absolute(half(source, true));
+  const auto low = saturating_absolute(half(source, false));
+  auto *const overflow =
+      flag(builder_.CreateOr(high.overflow, low.overflow), overflow_flags | overflow_sticky);
+  auto *const zero =
+      flag(builder_.CreateOr(builder_.CreateIsNull(high.value), builder_.CreateIsNull(low.value)),
+           zero_flag);
+  update_status(zero_flag | negative_flag | overflow_flags, builder_.CreateOr(zero, overflow));
+  auto *const lower = builder_.CreateZExt(low.value, builder_.getInt32Ty());
+  write(operation.destination, replace_half(lower, true, high.value));
 }
 
 void Lowering::vector_negate(const DataUnary &operation, llvm::Value *source) {
