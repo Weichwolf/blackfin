@@ -58,6 +58,22 @@ and cycle totals, and all 13,209 interrupt deliveries in K6. In separate
 pinned K1 pairs, elapsed execution rose from 312.0 and 309.4 ms to 320.1 and
 321.2 ms. The firmware replay has its own timing measurements.
 
+## Cycle-bounded external reads
+
+Two alternating Release pairs on logical CPU 1 measured these host
+instructions per guest instruction with no register views bound in the
+standalone workloads. The full reference check preserved the outputs,
+guest instruction and cycle totals, and all K6 interrupt deliveries.
+
+| Kernel | Before | Register read support |
+| --- | ---: | ---: |
+| K1 FIR | 58.316 | 58.316 |
+| K2 biquads | 24.280 | 24.300 |
+| K3 FFT | 28.738 | 28.837 |
+| K4 indirect control | 21.885 | 21.615 |
+| K5 checked copy | 61.992 | 61.992 |
+| K6 FIR with deadlines and interrupts | 59.572 | 59.572 |
+
 ```sh
 cmake --preset release
 cmake --build --preset release --target blackfin-kernels

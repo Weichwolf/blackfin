@@ -27,6 +27,11 @@ struct RamWindow {
 using RamWindows = std::array<RamWindow, 3>;
 static_assert(sizeof(RamWindows) == (sizeof(RamWindow) * RamWindows{}.size()));
 
+struct NativeReads {
+  RamWindows windows{};
+  std::array<RegisterRead, 3> registers{};
+};
+
 struct NativeWrites {
   RamWindows windows{};
   void *owner{};
@@ -34,7 +39,7 @@ struct NativeWrites {
 };
 
 struct Bus {
-  const RamWindows *read_windows{};
+  const NativeReads *native_reads{};
   const NativeWrites *native_writes{};
   void *context{};
   bool (*access)(void *, BusOperation, std::uint32_t address, std::uint32_t value) noexcept {};
