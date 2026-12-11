@@ -17,6 +17,7 @@ using blackfin::Registers;
 
 constexpr auto entry = 0x1000U;
 constexpr auto advance_entry = 0x1100U;
+constexpr auto reverse_entry = 0x1200U;
 constexpr auto output_address = 0x300000U;
 constexpr auto ring_address = 0x301000U;
 constexpr auto ring_size = 8U;
@@ -33,6 +34,11 @@ constexpr auto code =
                                  0xcb, 0x9c, 0xcb, 0x9e, 0xac, 0x9c, 0xf5, 0x9d, 0xf5, 0x9f});
 
 constexpr auto advance = std::to_array<std::uint8_t>({0x61, 0x9e, 0x65, 0x9e});
+
+constexpr auto reverse = std::to_array<std::uint8_t>(
+    {0x44, 0x45, 0xe9, 0x9e, 0x44, 0x45, 0xe9, 0x9e, 0x44, 0x45, 0xe9, 0x9e, 0x44, 0x45,
+     0xe9, 0x9e, 0x44, 0x45, 0xe9, 0x9e, 0x44, 0x45, 0xe9, 0x9e, 0x44, 0x45, 0xe9, 0x9e,
+     0x44, 0x45, 0xe9, 0x9e, 0x4d, 0x34, 0x03, 0xc8, 0x00, 0x18, 0xe9, 0x9e, 0x0a, 0x9d});
 
 std::uint32_t &reg(Registers &registers, Register name) noexcept {
   return registers.values[static_cast<std::size_t>(name)];
@@ -112,6 +118,57 @@ bool modify_index_without_memory(const blackfin::NativeImage &image) {
          core.registers() == expected;
 }
 
+bool reverse_carry_increments(const blackfin::NativeImage &image) {
+  auto bytes = std::to_array<std::uint8_t>({0x44, 0x33, 0x22, 0x11});
+  const std::array regions{
+      blackfin::Ram{.first = ring_address, .bytes = std::as_writable_bytes(std::span(bytes))}};
+  blackfin::Core core(blackfin::Memory::mapped(regions));
+  core.install(image, 0);
+  Registers expected{.pc = reverse_entry};
+  constexpr auto increment = 16U;
+  reg(expected, Register::p0) = increment;
+  reg(expected, Register::m2) = increment;
+  reg(expected, Register::p4) = ring_address;
+  reg(expected, Register::p5) = ring_address;
+  reg(expected, Register::i1) = ring_address;
+  reg(expected, Register::b1) = ring_address;
+  reg(expected, Register::l1) = ring_size;
+  reg(expected, Register::astat) = initial_astat;
+  const auto start = expected;
+  core.set_registers(start);
+
+  // The carry continues below the word-alignment bits after eight additions.
+  constexpr std::array offsets{16U, 8U, 24U, 4U, 20U, 12U, 28U, 2U};
+  for (const auto offset : offsets) {
+    const auto steps = core.run(2);
+    expected.pc += 4;
+    reg(expected, Register::p4) = ring_address + offset;
+    reg(expected, Register::i1) = ring_address + offset;
+    if (steps.execution != ExecutionState::yielded || steps.progress.instructions != 2 ||
+        steps.progress.cycles != 2 || core.registers() != expected) {
+      std::cerr << "Reverse-carry address sequence diverged at offset " << offset << '\n';
+      return false;
+    }
+  }
+
+  // The parallel load sees the starting index, before the reverse-carry update.
+  const auto bundle = core.run(2);
+  expected.pc += 10;
+  reg(expected, Register::i1) = ring_address + increment;
+  reg(expected, Register::r2) = first_word;
+  if (bundle.execution != ExecutionState::yielded || bundle.progress.instructions != 2 ||
+      bundle.progress.cycles != 2 || core.registers() != expected) {
+    std::cerr << "Reverse-carry bundle did not load from the original index\n";
+    return false;
+  }
+
+  core.reset(reverse_entry);
+  core.set_registers(start);
+  const auto whole = core.run(18);
+  return whole.execution == ExecutionState::yielded && whole.progress.instructions == 18 &&
+         whole.progress.cycles == 18 && core.registers() == expected;
+}
+
 bool reject_unmapped_load(const blackfin::NativeImage &image) {
   blackfin::Core core;
   core.install(image, 0);
@@ -129,11 +186,17 @@ bool reject_unmapped_load(const blackfin::NativeImage &image) {
 int main() {
   const std::array spans{
       blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(code))},
-      blackfin::CodeSpan{.address = advance_entry, .bytes = std::as_bytes(std::span(advance))}};
+      blackfin::CodeSpan{.address = advance_entry, .bytes = std::as_bytes(std::span(advance))},
+      blackfin::CodeSpan{.address = reverse_entry, .bytes = std::as_bytes(std::span(reverse))}};
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
   const auto image = blackfin::Core::compile({.identity = "dag-transfers", .variants = variants});
-  if (!image || !run_transfers(*image) || !reject_unmapped_load(*image) ||
-      !modify_index_without_memory(*image)) {
+  if (!image) {
+    std::cerr << "Blackfin DAG preparation failed at " << image.error().address << " with "
+              << image.error().detail << '\n';
+    return EXIT_FAILURE;
+  }
+  if (!run_transfers(*image) || !reject_unmapped_load(*image) ||
+      !modify_index_without_memory(*image) || !reverse_carry_increments(*image)) {
     std::cerr << "Blackfin DAG memory transfer test failed\n";
     return EXIT_FAILURE;
   }

@@ -138,6 +138,7 @@ enum class PointerOperation : std::uint8_t {
   left_two = 1,
   right_two = 3,
   right_one = 4,
+  reverse_carry_add = 5,
   sum_left_one = 6,
   sum_left_two = 7
 };
@@ -178,6 +179,7 @@ struct BitField {
 struct DagAdd {
   Register index;
   Register modifier;
+  bool reverse_carry{};
   bool operator==(const DagAdd &) const = default;
 };
 
@@ -446,7 +448,7 @@ struct Load {
   bool operator==(const Load &) const = default;
 };
 
-using MemorySlot = std::variant<std::monostate, Load, Store>;
+using MemorySlot = std::variant<std::monostate, Load, Store, DagAdd>;
 
 enum class Comparison : std::uint8_t {
   equal,

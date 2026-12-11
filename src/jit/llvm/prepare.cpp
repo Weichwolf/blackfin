@@ -272,6 +272,8 @@ private:
   void bit_field(const BitField &operation);
   llvm::Value *field_mask(llvm::Value *length);
   void pointer_compute(const PointerCompute &operation);
+  llvm::Value *add_reverse_carry(llvm::Value *left, llvm::Value *right);
+  void dag_add(const DagAdd &operation);
   llvm::Value *half(llvm::Value *value, bool high);
   llvm::Value *replace_half(llvm::Value *word, bool high, llvm::Value *value);
   void write_half(Register destination, llvm::Value *value, bool high);
@@ -926,6 +928,9 @@ void Lowering::pointer_compute(const PointerCompute &operation) {
     case PointerOperation::left_two: result = builder_.CreateShl(source, 2U); break;
     case PointerOperation::right_two: result = builder_.CreateLShr(source, 2U); break;
     case PointerOperation::right_one: result = builder_.CreateLShr(source, 1U); break;
+    case PointerOperation::reverse_carry_add:
+      result = add_reverse_carry(read(operation.destination), source);
+      break;
     case PointerOperation::sum_left_one:
     case PointerOperation::sum_left_two:
       result = builder_.CreateShl(builder_.CreateAdd(read(operation.destination), source),
@@ -933,6 +938,21 @@ void Lowering::pointer_compute(const PointerCompute &operation) {
       break;
   }
   builder_.CreateStore(result, location(operation.destination));
+}
+
+llvm::Value *Lowering::add_reverse_carry(llvm::Value *left, llvm::Value *right) {
+  const auto reverse = [this](llvm::Value *value) {
+    return builder_.CreateUnaryIntrinsic(llvm::Intrinsic::bitreverse, value);
+  };
+  return reverse(builder_.CreateAdd(reverse(left), reverse(right)));
+}
+
+void Lowering::dag_add(const DagAdd &operation) {
+  auto *const index = read(operation.index);
+  auto *const modifier = read(operation.modifier);
+  auto *const result = operation.reverse_carry ? add_reverse_carry(index, modifier)
+                                               : modified_index(operation.index, index, modifier);
+  write(operation.index, result);
 }
 
 llvm::Value *Lowering::half(llvm::Value *value, bool high) {
@@ -1986,7 +2006,7 @@ bool Lowering::dsp_effects(const Instruction &decoded) {
   } else if (const auto *sign_bits = std::get_if<SignBits>(&operation)) {
     count_sign_bits(*sign_bits);
   } else if (const auto *dag = std::get_if<DagAdd>(&operation)) {
-    write(dag->index, modified_index(dag->index, read(dag->index), read(dag->modifier)));
+    dag_add(*dag);
   } else if (const auto *half = std::get_if<HalfwordArithmetic>(&operation)) {
     halfword(*half);
   } else if (const auto *halfword_shift = std::get_if<HalfwordShift>(&operation)) {
@@ -2087,6 +2107,7 @@ bool Lowering::memory_slot(const MemorySlot &slot,
     store(*transfer);
     return true;
   }
+  if (const auto *dag = std::get_if<DagAdd>(&slot)) { dag_add(*dag); }
   return false;
 }
 

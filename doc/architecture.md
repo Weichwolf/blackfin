@@ -20,6 +20,12 @@ preserves the destination's other half and applies optional signed saturation.
 Conditional moves and bit tests use the same `ASTAT.CC` bit as conditional
 branches. Pointer arithmetic and scalar multiply preserve `ASTAT`.
 
+The pointer and DAG `BREV` forms add 32-bit addresses with carry from
+the most significant bit toward the least significant bit. The DAG form
+bypasses circular addressing for that instruction. A parallel transfer
+that reads the same index uses its value before the increment.
+[Analog Devices parallel-issue examples](https://ez.analog.com/cfs-file/__key/telligent-evolution-components-attachments/00-418-01-00-00-14-47-47/1_5F00_BlackfinProgrammingSkills_5F00_L2.pdf#page=84)
+
 `Core::compile` takes a `CodeImage` with one or more variants. It lowers the
 instruction spans to LLVM IR, emits relocatable host objects and links them with
 ORC. `Core::install` selects a prepared variant. Read the compilation metadata
