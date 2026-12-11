@@ -170,8 +170,8 @@ event guards with surrounding scalar operations. A terminal MAC can
 retire the active hardware loop, which lets the FIR tap loads and MAC
 execute under one guard. An earlier loop bottom requires scalar execution.
 
-Two alternating Release pairs on logical CPU 0 gave these host
-instruction counts per guest instruction:
+Two alternating Release pairs ran on logical CPU 0. The table reports
+host instructions per guest instruction.
 
 | Kernel | Baseline | Grouped DSP |
 | --- | ---: | ---: |
