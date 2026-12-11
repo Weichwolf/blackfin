@@ -208,15 +208,13 @@ std::expected<NativeImage, PreparationError> Core::compile(const CodeImage &imag
   return result;
 }
 
-PreparationReport Core::install(const NativeImage &image, std::uint32_t variant) {
+void Core::install(const NativeImage &image, std::uint32_t variant) {
   if (!image.impl_) { throw std::invalid_argument("Empty Blackfin native image"); }
   const auto &variants = image.impl_->variants;
   const auto selected = std::ranges::find(variants, variant, &NativeVariant::id);
   if (selected == variants.end()) { throw std::invalid_argument("Unknown Blackfin code variant"); }
-  auto report = image.impl_->report;
   impl_->image = image;
   impl_->installed = &*selected;
-  return report;
 }
 
 const State &Core::state() const noexcept {
@@ -251,7 +249,7 @@ Snapshot Core::save() const {
 
 void Core::restore(const Snapshot &snapshot) {
   if (snapshot.image_.impl_) {
-    static_cast<void>(install(snapshot.image_, snapshot.variant_));
+    install(snapshot.image_, snapshot.variant_);
   } else {
     impl_->installed = nullptr;
     impl_->image = {};

@@ -22,9 +22,10 @@ branches. Pointer arithmetic and scalar multiply preserve `ASTAT`.
 
 `Core::compile` takes a `CodeImage` with one or more variants. It lowers the
 instruction spans to LLVM IR, emits relocatable host objects and links them with
-ORC. `Core::install` selects a prepared variant. A core can use a shared native
-image with its own CPU state and memory. The basic-block compile option supports
-incremental instruction probing of machine images.
+ORC. `Core::install` selects a prepared variant. Read the compilation metadata
+from `NativeImage::report()`. A core can use a shared native image with its own
+CPU state and memory. The basic-block compile option supports incremental
+instruction probing of machine images.
 
 `Core::run` executes up to the requested instruction count and dispatches among
 the installed spans. `Core::run_until` also accepts an absolute nominal cycle
