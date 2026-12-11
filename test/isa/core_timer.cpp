@@ -102,18 +102,35 @@ bool interrupt_on_arithmetic(const blackfin::NativeImage &image) {
          forbidden.fault.reason == FaultReason::illegal_supervisor_resource;
 }
 
-bool deadline_at_interrupt_entry(const blackfin::NativeImage &image) {
+bool deadline_at_interrupt_entry(const blackfin::NativeImage &image, bool counter_enabled) {
   blackfin::Core core;
   core.install(image, 0);
-  core.reset(interrupt_entry);
+  constexpr auto ccen = 2U;
+  constexpr auto counter_low = 0xfffffff8U;
+  constexpr auto counter_high = 7U;
+  const auto start = [&] {
+    core.reset(interrupt_entry);
+    auto registers = core.registers();
+    registers.values[static_cast<std::size_t>(Register::syscfg)] = counter_enabled ? ccen : 0U;
+    registers.values[static_cast<std::size_t>(Register::cycles)] = counter_low;
+    registers.cycles_high = counter_high;
+    core.set_registers(registers);
+  };
+  start();
   constexpr auto setup_budget = 32U;
   for (unsigned step = 0; step < setup_budget; ++step) {
     if (core.run(1).execution != ExecutionState::yielded) { return false; }
     if (core.registers().pc == handler_entry) {
       const auto expected = core.state();
-      core.reset(interrupt_entry);
+      constexpr auto initial_counter =
+          (static_cast<std::uint64_t>(counter_high) << 32U) | counter_low;
+      const auto counter = initial_counter + (counter_enabled ? expected.progress.cycles : 0U);
+      start();
       const auto stopped = core.run_until(expected.progress.cycles);
-      return stopped.execution == ExecutionState::yielded && core.state() == expected;
+      const auto registers = core.registers();
+      return stopped.execution == ExecutionState::yielded && core.state() == expected &&
+             reg(registers, Register::cycles) == static_cast<std::uint32_t>(counter) &&
+             registers.cycles_high == static_cast<std::uint32_t>(counter >> 32U);
     }
   }
   return false;
@@ -153,7 +170,8 @@ int main() {
                             blackfin::CodeVariant{.id = 1, .spans = branch_spans}};
   const auto image = blackfin::Core::compile({.identity = "core-timer", .variants = variants});
   if (!image || !countdown_and_reload(*image) || !interrupt_on_arithmetic(*image) ||
-      !deadline_at_interrupt_entry(*image) || !interrupt_at_direct_branch(*image)) {
+      !deadline_at_interrupt_entry(*image, false) || !deadline_at_interrupt_entry(*image, true) ||
+      !interrupt_at_direct_branch(*image)) {
     std::cerr << "Blackfin core timer test failed\n";
     return EXIT_FAILURE;
   }
