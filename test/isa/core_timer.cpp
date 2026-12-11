@@ -35,6 +35,14 @@ constexpr auto interrupt = std::to_array<std::uint8_t>(
 constexpr auto handler =
     std::to_array<std::uint8_t>({0x3e, 0x30, 0xc2, 0xa0, 0x03, 0x91, 0xe3, 0x31, 0x11, 0x00, 0, 0});
 constexpr auto user_read = std::to_array<std::uint8_t>({0xc0, 0xa0});
+constexpr auto interrupt_on_branch = [] {
+  auto code = interrupt;
+  constexpr auto branch_offset = 0x36U;
+  // core_timer.s with --defsym direct_branch_at_expiry=1 changes this instruction.
+  code[branch_offset] = 0x01;
+  code[branch_offset + 1] = 0x20;
+  return code;
+}();
 
 std::uint32_t reg(const Registers &registers, Register name) noexcept {
   return registers.values[static_cast<std::size_t>(name)];
@@ -111,6 +119,24 @@ bool deadline_at_interrupt_entry(const blackfin::NativeImage &image) {
   return false;
 }
 
+bool interrupt_at_direct_branch(const blackfin::NativeImage &image) {
+  blackfin::Core core;
+  core.install(image, 1);
+  core.reset(interrupt_entry);
+  constexpr auto through_branch = 20U;
+  constexpr auto destination = 0x1138U;
+  const auto stopped = core.run(through_branch);
+  const auto registers = core.registers();
+  if (stopped.execution != ExecutionState::yielded || registers.pc != handler_entry ||
+      reg(registers, Register::reti) != destination || reg(registers, Register::r6) != 3U) {
+    return false;
+  }
+  constexpr auto finish_budget = 12U;
+  return core.run(finish_budget).execution == ExecutionState::transfer &&
+         reg(core.registers(), Register::r4) == destination &&
+         reg(core.registers(), Register::r6) == 5U && reg(core.registers(), Register::r7) == 3U;
+}
+
 }
 
 int main() {
@@ -119,10 +145,15 @@ int main() {
       blackfin::CodeSpan{.address = interrupt_entry, .bytes = std::as_bytes(std::span(interrupt))},
       blackfin::CodeSpan{.address = handler_entry, .bytes = std::as_bytes(std::span(handler))},
       blackfin::CodeSpan{.address = user_read_entry, .bytes = std::as_bytes(std::span(user_read))}};
-  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const std::array branch_spans{
+      blackfin::CodeSpan{.address = interrupt_entry,
+                         .bytes = std::as_bytes(std::span(interrupt_on_branch))},
+      blackfin::CodeSpan{.address = handler_entry, .bytes = std::as_bytes(std::span(handler))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans},
+                            blackfin::CodeVariant{.id = 1, .spans = branch_spans}};
   const auto image = blackfin::Core::compile({.identity = "core-timer", .variants = variants});
   if (!image || !countdown_and_reload(*image) || !interrupt_on_arithmetic(*image) ||
-      !deadline_at_interrupt_entry(*image)) {
+      !deadline_at_interrupt_entry(*image) || !interrupt_at_direct_branch(*image)) {
     std::cerr << "Blackfin core timer test failed\n";
     return EXIT_FAILURE;
   }

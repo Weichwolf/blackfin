@@ -46,7 +46,12 @@
   R6 += 1;
   R6 += 1;
   R6 += 1;
+.ifdef direct_branch_at_expiry
+  JUMP.S .Lcontinued;
+.else
   R6 += 1;
+.endif
+.Lcontinued:
   R6 += 1;
   R6 += 1;
   JUMP.S .Lfinished;
