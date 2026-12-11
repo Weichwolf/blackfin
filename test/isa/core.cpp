@@ -231,11 +231,17 @@ bool check_fixed_reads_and_mapped_relocation() {
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
   const auto image = blackfin::Core::compile({.identity = "fixed-reads", .variants = variants});
   if (!image) { return false; }
+  constexpr auto second_window = ram_address + 0x40;
+  constexpr auto third_window = ram_address + 0x80;
+  constexpr auto fourth_window = ram_address + 0xc0;
   constexpr auto core_interrupt_mask = 0xffe02104U;
   alignas(std::uint32_t) std::array<std::byte, 5> backing{
       std::byte{0}, std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
   std::array<std::byte, 4> replacement{std::byte{5}, std::byte{6}, std::byte{7}, std::byte{8}};
   std::array regions{blackfin::Ram{.first = ram_address, .bytes = std::span(backing).subspan(1)},
+                     blackfin::Ram{.first = third_window, .bytes = std::span(backing).subspan(1)},
+                     blackfin::Ram{.first = second_window, .bytes = replacement},
+                     blackfin::Ram{.first = fourth_window, .bytes = replacement},
                      blackfin::Ram{.first = core_interrupt_mask, .bytes = replacement}};
   blackfin::Core core(blackfin::Memory::fixed_mapped(regions));
   core.install(*image, 0);
@@ -251,7 +257,8 @@ bool check_fixed_reads_and_mapped_relocation() {
   };
   constexpr auto original_word = 0x04030201U;
   constexpr auto replacement_word = 0x08070605U;
-  if (!read(ram_address, original_word) ||
+  if (!read(ram_address, original_word) || !read(second_window, replacement_word) ||
+      !read(third_window, original_word) || !read(fourth_window, replacement_word) ||
       !read(core_interrupt_mask, blackfin::CoreEvents::reset_mask)) {
     return false;
   }

@@ -4,6 +4,7 @@
 #include "blackfin/core.hpp"
 #include "blackfin/memory.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -23,8 +24,10 @@ struct RamReadWindow {
   std::uint64_t last{};
 };
 
+using RamReadWindows = std::array<RamReadWindow, 3>;
+
 struct Bus {
-  const RamReadWindow *read_window{};
+  const RamReadWindows *read_windows{};
   void *context{};
   bool (*access)(void *, BusOperation, std::uint32_t address, std::uint32_t value) noexcept {};
   // Provide the requested little-endian value in the low bits and return true on success.
