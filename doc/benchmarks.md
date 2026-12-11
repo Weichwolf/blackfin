@@ -308,6 +308,33 @@ median of four step medians on CPU 0 fell from 1.408 to 1.345 ms. On CPU
 missed 308–401 of 1,314 periods on CPU 0 and 446–1,314 on CPU 2 at
 44.1 kHz and 64 frames.
 
+### Decoded hardware loop boundaries
+
+Ending guarded runs at decoded loop bottoms, linking scalar returns
+to the decoded top and favoring loop retirement there reduced the
+host instruction count across all six kernels. Measurements used
+Release builds on logical CPU 4. The full reference check verified all
+six results, instruction and cycle totals, and all 13,209 interrupts in K6.
+
+| Host instructions per guest | `8010d52` | Loop boundaries |
+| --- | ---: | ---: |
+| K1 FIR | 41.583 | 40.335 |
+| K2 biquads | 16.618 | 15.275 |
+| K3 FFT | 18.381 | 17.487 |
+| K4 indirect control | 18.889 | 18.466 |
+| K5 checked copy | 42.998 | 42.331 |
+| K6 FIR with deadlines and interrupts | 43.122 | 41.897 |
+
+Four alternating warm SR-18 replay pairs on logical CPU 0 kept all
+262,796 timed SPORT0 words and 133,509 stereo frames identical.
+Median post-boot host instructions fell from 17.480 to 17.386 billion
+and median host cycles from 7.581 to 7.277 billion. Across runs, the
+median of the 1,314-step p99 times fell from 2.926 to 2.339 ms.
+The median step time rose from 1.397 to 1.433 ms and the number of
+late steps ranged from 461 to 620 versus 333 to 642 previously. Both
+builds exceeded the 1.451 ms period. This comparison kept the SR-18
+cache at revision `5939670` for both cores.
+
 ```sh
 cmake --preset release
 cmake --build --preset release --target blackfin-kernels

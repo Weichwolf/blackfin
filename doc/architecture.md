@@ -104,9 +104,11 @@ The LLVM lowering can retire runs of three to eight register instructions
 and scalar RAM transfers together, extending to twelve in blocks with
 repeated standalone DSP products. The native guard checks the instruction
 and cycle budgets, the timer deadline and active hardware
-loop bottoms. A run containing a store can retire an active loop bottom at
-its final instruction. Each grouped transfer checks alignment and its fixed
-RAM window. A grouped store also checks if the mapped write needs an observer.
+loop bottoms. A run can retire an active loop bottom at its final
+instruction if the decoder found that bottom in a loop setup, the run
+contains a store or its final instruction is a MAC. Each grouped transfer
+checks alignment and its fixed RAM window. A grouped store also checks
+if the mapped write needs an observer.
 A transfer that needs scalar execution first retires the completed prefix.
 The scalar instruction then sees the exact guest PC and cycle count for I/O,
 a mapped-write notification or a fault.
@@ -118,9 +120,9 @@ instruction retirement.
 
 Lowering starts a new run at hardware loop tops and at destinations of
 backward conditional branches in the decoded span. This lets a returning
-iteration use the guard again. When a grouped store or final MAC retires
-at a known hardware loop bottom, the generated code checks the actual
-next PC against the top from `LSETUP`. Matching PCs take a direct edge.
+iteration use the guard again. Runs end at decoded hardware loop bottoms.
+LLVM favors loop retirement there. Both grouped retirement and scalar fallthrough check
+the actual next PC against the top from `LSETUP`. Matching PCs take a direct edge.
 Changing the loop registers or sharing the bottom can select another
 destination, which still goes through normal PC dispatch.
 

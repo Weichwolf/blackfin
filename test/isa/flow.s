@@ -54,3 +54,12 @@ target_relative:
   R0 = -2 (X);
 finish_relative:
   NOP;
+
+.section .counted,"ax"
+  LSETUP (.Ltop, .Lend) LC0;
+.Ltop:
+  R0 += 1;
+  R1 += 1;
+.Lend:
+  R2 += 1;
+  R3 += 1;

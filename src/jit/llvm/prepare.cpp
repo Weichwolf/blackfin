@@ -1925,7 +1925,12 @@ llvm::Value *Lowering::next_address(std::uint32_t address, std::uint32_t sequent
   auto &context = builder_.getContext();
   auto *const retirement = llvm::BasicBlock::Create(context, "loop.retire", function_, exit_);
   auto *const done = llvm::BasicBlock::Create(context, "loop.done", function_, exit_);
-  probable_branch(builder_.CreateNot(builder_.CreateOr(bottoms[0], bottoms[1])), done, retirement);
+  auto *const matches_bottom = builder_.CreateOr(bottoms[0], bottoms[1]);
+  if (loop_target(address) != nullptr) {
+    probable_branch(matches_bottom, retirement, done);
+  } else {
+    probable_branch(builder_.CreateNot(matches_bottom), done, retirement);
+  }
   builder_.SetInsertPoint(retirement);
   llvm::Value *repeats = builder_.getFalse();
   llvm::Value *next = fallthrough;
@@ -2204,6 +2209,7 @@ void Lowering::instruction(std::uint32_t address,
     stop = builder_.CreateOr(stop, builder_.CreateIsNotNull(yield));
   }
   fail_if(stop, Stop::yielded);
+  if (direct == nullptr && target == nullptr) { direct = loop_target(address); }
   dispatch_next(*next_pc, sequential, direct, target == nullptr);
 }
 
@@ -2300,10 +2306,11 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
   safe = guard_memory_reads(decoded, safe);
   const bool has_store = std::ranges::any_of(
       decoded, [](const Instruction &op) { return std::holds_alternative<Store>(op.operation); });
-  const bool retires_loop_at_end =
-      has_store || std::holds_alternative<DspMac>(decoded.back().operation);
   const auto last_address = pc - static_cast<std::uint32_t>(decoded.back().size_bytes);
-  // Let fixed stores and MAC tap loops retire at the end of the run.
+  auto *const loop_head = loop_target(last_address);
+  const bool retires_loop_at_end =
+      loop_head != nullptr || has_store || std::holds_alternative<DspMac>(decoded.back().operation);
+  // Retire a decoded loop bottom once, after the run has completed.
   // Any preceding active bottom still requires scalar execution.
   const auto before_bottom = (retires_loop_at_end ? last_address : pc) - address;
   for (const unsigned index : {0U, 1U}) {
@@ -2360,7 +2367,7 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
         builder_.CreateAdd(elapsed_cycles, builder_.getInt32(nominal_cycles(decoded.back())));
   }
   retire_run(*next_pc, remaining, decoded.size(), elapsed_cycles);
-  if (target == nullptr && retires_loop_at_end) { target = loop_target(last_address); }
+  if (target == nullptr) { target = loop_head; }
   if (target != nullptr || retires_loop_at_end) {
     dispatch_next(*next_pc, pc, target, direct == nullptr);
   } else {
@@ -2398,6 +2405,10 @@ void Lowering::instructions(std::uint32_t address, std::span<const Instruction> 
     if (boundary != prefix.end() && can_end_group(*boundary)) { ++count; }
     pc = address;
     for (std::size_t i = 1; i < count; ++i) {
+      if (loop_target(pc) != nullptr) {
+        count = i;
+        break;
+      }
       pc += static_cast<std::uint32_t>(decoded[i - 1].size_bytes);
       if (loop_heads.contains(pc)) { count = i; }
     }
