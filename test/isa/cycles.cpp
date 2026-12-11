@@ -42,6 +42,11 @@ constexpr auto timing_code = std::to_array<std::uint8_t>({0x91,
                                                           0x31});
 constexpr auto guarded_call_code =
     std::to_array<std::uint8_t>({0x00, 0x0c, 0x02, 0x18, 0x60, 0x00, 0x19, 0x64, 0x51, 0x00});
+constexpr auto far_target_code = std::to_array<std::uint8_t>(
+    {0x00, 0x0c, 0x04, 0x18, 0x60, 0x00, 0x00, 0x00, 0x51, 0x00, 0x19, 0x64, 0x51, 0x00});
+// The taken branch enters the second halfword of a 32-bit immediate load.
+constexpr auto overlapping_target_code = std::to_array<std::uint8_t>(
+    {0x00, 0x0c, 0x03, 0x18, 0x60, 0x00, 0x08, 0xe1, 0x19, 0x64, 0x51, 0x00});
 
 std::uint32_t reg(const Registers &registers, Register name) noexcept {
   return registers.values[static_cast<std::size_t>(name)];
@@ -228,6 +233,53 @@ bool guarded_call() {
          reg(core.registers(), Register::r1) == 0;
 }
 
+bool forward_targets() {
+  constexpr auto far_entry = 0x1500U;
+  constexpr auto overlap_entry = 0x1600U;
+  constexpr auto join = far_entry + 10U;
+  constexpr auto overlap = overlap_entry + 8U;
+  constexpr auto exit = 0x1700U;
+  constexpr auto one_short = 5U;
+  constexpr auto selection = blackfin::CodeSelection::extended_blocks;
+  const std::array spans{
+      blackfin::CodeSpan{.address = far_entry, .bytes = std::as_bytes(std::span(far_target_code))},
+      blackfin::CodeSpan{.address = overlap_entry,
+                         .bytes = std::as_bytes(std::span(overlapping_target_code))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const blackfin::CodeImage fixture{.identity = "forward-targets", .variants = variants};
+  const auto image =
+      blackfin::Core::compile(fixture, {.selection = selection, .stop_before = std::nullopt});
+  const auto limited = blackfin::Core::compile(
+      fixture,
+      {.selection = selection, .block_instruction_limit = one_short, .stop_before = std::nullopt});
+  const auto stopped =
+      blackfin::Core::compile(fixture, {.selection = selection, .stop_before = join});
+  if (!image || !limited || !stopped) { return false; }
+  blackfin::Core core;
+  const auto start = [&](const blackfin::NativeImage &prepared, std::uint32_t address) {
+    core.install(prepared, 0);
+    core.reset(address);
+    auto registers = core.registers();
+    registers.values[static_cast<std::size_t>(Register::p1)] = exit;
+    core.set_registers(registers);
+  };
+  start(*image, far_entry);
+  if (core.run(8).execution != ExecutionState::transfer || core.registers().pc != exit ||
+      core.progress().instructions != 4 || reg(core.registers(), Register::r1) != 3) {
+    return false;
+  }
+  for (const auto *bounded : {&*limited, &*stopped}) {
+    start(*bounded, far_entry);
+    if (core.run(8).execution != ExecutionState::transfer || core.registers().pc != join ||
+        core.progress().instructions != 2 || reg(core.registers(), Register::r1) != 0) {
+      return false;
+    }
+  }
+  start(*image, overlap_entry);
+  return core.run(8).execution == ExecutionState::transfer && core.registers().pc == overlap &&
+         core.progress().instructions == 2 && reg(core.registers(), Register::r1) == 0;
+}
+
 }
 
 int main() {
@@ -238,7 +290,7 @@ int main() {
   const auto image = blackfin::Core::compile({.identity = "cycle-counter", .variants = variants});
   if (!image || !read_counter(*image) || !nominal_timing(*image) ||
       !cycle_deadlines(*image, entry) || !cycle_deadlines(*image, timing_entry) ||
-      !extended_timing() || !guarded_call()) {
+      !extended_timing() || !guarded_call() || !forward_targets()) {
     std::cerr << "Blackfin cycle-counter test failed\n";
     return EXIT_FAILURE;
   }

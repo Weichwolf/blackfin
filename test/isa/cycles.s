@@ -38,3 +38,22 @@
 .Ljoin:
   R1 += 3;
   JUMP (P1);
+
+.section .text.far_target,"ax",@progbits
+  CC = R0 == 0;
+  IF CC JUMP .Lfar_join;
+  CALL (P0);
+  NOP;
+  JUMP (P1);
+.Lfar_join:
+  R1 += 3;
+  JUMP (P1);
+
+.section .text.overlapping_target,"ax",@progbits
+  CC = R0 == 0;
+  IF CC JUMP .Loverlap;
+  CALL (P0);
+  .short 0xe108; /* First halfword of P0.L = 0x6419. */
+.Loverlap:
+  R1 += 3;
+  JUMP (P1);

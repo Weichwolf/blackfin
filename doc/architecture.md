@@ -26,17 +26,21 @@ ORC. `Core::install` selects a prepared variant. Read the compilation metadata
 from `NativeImage::report()`. A core can use a shared native image with its own
 CPU state and memory. The basic-block compile option supports incremental
 instruction probing of machine images. The extended-block option follows
-conditional fallthrough and keeps a forward conditional target in the span
-when it joins immediately after a transfer such as an indirect call. Consumers
-must keep the prepared instruction bytes valid while the core runs them.
+conditional fallthrough and scans toward forward conditional targets across
+intervening transfers. The instruction count and optional stop address bound
+the scan. Consumers must keep the prepared instruction bytes valid while the
+core runs them.
 
 `Core::run` executes up to the requested instruction count and dispatches among
 the installed spans. `Core::run_until` also accepts an absolute nominal cycle
 deadline. It yields after the entire instruction that reaches or crosses that
 cycle. A call whose deadline is already due retires zero instructions.
 An uncovered destination returns as a transfer with its next guest PC.
-Each prepared span indexes decoded instruction starts by halfword. A PC
-inside the span that misses this index faults before interrupt service.
+Each prepared span indexes decoded instruction starts by halfword. An aligned
+PC inside an extended block that misses this index is also uncovered, so a
+consumer can prepare a block starting there. An unaligned PC inside a span
+faults before interrupt service. The other modes also require aligned PCs
+inside a span to match its instruction start index.
 Native code checks the timer deadline at instruction retirement. Instructions
 that can affect interrupt delivery also check the latched bits after their
 effects, including interrupts raised by a synchronous I/O callback. The host
