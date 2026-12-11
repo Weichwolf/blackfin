@@ -18,6 +18,7 @@ using blackfin::Registers;
 constexpr auto entry = 0x1000U;
 constexpr auto advance_entry = 0x1100U;
 constexpr auto reverse_entry = 0x1200U;
+constexpr auto signed_steps_entry = 0x1300U;
 constexpr auto output_address = 0x300000U;
 constexpr auto ring_address = 0x301000U;
 constexpr auto ring_size = 8U;
@@ -39,6 +40,10 @@ constexpr auto reverse = std::to_array<std::uint8_t>(
     {0x44, 0x45, 0xe9, 0x9e, 0x44, 0x45, 0xe9, 0x9e, 0x44, 0x45, 0xe9, 0x9e, 0x44, 0x45,
      0xe9, 0x9e, 0x44, 0x45, 0xe9, 0x9e, 0x44, 0x45, 0xe9, 0x9e, 0x44, 0x45, 0xe9, 0x9e,
      0x44, 0x45, 0xe9, 0x9e, 0x4d, 0x34, 0x03, 0xc8, 0x00, 0x18, 0xe9, 0x9e, 0x0a, 0x9d});
+
+constexpr auto signed_steps = std::to_array<std::uint8_t>(
+    {0x71, 0x9e, 0x61, 0x9f, 0x65, 0x9f, 0x6d, 0x9f, 0x69, 0x9f, 0x75, 0x9e,
+     0x72, 0x9e, 0x6a, 0x9f, 0x03, 0xc8, 0x00, 0x18, 0x65, 0x9f, 0x0a, 0x9d});
 
 std::uint32_t &reg(Registers &registers, Register name) noexcept {
   return registers.values[static_cast<std::size_t>(name)];
@@ -169,6 +174,55 @@ bool reverse_carry_increments(const blackfin::NativeImage &image) {
          whole.progress.cycles == 18 && core.registers() == expected;
 }
 
+bool signed_index_steps(const blackfin::NativeImage &image) {
+  auto bytes = std::to_array<std::uint8_t>({0x44, 0x33, 0x22, 0x11});
+  const std::array regions{
+      blackfin::Ram{.first = ring_address, .bytes = std::as_writable_bytes(std::span(bytes))}};
+  blackfin::Core core(blackfin::Memory::mapped(regions));
+  core.install(image, 0);
+  Registers expected{.pc = signed_steps_entry};
+  reg(expected, Register::i1) = ring_address + 2;
+  reg(expected, Register::b1) = ring_address;
+  reg(expected, Register::l1) = ring_size;
+  reg(expected, Register::m0) = 4;
+  reg(expected, Register::m1) = 0U - 2U;
+  reg(expected, Register::i2) = 1;
+  reg(expected, Register::astat) = initial_astat;
+  const auto start = expected;
+  core.set_registers(start);
+
+  constexpr auto ring_offsets = std::array{6U, 0U, 6U, 2U, 6U, 0U, 0U, 0U};
+  constexpr auto linear_values = std::array{1U, 1U, 1U, 1U, 1U, 1U, 0xfffffffdU, 1U};
+  for (std::size_t step = 0; step < ring_offsets.size(); ++step) {
+    const auto result = core.run(1);
+    expected.pc += 2;
+    reg(expected, Register::i1) = ring_address + ring_offsets[step];
+    reg(expected, Register::i2) = linear_values[step];
+    if (result.execution != ExecutionState::yielded || result.progress.instructions != 1 ||
+        result.progress.cycles != 1 || core.registers() != expected) {
+      std::cerr << "DAG index modification diverged on instruction " << step << '\n';
+      return false;
+    }
+  }
+
+  const auto bundle = core.run(1);
+  expected.pc += 8;
+  reg(expected, Register::i1) = ring_address + 6;
+  reg(expected, Register::r2) = first_word;
+  if (bundle.execution != ExecutionState::yielded || bundle.progress.instructions != 1 ||
+      bundle.progress.cycles != 1 || core.registers() != expected) {
+    return false;
+  }
+
+  const auto instructions = ring_offsets.size() + 1;
+  core.reset(signed_steps_entry);
+  core.set_registers(start);
+  const auto whole = core.run(instructions);
+  return whole.execution == ExecutionState::yielded &&
+         whole.progress.instructions == instructions && whole.progress.cycles == instructions &&
+         core.registers() == expected;
+}
+
 bool reject_unmapped_load(const blackfin::NativeImage &image) {
   blackfin::Core core;
   core.install(image, 0);
@@ -187,7 +241,9 @@ int main() {
   const std::array spans{
       blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(code))},
       blackfin::CodeSpan{.address = advance_entry, .bytes = std::as_bytes(std::span(advance))},
-      blackfin::CodeSpan{.address = reverse_entry, .bytes = std::as_bytes(std::span(reverse))}};
+      blackfin::CodeSpan{.address = reverse_entry, .bytes = std::as_bytes(std::span(reverse))},
+      blackfin::CodeSpan{.address = signed_steps_entry,
+                         .bytes = std::as_bytes(std::span(signed_steps))}};
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
   const auto image = blackfin::Core::compile({.identity = "dag-transfers", .variants = variants});
   if (!image) {
@@ -196,7 +252,8 @@ int main() {
     return EXIT_FAILURE;
   }
   if (!run_transfers(*image) || !reject_unmapped_load(*image) ||
-      !modify_index_without_memory(*image) || !reverse_carry_increments(*image)) {
+      !modify_index_without_memory(*image) || !reverse_carry_increments(*image) ||
+      !signed_index_steps(*image)) {
     std::cerr << "Blackfin DAG memory transfer test failed\n";
     return EXIT_FAILURE;
   }

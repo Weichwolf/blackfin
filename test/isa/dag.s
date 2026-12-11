@@ -20,3 +20,14 @@
 .endr
   I1 = P5;
   MNOP || I1 += M2 (BREV) || R2 = [I1];
+
+.section .text.signed_steps,"ax"
+  I1 -= M0;
+  I1 += 2;
+  I1 -= 2;
+  I1 -= 4;
+  I1 += 4;
+  I1 -= M1;
+  I2 -= M0;
+  I2 += 4;
+  MNOP || I1 -= 2 || R2 = [I1];
