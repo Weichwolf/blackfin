@@ -2153,9 +2153,7 @@ void Lowering::instruction(std::uint32_t address,
   next_ = llvm::BasicBlock::Create(builder_.getContext(), "guest", function_, exit_);
 
   auto *const remaining = builder_.CreateLoad(builder_.getInt64Ty(), remaining_);
-  auto *const yield = builder_.CreateLoad(builder_.getInt8Ty(), yield_);
-  fail_if(builder_.CreateOr(builder_.CreateIsNull(remaining), builder_.CreateIsNotNull(yield)),
-          Stop::yielded);
+  fail_if(builder_.CreateIsNull(remaining), Stop::yielded);
 
   const auto sequential = address + static_cast<std::uint32_t>(decoded.size_bytes);
   const auto *branch = std::get_if<Branch>(&decoded.operation);
@@ -2198,8 +2196,14 @@ void Lowering::instruction(std::uint32_t address,
     return;
   }
   next_pc = poll_events(*cycle, next_pc, check_interrupts);
-  fail_if(builder_.CreateICmpUGE(builder_.CreateSub(cycle, entry_cycles_), cycle_budget_),
-          Stop::yielded);
+  auto *stop = builder_.CreateICmpUGE(builder_.CreateSub(cycle, entry_cycles_), cycle_budget_);
+  // Core checks yield on entry. Only synchronous callbacks can request it while
+  // running, and all callback-capable instructions also poll for interrupts.
+  if (check_interrupts) {
+    auto *const yield = builder_.CreateLoad(builder_.getInt8Ty(), yield_);
+    stop = builder_.CreateOr(stop, builder_.CreateIsNotNull(yield));
+  }
+  fail_if(stop, Stop::yielded);
   dispatch_next(*next_pc, sequential, direct, target == nullptr);
 }
 
@@ -2283,15 +2287,13 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
   builder_.SetInsertPoint(guard);
   auto *const budget = builder_.getInt64(decoded.size());
   auto *const remaining = builder_.CreateLoad(builder_.getInt64Ty(), remaining_);
-  auto *const yield = builder_.CreateLoad(builder_.getInt8Ty(), yield_);
   auto *const elapsed = builder_.CreateLoad(builder_.getInt64Ty(), elapsed_cycles_);
   auto *const final_cycle =
       builder_.CreateAdd(elapsed, builder_.getInt64(guard_cycle_bound(decoded)));
   auto *const deadline = builder_.CreateLoad(builder_.getInt64Ty(), timer_deadline_);
   auto *const within_cycles =
       builder_.CreateICmpULT(builder_.CreateSub(final_cycle, entry_cycles_), cycle_budget_);
-  auto *safe =
-      builder_.CreateAnd(builder_.CreateICmpUGE(remaining, budget), builder_.CreateIsNull(yield));
+  auto *safe = builder_.CreateICmpUGE(remaining, budget);
   safe = builder_.CreateAnd(safe, builder_.CreateICmpUGT(final_cycle, elapsed));
   safe = builder_.CreateAnd(safe, builder_.CreateICmpULT(final_cycle, deadline));
   safe = builder_.CreateAnd(safe, within_cycles);
