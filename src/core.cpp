@@ -94,8 +94,8 @@ std::expected<CodeSpan, PreparationError> select_block(CodeSpan span,
     const bool boundary = is_transfer(*decoded) && conditional == nullptr;
     if (basic && boundary && size != 0) { break; }
     size += decoded->size_bytes;
-    // Keep a conditional join at the instruction directly after the transfer.
-    if (boundary && size != forward_target) { break; }
+    // A forward conditional may skip one or more intervening transfers.
+    if (boundary && size > forward_target) { break; }
   }
   span.bytes = span.bytes.first(size);
   return span;
@@ -116,6 +116,21 @@ FaultReason fault_reason(Stop stop) noexcept {
   std::unreachable();
 }
 
+bool redirect_uncovered_entry(State &state) noexcept {
+  if (state.events.latched != 0 || state.progress.cycles >= state.timer.deadline) {
+    const auto address = state.registers.pc;
+    const auto pending = service_interrupts(state);
+    if (pending != Stop::completed) {
+      state.fault = {.reason = fault_reason(pending), .address = address};
+      state.execution = ExecutionState::fault;
+      return false;
+    }
+    if (state.registers.pc != address) { return true; }
+  }
+  state.execution = ExecutionState::transfer;
+  return false;
+}
+
 struct NativeSpan {
   std::uint32_t first;
   std::uint32_t end;
@@ -124,6 +139,7 @@ struct NativeSpan {
 
 struct NativeVariant {
   std::uint32_t id;
+  CodeSelection selection;
   std::vector<NativeSpan> spans;
 
   [[nodiscard]] const NativeSpan *find(std::uint32_t address) const noexcept {
@@ -147,7 +163,7 @@ std::expected<NativeVariant, PreparationError> compile_variant(const CodeVariant
   }
   auto spans = std::vector(specification.spans.begin(), specification.spans.end());
   std::ranges::sort(spans, {}, &CodeSpan::address);
-  NativeVariant variant{.id = specification.id, .spans = {}};
+  NativeVariant variant{.id = specification.id, .selection = options.selection, .spans = {}};
   variant.spans.reserve(spans.size());
   for (auto span : spans) {
     if (options.selection != CodeSelection::complete_spans) {
@@ -310,20 +326,18 @@ RunResult Core::run_with_limit(std::uint64_t instruction_budget,
          state.progress.cycles - initial_cycles < cycle_budget) {
     const auto address = state.registers.pc;
     const auto *span = impl_->installed == nullptr ? nullptr : impl_->installed->find(address);
-    if (span == nullptr) {
-      const auto pending = service_interrupts(state);
-      if (pending != Stop::completed) {
-        state.fault = {.reason = fault_reason(pending), .address = address};
-        state.execution = ExecutionState::fault;
-        break;
-      }
-      if (state.registers.pc != address) { continue; }
-      state.execution = ExecutionState::transfer;
+    const auto cycles_left = cycle_budget - (state.progress.cycles - initial_cycles);
+    const auto stop = span == nullptr
+                          ? Stop::wrong_entry
+                          : span->block.run_from(state, bus, remaining, impl_->yield, cycles_left);
+    if (stop == Stop::completed) { continue; }
+    // A linear scan may have consumed this halfword as part of an instruction.
+    // Give the consumer a chance to prepare the actual entry.
+    if (span == nullptr || (stop == Stop::wrong_entry && (address & 1U) == 0 &&
+                            impl_->installed->selection == CodeSelection::extended_blocks)) {
+      if (redirect_uncovered_entry(state)) { continue; }
       break;
     }
-    const auto cycles_left = cycle_budget - (state.progress.cycles - initial_cycles);
-    const auto stop = span->block.run_from(state, bus, remaining, impl_->yield, cycles_left);
-    if (stop == Stop::completed) { continue; }
     if (stop == Stop::idle) {
       state.execution = ExecutionState::waiting;
     } else if (stop != Stop::yielded) {
