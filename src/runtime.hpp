@@ -18,16 +18,24 @@ enum class BusOperation : std::uint8_t {
   system_sync
 };
 
-struct RamReadWindow {
-  const std::byte *bytes{};
+struct RamWindow {
+  std::byte *bytes{};
   std::uint64_t first{};
   std::uint64_t last{};
 };
 
-using RamReadWindows = std::array<RamReadWindow, 3>;
+using RamWindows = std::array<RamWindow, 3>;
+static_assert(sizeof(RamWindows) == (sizeof(RamWindow) * RamWindows{}.size()));
+
+struct NativeWrites {
+  RamWindows windows{};
+  void *owner{};
+  void (*notify)(void *, std::uint32_t, MemoryWidth) noexcept {};
+};
 
 struct Bus {
-  const RamReadWindows *read_windows{};
+  const RamWindows *read_windows{};
+  const NativeWrites *native_writes{};
   void *context{};
   bool (*access)(void *, BusOperation, std::uint32_t address, std::uint32_t value) noexcept {};
   // Provide the requested little-endian value in the low bits and return true on success.

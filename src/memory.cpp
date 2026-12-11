@@ -82,22 +82,41 @@ std::span<const Ram> Memory::regions() const noexcept {
 }
 
 MemoryBus::MemoryBus(Memory memory, const Io *io) noexcept : memory_(memory), io_(io) {
+  native_writes_.owner = this;
+  if (io_ != nullptr) {
+    native_writes_.notify = [](void *owner, std::uint32_t address, MemoryWidth width) noexcept {
+      const auto *handler = static_cast<MemoryBus *>(owner)->io_;
+      if (handler->on_mapped_write != nullptr) {
+        handler->on_mapped_write(handler->owner, address, width);
+      }
+    };
+  }
   set_memory(memory);
 }
 
 void MemoryBus::set_memory(Memory memory) noexcept {
   memory_ = memory;
   read_windows_ = {};
+  native_writes_.windows = {};
   if (!memory_.regions_.empty() && !memory_.fixed_regions_) { return; }
   // Core registers take precedence over consumer RAM in the architecture's MMR window.
   constexpr auto first_core_mmr = std::uint64_t{0xffe00000U};
-  std::size_t index{};
+  std::size_t read_index{};
+  std::size_t write_index{};
   for (const auto &region : memory_.regions()) {
-    if (!region.readable || region.first >= first_core_mmr) { continue; }
-    read_windows_[index++] = {.bytes = region.bytes.data(),
-                              .first = region.first,
-                              .last = std::min(end_of(region), first_core_mmr)};
-    if (index == read_windows_.size()) { break; }
+    if (region.first >= first_core_mmr) { continue; }
+    const RamWindow window{.bytes = region.bytes.data(),
+                           .first = region.first,
+                           .last = std::min(end_of(region), first_core_mmr)};
+    if (region.readable && read_index < read_windows_.size()) {
+      read_windows_[read_index++] = window;
+    }
+    if (region.writable && write_index < native_writes_.windows.size()) {
+      native_writes_.windows[write_index++] = window;
+    }
+    if (read_index == read_windows_.size() && write_index == native_writes_.windows.size()) {
+      break;
+    }
   }
 }
 
@@ -172,6 +191,7 @@ bool MemoryBus::access(BusOperation operation,
 Bus MemoryBus::bindings() noexcept {
   return {
       .read_windows = &read_windows_,
+      .native_writes = &native_writes_,
       .context = this,
       .access =
           [](void *owner, auto operation, auto address, auto value) noexcept {
