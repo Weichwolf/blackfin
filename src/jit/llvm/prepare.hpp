@@ -19,24 +19,30 @@ class MemoryBuffer;
 namespace blackfin {
 
 using Dispatch = decltype(&Runtime::dispatch);
-using NativeEntry = std::uint32_t (*)(State *,
-                                      Runtime *,
-                                      Dispatch,
-                                      std::uint64_t *,
-                                      const std::uint8_t *,
-                                      std::uint64_t,
-                                      const NativeReads *,
-                                      const NativeWrites *);
+
+struct NativeBindings {
+  Runtime *runtime;
+  Dispatch dispatch;
+  const NativeReads *reads;
+  const NativeWrites *writes;
+};
+
+using NativeEntry = std::uint32_t (*)(
+    State *, const NativeBindings *, std::uint64_t *, const std::uint8_t *, std::uint64_t);
 
 struct NativeExecution {
   NativeExecution(State &state, const Bus &bus) noexcept
       : runtime{.state = state, .bus = bus},
-        reads(bus.native_reads == nullptr ? &empty_reads : bus.native_reads),
-        writes(bus.native_writes == nullptr ? &empty_writes : bus.native_writes) {}
+        bindings{.runtime = &runtime,
+                 .dispatch = Runtime::dispatch,
+                 .reads = bus.native_reads == nullptr ? &empty_reads : bus.native_reads,
+                 .writes = bus.native_writes == nullptr ? &empty_writes : bus.native_writes} {}
+
+  NativeExecution(const NativeExecution &) = delete;
+  NativeExecution &operator=(const NativeExecution &) = delete;
 
   Runtime runtime;
-  const NativeReads *reads;
-  const NativeWrites *writes;
+  const NativeBindings bindings;
 
 private:
   static constexpr NativeReads empty_reads{};
@@ -84,14 +90,8 @@ private:
       const auto pending = service_interrupts(state);
       if (pending != Stop::completed || state.registers.pc != address) { return pending; }
     }
-    const auto stop = static_cast<Stop>(entry_(&state,
-                                               &execution.runtime,
-                                               &Runtime::dispatch,
-                                               &remaining,
-                                               &yield,
-                                               cycle_budget,
-                                               execution.reads,
-                                               execution.writes));
+    const auto stop =
+        static_cast<Stop>(entry_(&state, &execution.bindings, &remaining, &yield, cycle_budget));
     if (stop == Stop::idle && state.progress.cycles >= state.timer.deadline) {
       const auto continuation = state.registers.pc;
       const auto active = state.events.active;

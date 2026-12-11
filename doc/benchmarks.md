@@ -124,6 +124,27 @@ preserved all 262,796 timestamped SPORT0 words and 133,509 PCM frames.
 The 1,315 post-boot steps in both candidate runs exceeded the 1.451 ms
 period for 64 frames at 44.1 kHz.
 
+## Native entry arguments
+
+Passing the runtime and memory bindings together reduces the native entry
+from eight arguments to five. Two alternating pairs on logical CPU 5
+measured these host instructions per guest instruction. The full check
+reproduced each kernel's result and timing, including 13,209 K6 interrupts.
+
+| Kernel | Before | After |
+| --- | ---: | ---: |
+| K1 FIR | 58.316 | 58.937 |
+| K2 biquads | 22.343 | 22.464 |
+| K3 FFT | 28.336 | 28.204 |
+| K4 indirect control | 21.577 | 21.577 |
+| K5 checked copy | 47.663 | 48.330 |
+| K6 FIR with deadlines and interrupts | 59.628 | 60.178 |
+
+Two warm SR-18 replay pairs used 19.417 billion post-boot host instructions,
+down from 20.141 billion. Cold compilation and warm loading preserved the
+262,796 timestamped SPORT0 words and 133,509 stereo PCM frames. Both warm
+candidate runs exceeded the 1.451 ms period in every post-boot step.
+
 ```sh
 cmake --preset release
 cmake --build --preset release --target blackfin-kernels

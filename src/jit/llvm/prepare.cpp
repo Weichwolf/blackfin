@@ -28,6 +28,7 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Value.h>
 #include <llvm/IR/Verifier.h>
@@ -349,19 +350,14 @@ Lowering::Lowering(llvm::Module &module) : builder_(module.getContext()) {
   dispatch_type_ =
       llvm::FunctionType::get(builder_.getInt64Ty(), {pointer, word, word, word}, false);
   auto *const entry_type = llvm::FunctionType::get(
-      word,
-      {pointer, pointer, pointer, pointer, pointer, builder_.getInt64Ty(), pointer, pointer},
-      false);
+      word, {pointer, pointer, pointer, pointer, builder_.getInt64Ty()}, false);
   function_ =
       llvm::Function::Create(entry_type, llvm::Function::ExternalLinkage, entry_symbol, module);
   auto *const state = function_->getArg(0);
-  runtime_ = function_->getArg(1);
-  dispatch_ = function_->getArg(2);
-  remaining_ = function_->getArg(3);
-  yield_ = function_->getArg(4);
-  cycle_budget_ = function_->getArg(5);
-  native_reads_ = function_->getArg(6);
-  native_writes_ = function_->getArg(7);
+  auto *const bindings = function_->getArg(1);
+  remaining_ = function_->getArg(2);
+  yield_ = function_->getArg(3);
+  cycle_budget_ = function_->getArg(4);
   const auto new_block = [&module, this](const char *name) {
     return llvm::BasicBlock::Create(module.getContext(), name, function_);
   };
@@ -370,6 +366,19 @@ Lowering::Lowering(llvm::Module &module) : builder_(module.getContext()) {
   next_ = new_block("guest");
   exit_ = new_block("exit");
   builder_.SetInsertPoint(entry);
+  // Only the pointers are immutable. Callbacks still see the live bus and state.
+  const auto binding = [this, bindings, pointer](std::size_t offset) {
+    auto *const field =
+        builder_.CreateInBoundsGEP(builder_.getInt8Ty(), bindings, builder_.getInt64(offset));
+    auto *const value = builder_.CreateLoad(pointer, field);
+    value->setMetadata(llvm::LLVMContext::MD_invariant_load,
+                       llvm::MDNode::get(builder_.getContext(), {}));
+    return value;
+  };
+  runtime_ = binding(offsetof(NativeBindings, runtime));
+  dispatch_ = binding(offsetof(NativeBindings, dispatch));
+  native_reads_ = binding(offsetof(NativeBindings, reads));
+  native_writes_ = binding(offsetof(NativeBindings, writes));
   read_windows_ = builder_.CreateInBoundsGEP(
       builder_.getInt8Ty(), native_reads_, builder_.getInt64(offsetof(NativeReads, windows)));
   const auto state_member = [this, state](std::size_t offset) {
