@@ -22,6 +22,8 @@ constexpr auto guarded_call_entry = 0x1200U;
 constexpr auto register_run_entry = 0x1800U;
 constexpr auto guarded_conditional_entry = 0x1900U;
 constexpr auto guarded_direct_entry = 0x1a00U;
+constexpr auto guarded_dsp_entry = 0x1b00U;
+constexpr auto signed_halfword_max = 0x7fffU;
 
 // GNU as 2.42, -mcpu=bf531, from cycles.s. Omit the alignment NOP.
 constexpr auto code = std::to_array<std::uint8_t>(
@@ -59,6 +61,8 @@ constexpr auto guarded_conditional_code =
 constexpr auto guarded_direct_code =
     std::to_array<std::uint8_t>({0x08, 0x64, 0x00, 0x93, 0x00, 0xe3, 0x05, 0x00, 0x11, 0x64,
                                  0x0b, 0x64, 0x03, 0x20, 0x22, 0x64, 0x10, 0x00, 0x00, 0x00});
+constexpr auto guarded_dsp_code = std::to_array<std::uint8_t>(
+    {0x08, 0x64, 0x04, 0xc6, 0x00, 0x02, 0x00, 0xc4, 0x09, 0x04, 0x00, 0xc4, 0x11, 0x06});
 
 std::uint32_t reg(const Registers &registers, Register name) noexcept {
   return registers.values[static_cast<std::size_t>(name)];
@@ -351,6 +355,28 @@ bool guarded_direct_branches() {
   return true;
 }
 
+bool guarded_dsp_loop(const blackfin::NativeImage &image) {
+  constexpr auto packed_input = 0x00020002U;
+  constexpr auto packed_double = 0x00040004U;
+  constexpr auto packed_triple = 0x00060006U;
+  blackfin::Core core;
+  core.install(image, 0);
+  core.reset(guarded_dsp_entry);
+  auto registers = core.registers();
+  registers.values[static_cast<std::size_t>(Register::lc0)] = 2;
+  registers.values[static_cast<std::size_t>(Register::lt0)] = guarded_dsp_entry;
+  registers.values[static_cast<std::size_t>(Register::lb0)] = guarded_dsp_entry + 2U;
+  core.set_registers(registers);
+  const auto run = core.run(16);
+  const auto result = core.registers();
+  return run.execution == ExecutionState::transfer &&
+         run.progress == blackfin::Progress{.instructions = 6, .cycles = 6} &&
+         result.pc == guarded_dsp_entry + guarded_dsp_code.size() &&
+         reg(result, Register::lc0) == 0 && reg(result, Register::r0) == 2 &&
+         reg(result, Register::r1) == packed_input && reg(result, Register::r2) == packed_double &&
+         reg(result, Register::r3) == packed_triple;
+}
+
 bool forward_targets() {
   constexpr auto far_entry = 0x1500U;
   constexpr auto overlap_entry = 0x1600U;
@@ -407,7 +433,9 @@ int main() {
       blackfin::CodeSpan{.address = register_run_entry,
                          .bytes = std::as_bytes(std::span(register_run_code))},
       blackfin::CodeSpan{.address = guarded_conditional_entry,
-                         .bytes = std::as_bytes(std::span(guarded_conditional_code))}};
+                         .bytes = std::as_bytes(std::span(guarded_conditional_code))},
+      blackfin::CodeSpan{.address = guarded_dsp_entry,
+                         .bytes = std::as_bytes(std::span(guarded_dsp_code))}};
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
   const auto image = blackfin::Core::compile({.identity = "cycle-counter", .variants = variants});
   if (!image || !read_counter(*image) || !nominal_timing(*image) ||
@@ -415,7 +443,9 @@ int main() {
       !cycle_deadlines(*image, register_run_entry) || !register_run_boundaries(*image) ||
       !cycle_deadlines(*image, guarded_conditional_entry) ||
       !cycle_deadlines(*image, guarded_conditional_entry, 1) || !extended_timing() ||
-      !guarded_call() || !guarded_direct_branches() || !forward_targets()) {
+      !cycle_deadlines(*image, guarded_dsp_entry, signed_halfword_max) ||
+      !guarded_dsp_loop(*image) || !guarded_call() || !guarded_direct_branches() ||
+      !forward_targets()) {
     std::cerr << "Blackfin cycle-counter test failed\n";
     return EXIT_FAILURE;
   }

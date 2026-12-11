@@ -78,3 +78,9 @@
   RTS;
 .Ldirect_exit:
   NOP;
+
+.section .text.guarded_dsp,"ax",@progbits
+  R0 += 1;
+  R1 = PACK(R0.L, R0.L);
+  R2 = R1 +|+ R1;
+  R3 = R2 +|+ R1;

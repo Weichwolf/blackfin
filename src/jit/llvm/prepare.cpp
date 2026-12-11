@@ -132,7 +132,19 @@ bool can_group(const Instruction &decoded) noexcept {
          std::holds_alternative<DataShift>(op) || std::holds_alternative<RegisterShift>(op) ||
          std::holds_alternative<PointerSum>(op) || std::holds_alternative<Compare>(op) ||
          std::holds_alternative<StatusBit>(op) || std::holds_alternative<ConditionTransfer>(op) ||
-         std::holds_alternative<LogicalImmediate>(op);
+         std::holds_alternative<LogicalImmediate>(op) || std::holds_alternative<PackHalves>(op) ||
+         std::holds_alternative<ByteAlign>(op) || std::holds_alternative<BitField>(op) ||
+         std::holds_alternative<SignBits>(op) || std::holds_alternative<DagAdd>(op) ||
+         std::holds_alternative<HalfwordArithmetic>(op) ||
+         std::holds_alternative<HalfwordShift>(op) ||
+         std::holds_alternative<PackedLogicalShift>(op) ||
+         std::holds_alternative<DspWordShift>(op) || std::holds_alternative<PackedArithmetic>(op) ||
+         std::holds_alternative<QuadArithmetic>(op) ||
+         std::holds_alternative<AccumulatorClear>(op) ||
+         std::holds_alternative<AccumulatorLoad>(op) ||
+         std::holds_alternative<AccumulatorShift>(op) ||
+         std::holds_alternative<AccumulatorAdd>(op) || std::holds_alternative<DspMac>(op) ||
+         std::holds_alternative<DspMultiply>(op) || std::holds_alternative<Rotate>(op);
 }
 
 bool can_end_group(const Instruction &decoded) noexcept {
@@ -2189,10 +2201,12 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
   }
   const bool has_store = std::ranges::any_of(
       decoded, [](const Instruction &op) { return std::holds_alternative<Store>(op.operation); });
+  const bool retires_loop_at_end =
+      has_store || std::holds_alternative<DspMac>(decoded.back().operation);
   const auto last_address = pc - static_cast<std::uint32_t>(decoded.back().size_bytes);
-  // A store group can retire a hardware loop at its last instruction.
-  // An earlier active bottom still requires scalar execution.
-  const auto before_bottom = (has_store ? last_address : pc) - address;
+  // Let fixed stores and MAC tap loops retire at the end of the run.
+  // Any preceding active bottom still requires scalar execution.
+  const auto before_bottom = (retires_loop_at_end ? last_address : pc) - address;
   for (const unsigned index : {0U, 1U}) {
     auto *const relative_bottom =
         builder_.CreateSub(read(loop_register(Register::lb0, index)), builder_.getInt32(address));
@@ -2230,7 +2244,7 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
     retired_cycles += nominal_cycles(op);
     current += static_cast<std::uint32_t>(op.size_bytes);
   }
-  auto *next_pc = has_store ? next_address(last_address, pc) : builder_.getInt32(pc);
+  auto *next_pc = retires_loop_at_end ? next_address(last_address, pc) : builder_.getInt32(pc);
   llvm::Value *elapsed_cycles = builder_.getInt32(retired_cycles);
   llvm::ConstantInt *target = nullptr;
   if (branch != nullptr) {
@@ -2245,7 +2259,7 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
         builder_.CreateAdd(elapsed_cycles, builder_.getInt32(nominal_cycles(decoded.back())));
   }
   retire_run(next_pc, remaining, decoded.size(), elapsed_cycles);
-  if (target != nullptr || has_store) {
+  if (target != nullptr || retires_loop_at_end) {
     dispatch_next(*next_pc, pc, target, direct == nullptr);
   } else {
     builder_.CreateBr(next_);
