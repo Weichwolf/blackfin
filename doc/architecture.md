@@ -69,10 +69,14 @@ retirement checks both bottoms before updating either counter. Shared bottoms
 honor loop 1 priority and let loop 0 count when loop 1 finishes.
 
 The LLVM lowering can retire runs of three to eight register instructions
-together. The native guard checks for sufficient instruction and cycle budget,
-a clear yield request, a timer deadline beyond the run and no active hardware
-loop bottom inside it. Entry inside the run and a guard that fails both use
-individual instruction retirement.
+and scalar RAM loads together. The native guard checks for sufficient
+instruction and cycle budget, a clear yield request, a timer deadline
+beyond the run and no active hardware loop bottom inside it. Each grouped
+load checks alignment and membership in a fixed readable window. A load
+that needs the scalar path first retires the completed prefix. The scalar
+load then sees the exact guest PC and cycle count for I/O or a fault.
+Entry inside the run and a guard that fails both use individual
+instruction retirement.
 
 The guest counter advances on instruction retirement while `SYSCFG.CCEN` is
 set. A read of `CYCLES` latches the high word for the next `CYCLES2` read.
