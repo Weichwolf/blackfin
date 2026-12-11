@@ -62,6 +62,10 @@ The core requires a decoded instruction start at that address and continues
 under the same instruction budget and cycle deadline. It carries the selected
 span into the next iteration and polls for interrupts before entering native
 code. A declined or invalid lookup leaves the transfer for the caller to handle.
+If the lookup keeps every returned image handle alive and unchanged until
+`run_until` returns, it can set `images_stable_for_run`. The core then borrows
+intermediate handles, retains the last selected image at return, and retains
+the current image when taking a snapshot during a callback.
 Progress counts retired instructions and nominal core cycles.
 A synchronous callback can
 request a yield after the current instruction. `IDLE` returns a waiting state

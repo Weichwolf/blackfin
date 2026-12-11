@@ -231,12 +231,18 @@ struct NativeImage::Impl {
 struct Core::Impl {
   Impl(Memory mapped_memory, const Io *io) noexcept : memory(mapped_memory, io) {}
 
-  [[nodiscard]] const NativeSpan *select_target(NativeTarget target, std::uint32_t address);
+  [[nodiscard]] const NativeSpan *
+  select_target(NativeTarget target, std::uint32_t address, bool borrow);
+
+  void retain_image() noexcept {
+    if (const auto *pending = std::exchange(borrowed_image, nullptr)) { image = *pending; }
+  }
 
   MemoryBus memory;
   const Bus bus{memory.bindings()};
   State state{};
   NativeImage image;
+  const NativeImage *borrowed_image{};
   const NativeVariant *installed{};
   std::uint8_t yield{};
 };
@@ -332,6 +338,7 @@ void Core::install(const NativeImage &image, std::uint32_t variant) {
   const auto selected = std::ranges::find(variants, variant, &NativeVariant::id);
   if (selected == variants.end()) { throw std::invalid_argument("Unknown Blackfin code variant"); }
   impl_->image = image;
+  impl_->borrowed_image = nullptr;
   impl_->installed = &*selected;
 }
 
@@ -360,7 +367,7 @@ void Core::set_memory(Memory memory) {
 Snapshot Core::save() const {
   Snapshot snapshot;
   snapshot.state_ = impl_->state;
-  snapshot.image_ = impl_->image;
+  snapshot.image_ = impl_->borrowed_image == nullptr ? impl_->image : *impl_->borrowed_image;
   if (impl_->installed != nullptr) { snapshot.variant_ = impl_->installed->id; }
   return snapshot;
 }
@@ -370,6 +377,7 @@ void Core::restore(const Snapshot &snapshot) {
     install(snapshot.image_, snapshot.variant_);
   } else {
     impl_->installed = nullptr;
+    impl_->borrowed_image = nullptr;
     impl_->image = {};
   }
   impl_->state = snapshot.state_;
@@ -394,14 +402,20 @@ Core::run_until(std::uint64_t cycle, std::uint64_t instruction_budget, NativeLoo
   return run_with_limit(instruction_budget, cycle, lookup);
 }
 
-const NativeSpan *Core::Impl::select_target(NativeTarget target, std::uint32_t address) {
+const NativeSpan *
+Core::Impl::select_target(NativeTarget target, std::uint32_t address, bool borrow) {
   if (target.image == nullptr || !target.image->impl_) { return nullptr; }
   const auto &variants = target.image->impl_->variants;
   const auto selected = std::ranges::find(variants, target.variant, &NativeVariant::id);
   if (selected == variants.end()) { return nullptr; }
   const auto *span = selected->find(address);
   if (span == nullptr || !span->accepts_entry(address)) { return nullptr; }
-  image = *target.image;
+  if (borrow) {
+    borrowed_image = target.image;
+  } else {
+    image = *target.image;
+    borrowed_image = nullptr;
+  }
   installed = &*selected;
   return span;
 }
@@ -440,7 +454,8 @@ RunResult Core::run_with_limit(std::uint64_t instruction_budget,
                             impl_->installed->selection == CodeSelection::extended_blocks)) {
       if (redirect_uncovered_entry(state)) { continue; }
       if (state.execution == ExecutionState::transfer && lookup.find != nullptr) {
-        resolved = impl_->select_target(lookup.find(lookup.owner, address), address);
+        resolved = impl_->select_target(
+            lookup.find(lookup.owner, address), address, lookup.images_stable_for_run);
         if (resolved != nullptr) {
           state.execution = ExecutionState::yielded;
           continue;
@@ -456,6 +471,7 @@ RunResult Core::run_with_limit(std::uint64_t instruction_budget,
     }
     break;
   }
+  impl_->retain_image();
   impl_->yield = 0;
   const Progress completed{.instructions = instruction_budget - remaining,
                            .cycles = state.progress.cycles - initial_cycles};

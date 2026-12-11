@@ -217,6 +217,9 @@ struct NativeLookup {
   // The returned image must be prepared for this address and remain alive
   // until the core has retained it. Return an empty target to stop on transfer.
   NativeTarget (*find)(void *owner, std::uint32_t address) noexcept {};
+  // The consumer can keep all returned image handles stable until run_until returns.
+  // In that case the core borrows intermediate images and retains the final one.
+  bool images_stable_for_run{};
 };
 
 class Snapshot {
