@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
-#include "decode.hpp"
 #include "jit/llvm/prepare.hpp"
+#include "runtime.hpp"
 
 #include <array>
 #include <blackfin/core.hpp>
+#include <blackfin/memory.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -169,6 +170,61 @@ bool check_linked_branch_cycle_boundary() {
          reg(state, Register::r5) == 5;
 }
 
+bool check_counted_loop() {
+  // The three-instruction loop from .counted in flow.s has a register-only
+  // bottom. Its fourth add must execute only once, after both loops finish.
+  constexpr auto code = std::to_array<std::uint8_t>(
+      {0x82, 0xe0, 0x04, 0x00, 0x08, 0x64, 0x09, 0x64, 0x0a, 0x64, 0x0b, 0x64});
+  constexpr auto top = entry + 4;
+  constexpr auto bottom = entry + 8;
+  const std::array spans{
+      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(code))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image = blackfin::Core::compile({.identity = "counted-loop", .variants = variants});
+  if (!image) { return false; }
+  blackfin::Core core;
+  core.install(*image, 0);
+  core.reset(entry);
+  auto state = core.state();
+  reg(state, Register::lc0) = 2;
+  reg(state, Register::lc1) = 2;
+  reg(state, Register::lt1) = top + 2;
+  reg(state, Register::lb1) = bottom;
+  // Compare every instruction budget with single stepping across the two
+  // loop backs, including the jump into the middle of the grouped run.
+  constexpr auto total = 10U;
+  blackfin::Core stepped;
+  stepped.install(*image, 0);
+  stepped.reset(entry);
+  stepped.set_registers(state.registers);
+  for (unsigned count = 1; count <= total; ++count) {
+    core.reset(entry);
+    core.set_registers(state.registers);
+    if (stepped.run(1).progress.instructions != 1 ||
+        core.run(count).progress.instructions != count || core.state() != stepped.state()) {
+      return false;
+    }
+  }
+  state = core.state();
+  if (state.registers.pc != entry + code.size() || reg(state, Register::r0) != 2 ||
+      reg(state, Register::r1) != 3 || reg(state, Register::r2) != 3 ||
+      reg(state, Register::r3) != 1 || reg(state, Register::lc0) != 0 ||
+      reg(state, Register::lc1) != 0) {
+    return false;
+  }
+
+  // Resume at the bottom with the loop top changed outside this block.
+  state.registers.pc = bottom;
+  reg(state, Register::lt0) = memory;
+  reg(state, Register::lc0) = 2;
+  core.set_registers(state.registers);
+  const auto resumed = core.run(2);
+  state = core.state();
+  return resumed.progress.instructions == 1 && state.registers.pc == memory &&
+         reg(state, Register::lc0) == 1 && reg(state, Register::r2) == 4 &&
+         reg(state, Register::r3) == 1;
+}
+
 bool check_disabled_loop() {
   constexpr auto code =
       std::to_array<std::uint8_t>({0x08, 0x3c, 0x89, 0x31, 0x82, 0xe0, 0x02, 0x00, 0x00, 0x92});
@@ -191,6 +247,7 @@ bool check_pc_relative_register_branches() {
                                                      0x07, 0x20, 0x08, 0x64, 0x10, 0x00, 0xf8, 0x63,
                                                      0xb2, 0x6b, 0x82, 0x00, 0xf0, 0x63});
   constexpr auto call_pc = entry + 2;
+  constexpr auto expected_cycles = 29U;
   constexpr auto subroutine_pc = entry + 10;
   const std::array spans{
       blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(code))}};
@@ -205,7 +262,7 @@ bool check_pc_relative_register_branches() {
   const auto complete = core.run(16);
   auto state = core.state();
   if (complete.execution != blackfin::ExecutionState::transfer ||
-      complete.progress != blackfin::Progress{.instructions = 9, .cycles = 29} ||
+      complete.progress != blackfin::Progress{.instructions = 9, .cycles = expected_cycles} ||
       state.registers.pc != entry + code.size() || reg(state, Register::r0) != 1 ||
       reg(state, Register::rets) != entry + 4) {
     return false;
@@ -244,7 +301,7 @@ bool check_pc_relative_register_branches() {
 
 int main() try {
   if (!check_nested_loops() || !check_rejected_loop_store() || !check_return_exit() ||
-      !check_disabled_loop() || !check_linked_branch_cycle_boundary() ||
+      !check_counted_loop() || !check_disabled_loop() || !check_linked_branch_cycle_boundary() ||
       !check_pc_relative_register_branches()) {
     std::cerr << "Incorrect loop, call, return or fault behavior\n";
     return EXIT_FAILURE;
