@@ -145,6 +145,24 @@ down from 20.141 billion. Cold compilation and warm loading preserved the
 262,796 timestamped SPORT0 words and 133,509 stereo PCM frames. Both warm
 candidate runs exceeded the 1.451 ms period in every post-boot step.
 
+## Immediate branches in guarded runs
+
+Two alternating Release pairs on logical CPU 2 reduced K4 from 21.577
+to 20.423 host instructions per guest instruction. The other five
+instruction counts were unchanged at the reported precision. The full
+kernel check reproduced all outputs, cycle counts and 13,209 K6
+interrupts. The cycle fixture exercises the direct call at an active
+hardware loop bottom and verifies its return address and cycle-budget
+fallback. [Blackfin programming reference, program sequencer](https://www.analog.com/media/en/dsp-documentation/processor-manuals/Blackfin_pgr_rev2.2.pdf#page=151)
+
+Four warm SR-18 replay pairs on logical CPU 1 reduced post-boot host
+instructions from 19.417 to 19.304 billion. Both cold compilation and
+warm loading preserved all 262,796 timestamped SPORT0 words and
+133,509 stereo PCM frames. Post-boot median times ranged from 1.698 to
+1.817 ms before and from 1.712 to 1.804 ms after. The timing pairs
+varied in both directions. Each run exceeded the 1.451 ms period in
+1,314 of its 1,315 post-boot steps.
+
 ```sh
 cmake --preset release
 cmake --build --preset release --target blackfin-kernels

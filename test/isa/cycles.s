@@ -65,3 +65,16 @@
   R1 += 2;
 .Lconditional_taken:
   R2 += 4;
+
+.section .text.guarded_direct,"ax",@progbits
+  R0 += 1;
+  [P0] = R0;
+  CALL .Ldirect_target;
+  R1 += 2;
+  R3 += 1;
+  JUMP.S .Ldirect_exit;
+.Ldirect_target:
+  R2 += 4;
+  RTS;
+.Ldirect_exit:
+  NOP;
