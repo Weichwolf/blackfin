@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -98,30 +99,36 @@ void MemoryBus::set_memory(Memory memory) noexcept {
   memory_ = memory;
   read_windows_ = {};
   native_writes_.windows = {};
-  if (!memory_.regions_.empty() && !memory_.fixed_regions_) { return; }
+  if (!memory_.regions_.empty() && !memory_.fixed_regions_) {
+    first_mapped_ = 0;
+    end_mapped_ = address_space;
+    return;
+  }
+  first_mapped_ = std::numeric_limits<std::uint32_t>::max();
+  end_mapped_ = 0;
   // Core registers take precedence over consumer RAM in the architecture's MMR window.
   constexpr auto first_core_mmr = std::uint64_t{0xffe00000U};
   std::size_t read_index{};
   std::size_t write_index{};
   for (const auto &region : memory_.regions()) {
+    const auto end = end_of(region);
+    first_mapped_ = std::min(first_mapped_, region.first);
+    end_mapped_ = std::max(end_mapped_, end);
     if (region.first >= first_core_mmr) { continue; }
-    const RamWindow window{.bytes = region.bytes.data(),
-                           .first = region.first,
-                           .last = std::min(end_of(region), first_core_mmr)};
+    const RamWindow window{
+        .bytes = region.bytes.data(), .first = region.first, .last = std::min(end, first_core_mmr)};
     if (region.readable && read_index < read_windows_.size()) {
       read_windows_[read_index++] = window;
     }
     if (region.writable && write_index < native_writes_.windows.size()) {
       native_writes_.windows[write_index++] = window;
     }
-    if (read_index == read_windows_.size() && write_index == native_writes_.windows.size()) {
-      break;
-    }
   }
 }
 
 const Ram *MemoryBus::find(std::uint32_t address, MemoryWidth width) const noexcept {
   const auto end = std::uint64_t{address} + static_cast<std::size_t>(width);
+  if (address >= end_mapped_ || end <= first_mapped_) { return nullptr; }
   for (const auto &region : memory_.regions()) {
     if (address < end_of(region) && region.first < end) { return &region; }
   }

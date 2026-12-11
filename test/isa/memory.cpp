@@ -306,11 +306,43 @@ bool mapped_window_rebind() {
          !bus.read(bus.context, MemoryWidth::halfword, base + 2, value);
 }
 
+bool mapped_bounds() {
+  constexpr auto high = 0xfffffffcU;
+  constexpr auto expected = 0x04030201U;
+  constexpr auto external = 0x90807060U;
+  std::array storage{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
+  std::array regions{blackfin::Ram{.first = base + 8, .bytes = storage},
+                     blackfin::Ram{.first = base + 1, .bytes = storage},
+                     blackfin::Ram{.first = base + 16, .bytes = storage},
+                     blackfin::Ram{.first = high, .bytes = storage}};
+  const blackfin::Io io{
+      .read = [](void *, std::uint32_t, MemoryWidth, std::uint32_t &value) noexcept {
+        value = external;
+        return true;
+      }};
+  blackfin::MemoryBus memory(blackfin::Memory::fixed_mapped(regions), &io);
+  const auto bus = memory.bindings();
+  std::uint32_t value{};
+  if (!bus.read(bus.context, MemoryWidth::word, high, value) || value != expected ||
+      bus.read(bus.context, MemoryWidth::halfword, base, value) ||
+      !bus.read(bus.context, MemoryWidth::word, base - 4, value) || value != external) {
+    return false;
+  }
+
+  memory.set_memory(blackfin::Memory::fixed_mapped(std::span(regions).first(3)));
+  if (!bus.read(bus.context, MemoryWidth::word, high, value) || value != external) { return false; }
+
+  memory.set_memory(blackfin::Memory::mapped(std::span(regions).first(1)));
+  regions.front().first = high;
+  return bus.read(bus.context, MemoryWidth::word, high, value) && value == expected;
+}
+
 }
 
 int main() try {
   if (!scalar_transfers() || !load_faults() || !pointer_modified_transfers() || !stack_frames() ||
-      !mapped_transfer_widths() || !mapped_write_notification() || !mapped_window_rebind()) {
+      !mapped_transfer_widths() || !mapped_write_notification() || !mapped_window_rebind() ||
+      !mapped_bounds()) {
     std::cerr << "Incorrect memory transfer, scalar branch or stack-frame behavior\n";
     return EXIT_FAILURE;
   }

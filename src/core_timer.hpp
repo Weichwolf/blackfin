@@ -17,7 +17,10 @@ enum class TimerRegister : std::uint32_t {
   count = 0xffe0300c,
 };
 
-[[nodiscard]] bool timer_address(std::uint32_t address) noexcept;
+[[nodiscard]] constexpr bool timer_address(std::uint32_t address) noexcept {
+  return address - static_cast<std::uint32_t>(TimerRegister::control) < 4U * sizeof(std::uint32_t);
+}
+
 [[nodiscard]] std::optional<std::uint32_t> read_timer(const State &state,
                                                       std::uint32_t address) noexcept;
 bool write_timer(State &state, TimerRegister reg, std::uint32_t value) noexcept;
