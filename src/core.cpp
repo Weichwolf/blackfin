@@ -406,10 +406,18 @@ const NativeSpan *
 Core::Impl::select_target(NativeTarget target, std::uint32_t address, bool borrow) {
   if (target.image == nullptr || !target.image->impl_) { return nullptr; }
   const auto &variants = target.image->impl_->variants;
-  const auto selected = std::ranges::find(variants, target.variant, &NativeVariant::id);
-  if (selected == variants.end()) { return nullptr; }
-  const auto *span = selected->find(address);
-  if (span == nullptr || !span->accepts_entry(address)) { return nullptr; }
+  const auto *selected = &variants.front();
+  if (selected->id != target.variant) {
+    const auto match =
+        std::ranges::find(variants.begin() + 1, variants.end(), target.variant, &NativeVariant::id);
+    if (match == variants.end()) { return nullptr; }
+    selected = &*match;
+  }
+  const auto *span = &selected->spans.front();
+  if (span->first != address) {
+    span = selected->find(address);
+    if (span == nullptr || !span->accepts_entry(address)) { return nullptr; }
+  }
   if (borrow) {
     borrowed_image = target.image;
   } else {
