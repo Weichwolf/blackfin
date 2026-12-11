@@ -56,6 +56,13 @@ std::string describe_decode_failure(DecodeError error, std::span<const std::byte
   return detail;
 }
 
+std::size_t forward_conditional_displacement(const ConditionalBranch *branch,
+                                             std::size_t remaining) noexcept {
+  if (branch == nullptr || branch->displacement <= 0) { return 0; }
+  const auto displacement = static_cast<std::size_t>(branch->displacement);
+  return displacement < remaining ? displacement : 0;
+}
+
 std::expected<CodeSpan, PreparationError> select_block(CodeSpan span,
                                                        const CompileOptions &options) {
   auto limit = span.bytes.size();
@@ -64,6 +71,7 @@ std::expected<CodeSpan, PreparationError> select_block(CodeSpan span,
   }
   const auto basic = options.selection == CodeSelection::basic_blocks;
   std::size_t size{};
+  std::size_t forward_target{};
   for (std::size_t instruction = 0; instruction < options.block_instruction_limit && size < limit;
        ++instruction) {
     const auto tail = span.bytes.subspan(size);
@@ -78,11 +86,16 @@ std::expected<CodeSpan, PreparationError> select_block(CodeSpan span,
       return std::unexpected(PreparationError{.address = span.address,
                                               .detail = "requested address splits an instruction"});
     }
-    const bool boundary = is_transfer(*decoded) &&
-                          (basic || !std::holds_alternative<ConditionalBranch>(decoded->operation));
+    const auto *const conditional =
+        basic ? nullptr : std::get_if<ConditionalBranch>(&decoded->operation);
+    if (const auto displacement = forward_conditional_displacement(conditional, limit - size)) {
+      forward_target = std::max(forward_target, size + displacement);
+    }
+    const bool boundary = is_transfer(*decoded) && conditional == nullptr;
     if (basic && boundary && size != 0) { break; }
     size += decoded->size_bytes;
-    if (boundary) { break; }
+    // Keep a conditional join at the instruction directly after the transfer.
+    if (boundary && size != forward_target) { break; }
   }
   span.bytes = span.bytes.first(size);
   return span;

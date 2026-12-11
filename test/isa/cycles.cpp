@@ -17,6 +17,7 @@ using blackfin::Registers;
 
 constexpr auto entry = 0x1000U;
 constexpr auto timing_entry = 0x1100U;
+constexpr auto guarded_call_entry = 0x1200U;
 
 // GNU as 2.42, -mcpu=bf531, from cycles.s. Omit the alignment NOP.
 constexpr auto code = std::to_array<std::uint8_t>(
@@ -39,6 +40,8 @@ constexpr auto timing_code = std::to_array<std::uint8_t>({0x91,
                                                           0x40,
                                                           0x96,
                                                           0x31});
+constexpr auto guarded_call_code =
+    std::to_array<std::uint8_t>({0x00, 0x0c, 0x02, 0x18, 0x60, 0x00, 0x19, 0x64, 0x51, 0x00});
 
 std::uint32_t reg(const Registers &registers, Register name) noexcept {
   return registers.values[static_cast<std::size_t>(name)];
@@ -165,6 +168,59 @@ bool extended_timing() {
          core.registers().pc == taken_target;
 }
 
+bool guarded_call() {
+  constexpr auto join = guarded_call_entry + 6U;
+  constexpr auto callee = 0x1300U;
+  constexpr auto exit = 0x1400U;
+  const std::array spans{blackfin::CodeSpan{.address = guarded_call_entry,
+                                            .bytes = std::as_bytes(std::span(guarded_call_code))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const blackfin::CodeImage fixture{.identity = "guarded-call", .variants = variants};
+  constexpr auto selection = blackfin::CodeSelection::extended_blocks;
+  const auto image =
+      blackfin::Core::compile(fixture, {.selection = selection, .stop_before = std::nullopt});
+  const auto stop_at_join =
+      blackfin::Core::compile(fixture, {.selection = selection, .stop_before = join});
+  if (!image || !stop_at_join) { return false; }
+
+  blackfin::Core core;
+  const auto start = [&](const blackfin::NativeImage &code_image, std::uint32_t argument) {
+    core.install(code_image, 0);
+    core.reset(guarded_call_entry);
+    auto registers = core.registers();
+    registers.values[static_cast<std::size_t>(Register::r0)] = argument;
+    registers.values[static_cast<std::size_t>(Register::p0)] = callee;
+    registers.values[static_cast<std::size_t>(Register::p1)] = exit;
+    core.set_registers(registers);
+  };
+
+  start(*image, 0);
+  const auto skipped = core.run_until(10);
+  if (skipped.execution != ExecutionState::yielded || skipped.progress.instructions != 2 ||
+      skipped.progress.cycles != 10 || core.registers().pc != join ||
+      core.run(16).execution != ExecutionState::transfer || core.registers().pc != exit ||
+      reg(core.registers(), Register::r1) != 3 || reg(core.registers(), Register::rets) != 0) {
+    return false;
+  }
+
+  start(*image, 1);
+  if (core.run(16).execution != ExecutionState::transfer || core.registers().pc != callee ||
+      reg(core.registers(), Register::rets) != join) {
+    return false;
+  }
+  auto returned = core.registers();
+  returned.pc = reg(returned, Register::rets);
+  core.set_registers(returned);
+  if (core.run(16).execution != ExecutionState::transfer || core.registers().pc != exit ||
+      reg(core.registers(), Register::r1) != 3) {
+    return false;
+  }
+
+  start(*stop_at_join, 0);
+  return core.run(16).execution == ExecutionState::transfer && core.registers().pc == join &&
+         reg(core.registers(), Register::r1) == 0;
+}
+
 }
 
 int main() {
@@ -175,7 +231,7 @@ int main() {
   const auto image = blackfin::Core::compile({.identity = "cycle-counter", .variants = variants});
   if (!image || !read_counter(*image) || !nominal_timing(*image) ||
       !cycle_deadlines(*image, entry) || !cycle_deadlines(*image, timing_entry) ||
-      !extended_timing()) {
+      !extended_timing() || !guarded_call()) {
     std::cerr << "Blackfin cycle-counter test failed\n";
     return EXIT_FAILURE;
   }
