@@ -79,6 +79,17 @@
 .Ldirect_exit:
   NOP;
 
+.section .text.register_run,"ax",@progbits
+  R0 += 1;
+  R1 += 3;
+  R2 += 1;
+  R0 += 2;
+  .rept 9
+  R3 += 1;
+  .endr
+  R4.L = R0.L * R1.L (IS);
+  R5.L = R0.L * R1.L (IS);
+
 .section .text.guarded_dsp,"ax",@progbits
   R0 += 1;
   R1 = PACK(R0.L, R0.L);

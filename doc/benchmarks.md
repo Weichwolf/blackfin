@@ -195,6 +195,30 @@ and 133,509 stereo PCM frames. The 1,315 post-boot steps exceeded the
 between 2.075 and 4.275 ms for the baseline and between 2.045 and 4.400 ms
 for the candidate.
 
+## Wider guards in blocks with repeated DSP products
+
+Blocks with at least two standalone DSP multiplies or MACs can group up
+to 12 instructions. The standard group limit is eight. The cycle fixture
+compares a 15-instruction block against single stepping at each cycle
+limit and checks both hardware loops, including a bottom after the eighth
+instruction and cycle-counter rollover.
+
+Two alternating Release pairs on logical CPU 0 reduced K2 from 19.623 to
+17.903 and K3 from 22.653 to 19.184 host instructions per guest instruction.
+K1, K4, K5 and K6 kept their previous instruction counts. The six full
+kernel checks reproduced guest results, guest cycles and 13,209 K6
+interrupts.
+
+Four alternating pairs of warm SR-18 replays on logical CPU 2 increased
+post-boot host instructions from 19.251 to 19.291 billion. An earlier
+trial widening every eligible group used 19.340 billion. Median step
+times for the selective change ranged from 1.709 to 1.747 ms, compared
+with 1.745 to 1.789 ms for the baseline. The p99 times ranged from
+2.365 to 3.368 ms, compared with 2.606 to 3.235 ms. Each candidate run
+exceeded the 1.451 ms period in 1,314 of 1,315 post-boot steps. Cold and
+warm replays preserved all 262,796 timestamped SPORT0 words and 133,509
+stereo PCM frames.
+
 ```sh
 cmake --preset release
 cmake --build --preset release --target blackfin-kernels
