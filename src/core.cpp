@@ -383,8 +383,26 @@ RunResult Core::run_until(std::uint64_t cycle, std::uint64_t instruction_budget)
   return run_with_limit(instruction_budget, cycle);
 }
 
+RunResult
+Core::run_until(std::uint64_t cycle, std::uint64_t instruction_budget, NativeLookup lookup) {
+  return run_with_limit(instruction_budget, cycle, lookup);
+}
+
+bool Core::select_target(NativeTarget target, std::uint32_t address) {
+  if (target.image == nullptr || !target.image->impl_) { return false; }
+  const auto &variants = target.image->impl_->variants;
+  const auto selected = std::ranges::find(variants, target.variant, &NativeVariant::id);
+  if (selected == variants.end()) { return false; }
+  const auto *span = selected->find(address);
+  if (span == nullptr || !span->block.accepts_entry(address)) { return false; }
+  impl_->image = *target.image;
+  impl_->installed = &*selected;
+  return true;
+}
+
 RunResult Core::run_with_limit(std::uint64_t instruction_budget,
-                               std::optional<std::uint64_t> cycle) {
+                               std::optional<std::uint64_t> cycle,
+                               NativeLookup lookup) {
   auto &state = impl_->state;
   if (state.execution == ExecutionState::waiting || state.execution == ExecutionState::fault) {
     return {.execution = state.execution, .progress = {}, .fault = state.fault};
@@ -409,6 +427,11 @@ RunResult Core::run_with_limit(std::uint64_t instruction_budget,
     if (span == nullptr || (stop == Stop::wrong_entry && (address & 1U) == 0 &&
                             impl_->installed->selection == CodeSelection::extended_blocks)) {
       if (redirect_uncovered_entry(state)) { continue; }
+      if (state.execution == ExecutionState::transfer && lookup.find != nullptr &&
+          select_target(lookup.find(lookup.owner, address), address)) {
+        state.execution = ExecutionState::yielded;
+        continue;
+      }
       break;
     }
     if (stop == Stop::idle) {
