@@ -286,11 +286,31 @@ bool mapped_write_notification() {
          observation.written == expected;
 }
 
+bool mapped_window_rebind() {
+  constexpr auto first_word = 0x0201U;
+  constexpr auto second_word = 0x0403U;
+  std::array storage{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
+  const auto bytes = std::span(storage);
+  const std::array regions{blackfin::Ram{.first = base, .bytes = bytes.first(2)},
+                           blackfin::Ram{.first = base + 2, .bytes = bytes.last(2)}};
+  blackfin::MemoryBus memory(blackfin::Memory::mapped(regions), nullptr);
+  const auto bus = memory.bindings();
+  std::uint32_t value{};
+  if (!bus.read(bus.context, MemoryWidth::halfword, base + 2, value) || value != second_word ||
+      bus.read(bus.context, MemoryWidth::word, base, value) ||
+      !bus.read(bus.context, MemoryWidth::halfword, base + 2, value)) {
+    return false;
+  }
+  memory.set_memory(blackfin::Memory::window(regions.front()));
+  return bus.read(bus.context, MemoryWidth::halfword, base, value) && value == first_word &&
+         !bus.read(bus.context, MemoryWidth::halfword, base + 2, value);
+}
+
 }
 
 int main() try {
   if (!scalar_transfers() || !load_faults() || !pointer_modified_transfers() || !stack_frames() ||
-      !mapped_transfer_widths() || !mapped_write_notification()) {
+      !mapped_transfer_widths() || !mapped_write_notification() || !mapped_window_rebind()) {
     std::cerr << "Incorrect memory transfer, scalar branch or stack-frame behavior\n";
     return EXIT_FAILURE;
   }
