@@ -67,6 +67,11 @@ If the lookup keeps every returned image handle alive and unchanged until
 intermediate handles, retains the last selected image at return, and retains
 the current image when taking a snapshot during a callback.
 Progress counts retired instructions and nominal core cycles.
+A native entry takes the state, remaining instruction count, yield flag,
+cycle budget and a pointer to its bindings. The bindings carry the runtime
+callback and both memory views. Their pointers stay fixed during a native
+call. The bus and register values behind those pointers retain their normal
+runtime behavior.
 A synchronous callback can
 request a yield after the current instruction. `IDLE` returns a waiting state
 with its continuation PC. The board models wakeup before calling
