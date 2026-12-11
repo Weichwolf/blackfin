@@ -220,7 +220,7 @@ public:
   [[nodiscard]] static std::string_view compiler_identity() noexcept;
   [[nodiscard]] static std::expected<NativeImage, PreparationError>
   compile(const CodeImage &image, const CompileOptions &options = {});
-  [[nodiscard]] PreparationReport install(const NativeImage &image, std::uint32_t variant);
+  void install(const NativeImage &image, std::uint32_t variant);
 
   [[nodiscard]] const State &state() const noexcept;
   [[nodiscard]] Registers registers() const noexcept;
