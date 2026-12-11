@@ -62,6 +62,12 @@ with its continuation PC. The board models wakeup before calling
 `resume_from_stop`. Snapshots capture CPU state and the selected image, with RAM
 under the memory owner's control. [LLVM ORCv2](https://releases.llvm.org/19.1.0/docs/ORCv2.html)
 
+A known branch destination links directly to its decoded native entry. The
+retirement step still checks the actual next PC after loop and interrupt effects,
+and passes dynamic destinations to the prepared span dispatcher. Hardware loop
+retirement checks both bottoms before updating either counter. Shared bottoms
+honor loop 1 priority and let loop 0 count when loop 1 finishes.
+
 The LLVM lowering can retire runs of three to eight register instructions
 together. The native guard checks for sufficient instruction and cycle budget,
 a clear yield request, a timer deadline beyond the run and no active hardware

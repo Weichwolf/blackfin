@@ -3,6 +3,7 @@
 #include "jit/llvm/prepare.hpp"
 
 #include <array>
+#include <blackfin/core.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -106,6 +107,68 @@ bool check_return_exit() {
   return block->run(state) == Stop::completed && state.registers.pc == memory;
 }
 
+bool check_linked_branch_cycle_boundary() {
+  // GNU as 2.42, -mcpu=bf531, from the .linked section of flow.s.
+  constexpr auto code = std::to_array<std::uint8_t>({0x08,
+                                                     0x60,
+                                                     0x08,
+                                                     0x0c,
+                                                     0x03,
+                                                     0x1c,
+                                                     0x09,
+                                                     0x60,
+                                                     0x12,
+                                                     0x60,
+                                                     0x1b,
+                                                     0x60,
+                                                     0x24,
+                                                     0x60,
+                                                     0x2d,
+                                                     0x60,
+                                                     0x20,
+                                                     0x00});
+  constexpr auto fallthrough = entry + 6;
+  constexpr auto middle = entry + 10;
+  const std::array spans{
+      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(code))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image = blackfin::Core::compile({.identity = "linked-branch", .variants = variants});
+  if (!image) { return false; }
+  blackfin::Core core;
+  core.install(*image, 0);
+  core.reset(entry);
+  const auto stopped = core.run_until(3);
+  if (stopped.execution != blackfin::ExecutionState::yielded ||
+      stopped.progress != blackfin::Progress{.instructions = 3, .cycles = 7} ||
+      core.state().registers.pc != middle) {
+    return false;
+  }
+  const auto partial = core.run_until(9);
+  auto state = core.state();
+  if (partial.execution != blackfin::ExecutionState::yielded ||
+      partial.progress != blackfin::Progress{.instructions = 2, .cycles = 2} ||
+      state.registers.pc != middle + 4 || reg(state, Register::r1) != 0 ||
+      reg(state, Register::r2) != 0 || reg(state, Register::r3) != 3 ||
+      reg(state, Register::r4) != 4 || reg(state, Register::r5) != 0) {
+    return false;
+  }
+  if (core.run(2).execution != blackfin::ExecutionState::waiting) { return false; }
+
+  core.reset(entry + 2);
+  const auto skipped = core.run_until(2);
+  if (skipped.execution != blackfin::ExecutionState::yielded ||
+      skipped.progress != blackfin::Progress{.instructions = 2, .cycles = 10} ||
+      core.state().registers.pc != fallthrough) {
+    return false;
+  }
+  const auto completed = core.run(6);
+  state = core.state();
+  return completed.execution == blackfin::ExecutionState::waiting &&
+         completed.progress == blackfin::Progress{.instructions = 6, .cycles = 6} &&
+         reg(state, Register::r1) == 1 && reg(state, Register::r2) == 2 &&
+         reg(state, Register::r5) == 5;
+}
+
 bool check_disabled_loop() {
   constexpr auto code =
       std::to_array<std::uint8_t>({0x08, 0x3c, 0x89, 0x31, 0x82, 0xe0, 0x02, 0x00, 0x00, 0x92});
@@ -125,7 +188,7 @@ bool check_disabled_loop() {
 
 int main() try {
   if (!check_nested_loops() || !check_rejected_loop_store() || !check_return_exit() ||
-      !check_disabled_loop()) {
+      !check_disabled_loop() || !check_linked_branch_cycle_boundary()) {
     std::cerr << "Incorrect loop, call, return or fault behavior\n";
     return EXIT_FAILURE;
   }
