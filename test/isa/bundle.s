@@ -13,3 +13,4 @@
   R1 = DEPOSIT (R1, R4) || R4 = [P0] || NOP;
   R0 = R4.L * R1.L (IS) || R4 = [P0] || NOP;
   R0 = R1 +|+ R2, R1 = R1 -|- R2 || R2 = [P1] || NOP;
+  R0 = ALIGN16(R1,R2) || R2 = [P0] || NOP;

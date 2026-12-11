@@ -474,6 +474,19 @@ Instruction decode_bit_field(std::uint16_t suffix) noexcept {
                                            .sign_extend = (suffix & sign_extend_bit) != 0}};
 }
 
+std::expected<Instruction, DecodeError> decode_byte_align(std::uint16_t suffix) noexcept {
+  const auto mode = static_cast<unsigned>(suffix) >> 14U;
+  constexpr auto reserved_zero_bits = 0x3000U;
+  if (mode == 3 || (suffix & reserved_zero_bits) != 0) {
+    return std::unexpected(DecodeError::invalid_encoding);
+  }
+  return Instruction{.size_bytes = word_bytes,
+                     .operation = ByteAlign{.destination = data_register(suffix >> 9U),
+                                            .high_source = data_register(suffix),
+                                            .low_source = data_register(suffix >> 3U),
+                                            .shift = (mode + 1U) * 8U}};
+}
+
 std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::byte> bytes,
                                                           std::uint16_t prefix) noexcept {
   constexpr auto arithmetic_mask = 0xffc0U;
@@ -488,6 +501,7 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
   constexpr auto data_signbits = 0xc605U;
   constexpr auto accumulator_signbits_ones = 0xc606U;
   constexpr auto bit_field = 0xc60aU;
+  constexpr auto byte_align = 0xc60dU;
   constexpr auto multiply_family_mask = 0xfe00U;
   constexpr auto mac_family = 0xc000U;
   constexpr auto multiply_family = 0xc200U;
@@ -507,7 +521,7 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
       shift_form != immediate_half_shift && shift_form != immediate_packed_shift &&
       shift_form != immediate_accumulator_shift && prefix != data_signbits &&
       prefix != accumulator_signbits_ones && shift_form != register_word_shift &&
-      prefix != pack_halves && prefix != bit_field) {
+      prefix != pack_halves && prefix != bit_field && shift_form != byte_align) {
     return std::unexpected(DecodeError::unsupported);
   }
   if (bytes.size() < word_bytes) { return std::unexpected(DecodeError::truncated); }
@@ -532,6 +546,7 @@ std::expected<Instruction, DecodeError> decode_dsp_scalar(std::span<const std::b
   if (shift_form == immediate_accumulator_shift) { return decode_accumulator_shift(suffix); }
   if (prefix == pack_halves) { return decode_pack_halves(suffix); }
   if (prefix == bit_field) { return decode_bit_field(suffix); }
+  if (shift_form == byte_align) { return decode_byte_align(suffix); }
   return decode_bit_count(suffix, prefix == accumulator_signbits_ones);
 }
 
