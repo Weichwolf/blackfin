@@ -115,8 +115,11 @@ void MemoryBus::set_memory(Memory memory) noexcept {
     first_mapped_ = std::min(first_mapped_, region.first);
     end_mapped_ = std::max(end_mapped_, end);
     if (region.first >= first_core_mmr) { continue; }
+    const auto length = static_cast<std::uint32_t>(std::min(end, first_core_mmr) - region.first);
     const RamWindow window{
-        .bytes = region.bytes.data(), .first = region.first, .last = std::min(end, first_core_mmr)};
+        .bytes = region.bytes.data(),
+        .first = region.first,
+        .end_offsets = {length, length >= 2 ? length - 1 : 0, length >= 4 ? length - 3 : 0}};
     if (region.readable && read_index < read_windows_.size()) {
       read_windows_[read_index++] = window;
     }

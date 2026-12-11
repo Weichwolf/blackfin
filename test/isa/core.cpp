@@ -214,12 +214,18 @@ bool check_memory_fault_and_rebind() {
   reg(registers, Register::p1) = io_address;
   core.set_registers(registers);
   core.install(*image, 0);
-  const auto fault = core.run(1);
-  if (fault.execution != ExecutionState::fault ||
-      fault.fault != blackfin::Fault{.reason = blackfin::FaultReason::memory, .address = entry} ||
-      fault.progress.instructions != 0 || peripheral.reads != 0) {
-    return false;
-  }
+  const auto read_faults = [&] {
+    const auto fault = core.run(1);
+    return fault.execution == ExecutionState::fault &&
+           fault.fault ==
+               blackfin::Fault{.reason = blackfin::FaultReason::memory, .address = entry} &&
+           fault.progress.instructions == 0 && peripheral.reads == 0;
+  };
+  if (!read_faults()) { return false; }
+  const std::array short_window{blackfin::Ram{.first = io_address, .bytes = tail}};
+  core.set_memory(blackfin::Memory::fixed_mapped(short_window));
+  core.set_registers(registers);
+  if (!read_faults()) { return false; }
   core.set_memory(blackfin::Memory::external());
   core.set_registers(registers);
   return core.run(1).execution == ExecutionState::yielded && peripheral.reads == 1;
