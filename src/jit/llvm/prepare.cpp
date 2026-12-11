@@ -1915,7 +1915,11 @@ llvm::Value *Lowering::branch_target(std::uint32_t address, const Branch &operat
   if (const auto *displacement = std::get_if<std::int32_t>(&operation.target)) {
     return builder_.getInt32(address + static_cast<std::uint32_t>(*displacement));
   }
-  return read(std::get<Register>(operation.target));
+  auto *const value = read(std::get<Register>(operation.target));
+  if (operation.register_relative_to_pc) {
+    return builder_.CreateAdd(builder_.getInt32(address), value);
+  }
+  return value;
 }
 
 void Lowering::write_register_move(Register destination, llvm::Value *value) {

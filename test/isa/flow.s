@@ -34,3 +34,23 @@ flow_fixture:
   R4 = 4;
   R5 = 5;
   IDLE;
+
+.section .text.pc_relative, "ax"
+.global pc_relative_entry
+pc_relative_entry:
+  P0 = 8 (X);
+  CALL (PC + P0);
+  P1 = 10 (X);
+  JUMP (PC + P1);
+return_path:
+  JUMP.S finish_relative;
+subroutine_relative:
+  R0 += 1;
+  RTS;
+  R0 = -1 (X);
+target_relative:
+  P2 = -10 (X);
+  JUMP (PC + P2);
+  R0 = -2 (X);
+finish_relative:
+  NOP;

@@ -2,7 +2,7 @@
 
 | Family | Supported forms |
 | --- | --- |
-| Program control | `NOP`, `CSYNC`, `SSYNC`, `IDLE`, `RTS`, `RTI`, `CLI`, `STI`, `RAISE` for events 6–15, short and long PC-relative jumps, long calls, and direct pointer-indirect calls and jumps. |
+| Program control | `NOP`, `CSYNC`, `SSYNC`, `IDLE`, `RTS`, `RTI`, `CLI`, `STI`, `RAISE` for events 6–15, short and long PC-relative jumps, long calls, and indirect calls and jumps through absolute or PC-relative pointer-register targets. |
 | Conditional control | Scalar data and pointer comparisons against a register or immediate, and branches on `CC` or `!CC` with prediction-dependent nominal cycle costs. |
 | Hardware loops | Both loop units and all three `LSETUP` count forms. A call at a shared loop bottom takes its return address from the active loop unit. |
 | Short immediate loads | Sign-extended 7-bit assignments to data and pointer registers, including SP and FP. |
@@ -21,6 +21,11 @@
 The decoder consumes one supported instruction from the start of a byte span.
 The C++ tests exercise the supported forms with independently assembled
 fixtures. [Encodings](../test/isa/encodings.s) · [Startup](../test/isa/startup.s) · [Control flow](../test/isa/flow.s) · [Core events](../test/isa/events.s) · [Scalar memory](../test/isa/memory.s) · [Parallel issue](../test/isa/bundle.s)
+
+An indirect PC-relative transfer adds the full pointer-register value to
+the address of the transfer instruction. A call saves the normal next
+address, including hardware loop sequencing, in `RETS`.
+[Blackfin programming reference, program sequencer](https://www.analog.com/media/en/dsp-documentation/processor-manuals/Blackfin_pgr_rev2.2.pdf#page=147)
 
 The byte-align fixtures cover all three offsets, either source as the
 destination, and a parallel load that replaces a source register after the
