@@ -42,6 +42,7 @@ public:
   [[nodiscard]] Stop run(State &state, const Bus &bus = {}) const noexcept;
 
 private:
+  [[nodiscard]] bool accepts_entry(std::uint32_t address) const noexcept;
   [[nodiscard]] static std::expected<PreparedBlock, PreparationError>
   link(std::uint32_t address,
        std::vector<std::uint64_t> instruction_starts,

@@ -2236,13 +2236,17 @@ std::uint64_t PreparedBlock::native_size() const noexcept {
   return implementation_->native_size;
 }
 
+bool PreparedBlock::accepts_entry(std::uint32_t address) const noexcept {
+  return implementation_->is_instruction_start(address);
+}
+
 Stop PreparedBlock::run_from(State &state,
                              const Bus &bus,
                              std::uint64_t &remaining,
                              const std::uint8_t &yield,
                              std::uint64_t cycle_budget) const noexcept {
   const auto address = state.registers.pc;
-  if (!implementation_->is_instruction_start(address)) { return Stop::wrong_entry; }
+  if (!accepts_entry(address)) { return Stop::wrong_entry; }
   if (interrupt_service_due(state)) {
     const auto pending = service_interrupts(state);
     if (pending != Stop::completed || state.registers.pc != address) { return pending; }

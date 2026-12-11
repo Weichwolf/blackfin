@@ -207,6 +207,18 @@ private:
   friend class Core;
 };
 
+struct NativeTarget {
+  const NativeImage *image{};
+  std::uint32_t variant{};
+};
+
+struct NativeLookup {
+  void *owner{};
+  // The returned image must be prepared for this address and remain alive
+  // until the core has retained it. Return an empty target to stop on transfer.
+  NativeTarget (*find)(void *owner, std::uint32_t address) noexcept {};
+};
+
 class Snapshot {
 public:
   Snapshot() = default;
@@ -252,13 +264,19 @@ public:
   [[nodiscard]] RunResult
   run_until(std::uint64_t cycle,
             std::uint64_t instruction_budget = std::numeric_limits<std::uint64_t>::max());
+  // Resolve transfers within the same budget and deadline. The lookup must
+  // validate the instruction bytes and must not run or mutate the core.
+  [[nodiscard]] RunResult
+  run_until(std::uint64_t cycle, std::uint64_t instruction_budget, NativeLookup lookup);
   void request_yield() noexcept;
   void resume_from_stop() noexcept;
   void latch_interrupt(std::uint8_t source) noexcept;
 
 private:
   [[nodiscard]] RunResult run_with_limit(std::uint64_t instruction_budget,
-                                         std::optional<std::uint64_t> cycle);
+                                         std::optional<std::uint64_t> cycle,
+                                         NativeLookup lookup = {});
+  [[nodiscard]] bool select_target(NativeTarget target, std::uint32_t address);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

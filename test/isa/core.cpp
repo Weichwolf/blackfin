@@ -348,6 +348,76 @@ bool check_guarded_read_prefix() {
          observer.reads == 1;
 }
 
+bool check_native_transfer_lookup() {
+  constexpr auto destination = entry + 0x10U;
+  // R0 = 1; JUMP.S destination
+  constexpr auto source = std::to_array<std::uint8_t>({0x08, 0x60, 0x07, 0x20});
+  // R0 += 1; R0 += 1
+  constexpr auto continuation = std::to_array<std::uint8_t>({0x08, 0x64, 0x08, 0x64});
+  const std::array source_span{
+      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(source))}};
+  const std::array destination_span{
+      blackfin::CodeSpan{.address = destination, .bytes = std::as_bytes(std::span(continuation))}};
+  const std::array hidden_entry{blackfin::CodeSpan{
+      .address = destination - 2, .bytes = std::as_bytes(std::span(external_event)).first<4>()}};
+  const std::array sources{blackfin::CodeVariant{.id = 0, .spans = source_span}};
+  const std::array destinations{blackfin::CodeVariant{.id = 4, .spans = destination_span},
+                                blackfin::CodeVariant{.id = 7, .spans = hidden_entry}};
+  const auto first_image =
+      blackfin::Core::compile({.identity = "lookup-source", .variants = sources});
+  const auto second_image =
+      blackfin::Core::compile({.identity = "lookup-target", .variants = destinations});
+  if (!first_image || !second_image) { return false; }
+
+  struct Resolver {
+    blackfin::NativeTarget target;
+    std::uint32_t address{};
+    unsigned calls{};
+  } resolver{.target = {.image = &*second_image, .variant = 4}};
+
+  const blackfin::NativeLookup lookup{.owner = &resolver,
+                                      .find = [](void *owner, std::uint32_t address) noexcept {
+                                        auto &r = *static_cast<Resolver *>(owner);
+                                        r.address = address;
+                                        ++r.calls;
+                                        return r.target;
+                                      }};
+  blackfin::Core core;
+  const auto begin = [&] {
+    resolver.address = 0;
+    resolver.calls = 0;
+    core.reset(entry);
+    core.install(*first_image, 0);
+  };
+  begin();
+  const auto continued = core.run_until(7, 16, lookup);
+  auto registers = core.registers();
+  if (continued.execution != ExecutionState::yielded ||
+      continued.progress != blackfin::Progress{.instructions = 3, .cycles = 7} ||
+      resolver.calls != 1 || resolver.address != destination || registers.pc != destination + 2 ||
+      reg(registers, Register::r0) != 2) {
+    return false;
+  }
+  begin();
+  const auto at_deadline = core.run_until(6, 16, lookup);
+  if (at_deadline.execution != ExecutionState::yielded || resolver.calls != 0 ||
+      at_deadline.progress != blackfin::Progress{.instructions = 2, .cycles = 6} ||
+      core.registers().pc != destination) {
+    return false;
+  }
+  for (const auto variant : {7U, 9U}) {
+    begin();
+    resolver.target.variant = variant;
+    const auto transfer = core.run_until(20, 16, lookup);
+    if (transfer.execution != ExecutionState::transfer || resolver.calls != 1 ||
+        transfer.progress != blackfin::Progress{.instructions = 2, .cycles = 6} ||
+        core.registers().pc != destination) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool check_fixed_write_notification() {
   const std::array spans{
       blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(first)).subspan(2)}};
@@ -560,9 +630,9 @@ bool check_interrupt_latched_by_read() {
 int main() try {
   if (!run_images_after_compile_threads_exit() || !run_image() || !reject_invalid_memory() ||
       !check_memory_fault_and_rebind() || !check_fixed_reads_and_mapped_relocation() ||
-      !check_guarded_read_prefix() || !check_fixed_write_notification() ||
-      !check_mixed_width_entries() || !check_external_interrupt_before_resuming() ||
-      !check_interrupt_latched_by_read()) {
+      !check_guarded_read_prefix() || !check_native_transfer_lookup() ||
+      !check_fixed_write_notification() || !check_mixed_width_entries() ||
+      !check_external_interrupt_before_resuming() || !check_interrupt_latched_by_read()) {
     std::cerr << "Blackfin public Core or Memory contract failed\n";
     return EXIT_FAILURE;
   }
