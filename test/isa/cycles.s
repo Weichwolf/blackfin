@@ -30,3 +30,11 @@
   R0 *= R1;
 .Ldone:
   R2 = CYCLES;
+
+.section .text.guarded_call,"ax",@progbits
+  CC = R0 == 0;
+  IF CC JUMP .Ljoin;
+  CALL (P0);
+.Ljoin:
+  R1 += 3;
+  JUMP (P1);

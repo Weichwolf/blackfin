@@ -169,7 +169,7 @@ enum class CodeSelection : std::uint8_t { complete_spans, basic_blocks, extended
 struct CompileOptions {
   CodeSelection selection{CodeSelection::complete_spans};
   // The block modes stop before unsupported instructions. Extended blocks
-  // include conditional fallthrough and the terminating transfer.
+  // include conditional fallthrough and joins immediately after a transfer.
   std::size_t block_instruction_limit{64};
   std::optional<std::uint32_t> stop_before;
 };
