@@ -84,15 +84,7 @@ std::span<const Ram> Memory::regions() const noexcept {
 }
 
 MemoryBus::MemoryBus(Memory memory, const Io *io) noexcept : memory_(memory), io_(io) {
-  native_writes_.owner = this;
-  if (io_ != nullptr) {
-    native_writes_.notify = [](void *owner, std::uint32_t address, MemoryWidth width) noexcept {
-      const auto *handler = static_cast<MemoryBus *>(owner)->io_;
-      if (handler->on_mapped_write != nullptr) {
-        handler->on_mapped_write(handler->owner, address, width);
-      }
-    };
-  }
+  native_writes_.io = io_;
   set_memory(memory);
 }
 

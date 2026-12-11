@@ -70,15 +70,6 @@ constexpr auto condition_flag = 1U << 5U;
 constexpr auto cycle_counter_enable = 1U << 1U;
 constexpr std::size_t maximum_guarded_run = 8;
 constexpr auto entry_symbol = "blackfin_block";
-using Dispatch = decltype(&Runtime::dispatch);
-using NativeEntry = std::uint32_t (*)(State *,
-                                      Runtime *,
-                                      Dispatch,
-                                      std::uint64_t *,
-                                      const std::uint8_t *,
-                                      std::uint64_t,
-                                      const NativeReads *,
-                                      const NativeWrites *);
 
 bool requires_supervisor(Register reg) noexcept {
   return reg >= Register::usp && reg <= Register::reti;
@@ -1421,10 +1412,17 @@ void Lowering::store_memory(llvm::Value *address, MemoryWidth width, llvm::Value
   builder_.SetInsertPoint(direct);
   builder_.CreateAlignedStore(written, position, llvm::Align(1));
   auto *const pointer = builder_.getPtrTy();
-  auto *const callback = builder_.CreateLoad(pointer, member(offsetof(NativeWrites, notify)));
+  auto *const io = builder_.CreateLoad(pointer, member(offsetof(NativeWrites, io)));
+  auto *const check_callback = llvm::BasicBlock::Create(context, "ram.check.notify", function_);
+  builder_.CreateCondBr(builder_.CreateIsNotNull(io), check_callback, done);
+  builder_.SetInsertPoint(check_callback);
+  const auto binding = [this, io](std::size_t offset) {
+    return builder_.CreateInBoundsGEP(builder_.getInt8Ty(), io, builder_.getInt64(offset));
+  };
+  auto *const callback = builder_.CreateLoad(pointer, binding(offsetof(Io, on_mapped_write)));
   builder_.CreateCondBr(builder_.CreateIsNotNull(callback), notify, done);
   builder_.SetInsertPoint(notify);
-  auto *const owner = builder_.CreateLoad(pointer, member(offsetof(NativeWrites, owner)));
+  auto *const owner = builder_.CreateLoad(pointer, binding(offsetof(Io, owner)));
   auto *const byte = builder_.getInt8Ty();
   auto *const signature =
       llvm::FunctionType::get(builder_.getVoidTy(), {pointer, word, byte}, false);
@@ -2183,7 +2181,6 @@ std::expected<DecodedBlock, PreparationError> decode_block(std::uint32_t address
 
 struct PreparedBlock::Implementation {
   std::unique_ptr<llvm::orc::LLJIT> loader;
-  NativeEntry entry;
   std::uint32_t first;
   std::vector<std::uint64_t> instruction_starts;
   std::uint64_t native_size;
@@ -2197,8 +2194,9 @@ struct PreparedBlock::Implementation {
   }
 };
 
-PreparedBlock::PreparedBlock(std::unique_ptr<Implementation> implementation) noexcept
-    : implementation_(std::move(implementation)) {}
+PreparedBlock::PreparedBlock(std::unique_ptr<Implementation> implementation,
+                             NativeEntry entry) noexcept
+    : implementation_(std::move(implementation)), entry_(entry) {}
 
 PreparedBlock::PreparedBlock(PreparedBlock &&) noexcept = default;
 PreparedBlock &PreparedBlock::operator=(PreparedBlock &&) noexcept = default;
@@ -2282,11 +2280,11 @@ PreparedBlock::link(std::uint32_t address,
   auto entry = (*loader)->lookup(entry_symbol);
   if (!entry) { return preparation_error(address, llvm::toString(entry.takeError())); }
   return PreparedBlock(std::make_unique<Implementation>(
-      Implementation{.loader = std::move(*loader),
-                     .entry = entry->toPtr<NativeEntry>(),
-                     .first = address,
-                     .instruction_starts = std::move(instruction_starts),
-                     .native_size = native_size}));
+                           Implementation{.loader = std::move(*loader),
+                                          .first = address,
+                                          .instruction_starts = std::move(instruction_starts),
+                                          .native_size = native_size}),
+                       entry->toPtr<NativeEntry>());
 }
 
 Stop PreparedBlock::run(State &state, const Bus &bus) const noexcept {
@@ -2294,7 +2292,8 @@ Stop PreparedBlock::run(State &state, const Bus &bus) const noexcept {
     return Stop::wrong_entry;
   }
   auto remaining = std::numeric_limits<std::uint64_t>::max();
-  return run_entered(state, bus, remaining, 0, std::numeric_limits<std::uint64_t>::max());
+  NativeExecution execution(state, bus);
+  return run_entered(execution, remaining, 0, std::numeric_limits<std::uint64_t>::max());
 }
 
 std::uint64_t PreparedBlock::native_size() const noexcept {
@@ -2303,35 +2302,6 @@ std::uint64_t PreparedBlock::native_size() const noexcept {
 
 bool PreparedBlock::accepts_entry(std::uint32_t address) const noexcept {
   return implementation_->is_instruction_start(address);
-}
-
-Stop PreparedBlock::run_entered(State &state,
-                                const Bus &bus,
-                                std::uint64_t &remaining,
-                                const std::uint8_t &yield,
-                                std::uint64_t cycle_budget) const noexcept {
-  const auto address = state.registers.pc;
-  if (interrupt_service_due(state)) {
-    const auto pending = service_interrupts(state);
-    if (pending != Stop::completed || state.registers.pc != address) { return pending; }
-  }
-  Runtime runtime{.state = state, .bus = bus};
-  static constexpr NativeReads empty_reads{};
-  const auto *reads = bus.native_reads == nullptr ? &empty_reads : bus.native_reads;
-  static constexpr NativeWrites empty_writes{};
-  const auto *writes = bus.native_writes == nullptr ? &empty_writes : bus.native_writes;
-  const auto stop = static_cast<Stop>(implementation_->entry(
-      &state, &runtime, &Runtime::dispatch, &remaining, &yield, cycle_budget, reads, writes));
-  if (stop == Stop::idle && state.progress.cycles >= state.timer.deadline) {
-    const auto continuation = state.registers.pc;
-    const auto active = state.events.active;
-    const auto result = service_interrupts(state);
-    if (result != Stop::completed || state.events.active != active ||
-        state.registers.pc != continuation) {
-      return result;
-    }
-  }
-  return stop;
 }
 
 }

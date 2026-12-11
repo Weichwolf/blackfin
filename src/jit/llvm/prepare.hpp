@@ -18,6 +18,31 @@ class MemoryBuffer;
 
 namespace blackfin {
 
+using Dispatch = decltype(&Runtime::dispatch);
+using NativeEntry = std::uint32_t (*)(State *,
+                                      Runtime *,
+                                      Dispatch,
+                                      std::uint64_t *,
+                                      const std::uint8_t *,
+                                      std::uint64_t,
+                                      const NativeReads *,
+                                      const NativeWrites *);
+
+struct NativeExecution {
+  NativeExecution(State &state, const Bus &bus) noexcept
+      : runtime{.state = state, .bus = bus},
+        reads(bus.native_reads == nullptr ? &empty_reads : bus.native_reads),
+        writes(bus.native_writes == nullptr ? &empty_writes : bus.native_writes) {}
+
+  Runtime runtime;
+  const NativeReads *reads;
+  const NativeWrites *writes;
+
+private:
+  static constexpr NativeReads empty_reads{};
+  static constexpr NativeWrites empty_writes{};
+};
+
 class PreparedBlock {
 public:
   PreparedBlock(PreparedBlock &&) noexcept;
@@ -47,17 +72,43 @@ private:
   link(std::uint32_t address,
        std::vector<std::uint64_t> instruction_starts,
        std::unique_ptr<llvm::MemoryBuffer> object);
+
   // The core has already checked that PC names a decoded instruction start.
-  [[nodiscard]] Stop run_entered(State &state,
-                                 const Bus &bus,
+  [[nodiscard]] Stop run_entered(NativeExecution &execution,
                                  std::uint64_t &remaining,
                                  const std::uint8_t &yield,
-                                 std::uint64_t cycle_budget) const noexcept;
+                                 std::uint64_t cycle_budget) const noexcept {
+    auto &state = execution.runtime.state;
+    const auto address = state.registers.pc;
+    if (interrupt_service_due(state)) {
+      const auto pending = service_interrupts(state);
+      if (pending != Stop::completed || state.registers.pc != address) { return pending; }
+    }
+    const auto stop = static_cast<Stop>(entry_(&state,
+                                               &execution.runtime,
+                                               &Runtime::dispatch,
+                                               &remaining,
+                                               &yield,
+                                               cycle_budget,
+                                               execution.reads,
+                                               execution.writes));
+    if (stop == Stop::idle && state.progress.cycles >= state.timer.deadline) {
+      const auto continuation = state.registers.pc;
+      const auto active = state.events.active;
+      const auto result = service_interrupts(state);
+      if (result != Stop::completed || state.events.active != active ||
+          state.registers.pc != continuation) {
+        return result;
+      }
+    }
+    return stop;
+  }
   friend class Core;
 
   struct Implementation;
-  explicit PreparedBlock(std::unique_ptr<Implementation> implementation) noexcept;
+  PreparedBlock(std::unique_ptr<Implementation> implementation, NativeEntry entry) noexcept;
   std::unique_ptr<Implementation> implementation_;
+  NativeEntry entry_;
 };
 
 }

@@ -34,8 +34,7 @@ struct NativeReads {
 
 struct NativeWrites {
   RamWindows windows{};
-  void *owner{};
-  void (*notify)(void *, std::uint32_t, MemoryWidth) noexcept {};
+  const Io *io{};
 };
 
 struct Bus {

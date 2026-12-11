@@ -470,17 +470,17 @@ bool check_fixed_write_notification() {
     unsigned writes{};
   } observer;
 
-  const blackfin::Io io{
-      .owner = &observer,
-      .on_mapped_write =
-          [](void *owner, std::uint32_t address, blackfin::MemoryWidth width) noexcept {
-            auto &state = *static_cast<Observer *>(owner);
-            std::ranges::copy(std::span(state.backing).subspan(1, 4), state.stored.begin());
-            state.address = address;
-            state.width = width;
-            ++state.writes;
-            state.core->request_yield();
-          }};
+  blackfin::Io io{.owner = &observer,
+                  .on_mapped_write = [](void *owner,
+                                        std::uint32_t address,
+                                        blackfin::MemoryWidth width) noexcept {
+                    auto &state = *static_cast<Observer *>(owner);
+                    std::ranges::copy(std::span(state.backing).subspan(1, 4), state.stored.begin());
+                    state.address = address;
+                    state.width = width;
+                    ++state.writes;
+                    state.core->request_yield();
+                  }};
   constexpr auto first_window = ram_address;
   constexpr auto second_window = ram_address + 0x40;
   constexpr auto last_window = ram_address + 0x80;
@@ -511,10 +511,20 @@ bool check_fixed_write_notification() {
   restricted.back().writable = false;
   core.set_memory(blackfin::Memory::fixed_mapped(restricted));
   const auto fault = core.run(2);
-  return fault.execution == ExecutionState::fault && fault.progress.instructions == 0 &&
-         fault.fault ==
-             blackfin::Fault{.reason = blackfin::FaultReason::memory, .address = entry + 2} &&
-         observer.writes == 1 && backing[4] == std::byte{0};
+  if (fault.execution != ExecutionState::fault || fault.progress.instructions != 0 ||
+      fault.fault !=
+          blackfin::Fault{.reason = blackfin::FaultReason::memory, .address = entry + 2} ||
+      observer.writes != 1 || backing[4] != std::byte{0}) {
+    return false;
+  }
+
+  io.on_mapped_write = nullptr;
+  core.set_memory(blackfin::Memory::fixed_mapped(regions));
+  core.set_registers(registers);
+  const auto unobserved = core.run(2);
+  return unobserved.execution == ExecutionState::transfer &&
+         unobserved.progress.instructions == 1 && core.registers().pc == entry + 4 &&
+         observer.writes == 1 && std::ranges::equal(backing.subspan(4), expected);
 }
 
 bool check_mixed_width_entries() {
