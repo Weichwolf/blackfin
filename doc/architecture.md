@@ -31,6 +31,15 @@ intervening transfers. The instruction count and optional stop address bound
 the scan. Consumers must keep the prepared instruction bytes valid while the
 core runs them.
 
+Set `CompileOptions::retain_artifact` to capture the relocatable host objects
+from compilation. `NativeImage::artifact()` borrows the encoded artifact from
+the image. A consumer can copy those bytes to storage and pass them to
+`Core::load` with the same code image and code-selection options. Loading checks
+the compiler source digest, LLVM version, CPU features, target layout, guest bytes
+and artifact digest. It rebuilds the decoded entry index and links the stored
+objects without emitting LLVM IR or machine code again. Load artifacts emitted
+by `Core::compile` from storage the consumer controls.
+
 `Core::run` executes up to the requested instruction count and dispatches among
 the installed spans. `Core::run_until` also accepts an absolute nominal cycle
 deadline. It yields after the entire instruction that reaches or crosses that

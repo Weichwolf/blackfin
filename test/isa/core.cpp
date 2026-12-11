@@ -9,8 +9,10 @@
 #include <exception>
 #include <future>
 #include <iostream>
+#include <optional>
 #include <span>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 
@@ -74,8 +76,33 @@ bool run_image() {
       blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(infinite))}};
   const std::array variants{blackfin::CodeVariant{.id = 4, .spans = spans},
                             blackfin::CodeVariant{.id = 9, .spans = loop}};
-  auto image = blackfin::Core::compile({.identity = "test-image", .variants = variants});
-  if (!image || image->report().identity != "test-image" || image->report().native_bytes == 0) {
+  const blackfin::CodeImage input{.identity = "test-image", .variants = variants};
+  const auto original =
+      blackfin::Core::compile(input, {.stop_before = std::nullopt, .retain_artifact = true});
+  if (!original || original->artifact().empty() || original->report().native_bytes == 0) {
+    return false;
+  }
+  const auto code = original->artifact();
+  auto corrupted = std::vector<std::byte>(code.begin(), code.end());
+  corrupted[corrupted.size() / 2] ^= std::byte{1};
+  auto altered = first;
+  altered.front() ^= 1U;
+  auto changed_spans = spans;
+  changed_spans.front().bytes = std::as_bytes(std::span(altered));
+  auto changed_variants = variants;
+  changed_variants.front().spans = changed_spans;
+  auto changed_input = input;
+  changed_input.variants = changed_variants;
+  if (blackfin::Core::load(input, {}, corrupted) ||
+      blackfin::Core::load(input, {}, code.first(code.size() - 1)) ||
+      blackfin::Core::load(input, {.stop_before = entry + 2}, code) ||
+      blackfin::Core::load(changed_input, {}, code)) {
+    return false;
+  }
+  const auto image = blackfin::Core::load(input, {}, code);
+  if (!image || image->report().identity != input.identity ||
+      image->report().native_bytes != original->report().native_bytes ||
+      !std::ranges::equal(image->artifact(), code)) {
     return false;
   }
   constexpr auto second_address = entry + first.size();

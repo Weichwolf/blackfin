@@ -13,11 +13,14 @@
 #include <cstdint>
 #include <expected>
 #include <limits>
+#include <llvm/ADT/StringRef.h>
+#include <llvm/Config/llvm-config.h>
 #include <llvm/ExecutionEngine/Orc/CompileUtils.h>
 #include <llvm/ExecutionEngine/Orc/IRCompileLayer.h>
 #include <llvm/ExecutionEngine/Orc/JITTargetMachineBuilder.h>
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
 #include <llvm/IR/BasicBlock.h>
+#include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
@@ -27,6 +30,7 @@
 #include <llvm/IR/Value.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/Error.h>
+#include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Target/TargetMachine.h>
@@ -1843,6 +1847,7 @@ const char *decode_error(DecodeError error) noexcept {
 struct HostCodeGenerator {
   llvm::orc::JITTargetMachineBuilder target;
   std::unique_ptr<llvm::TargetMachine> machine;
+  llvm::DataLayout layout;
 };
 
 std::expected<HostCodeGenerator, std::string> make_host_code_generator() {
@@ -1853,7 +1858,42 @@ std::expected<HostCodeGenerator, std::string> make_host_code_generator() {
   if (!target) { return std::unexpected(llvm::toString(target.takeError())); }
   auto machine = target->createTargetMachine();
   if (!machine) { return std::unexpected(llvm::toString(machine.takeError())); }
-  return HostCodeGenerator{.target = std::move(*target), .machine = std::move(*machine)};
+  const auto layout = (*machine)->createDataLayout();
+  return HostCodeGenerator{
+      .target = std::move(*target), .machine = std::move(*machine), .layout = layout};
+}
+
+const std::expected<HostCodeGenerator, std::string> &host_code_generator() {
+  thread_local const auto host = make_host_code_generator();
+  return host;
+}
+
+struct DecodedBlock {
+  std::vector<std::uint64_t> starts;
+  std::vector<Instruction> instructions;
+};
+
+std::expected<DecodedBlock, PreparationError> decode_block(std::uint32_t address,
+                                                           std::span<const std::byte> bytes) {
+  if (bytes.empty() || (address & 1U) != 0 ||
+      bytes.size() > std::numeric_limits<std::uint32_t>::max() - address) {
+    return preparation_error(address, "empty, unaligned or overflowing code range");
+  }
+  const auto halfwords = bytes.size() / halfword_bytes;
+  DecodedBlock block{
+      .starts = std::vector<std::uint64_t>((halfwords + starts_per_word - 1) / starts_per_word),
+      .instructions = {}};
+  auto pc = address;
+  while (!bytes.empty()) {
+    const auto decoded = decode(bytes);
+    if (!decoded) { return preparation_error(pc, decode_error(decoded.error())); }
+    const auto halfword = (pc - address) / halfword_bytes;
+    block.starts[halfword / starts_per_word] |= std::uint64_t{1} << (halfword % starts_per_word);
+    block.instructions.push_back(*decoded);
+    bytes = bytes.subspan(decoded->size_bytes);
+    pc += static_cast<std::uint32_t>(decoded->size_bytes);
+  }
+  return block;
 }
 
 }
@@ -1881,34 +1921,19 @@ PreparedBlock::PreparedBlock(PreparedBlock &&) noexcept = default;
 PreparedBlock &PreparedBlock::operator=(PreparedBlock &&) noexcept = default;
 PreparedBlock::~PreparedBlock() = default;
 
-std::expected<PreparedBlock, PreparationError>
-PreparedBlock::prepare(std::uint32_t address, std::span<const std::byte> bytes) {
-  if (bytes.empty() || (address & 1U) != 0 ||
-      bytes.size() > std::numeric_limits<std::uint32_t>::max() - address) {
-    return preparation_error(address, "empty, unaligned or overflowing code range");
-  }
-  thread_local const auto host = make_host_code_generator();
+std::expected<PreparedBlock, PreparationError> PreparedBlock::prepare(
+    std::uint32_t address, std::span<const std::byte> bytes, std::vector<std::byte> *object_bytes) {
+  auto decoded = decode_block(address, bytes);
+  if (!decoded) { return std::unexpected(std::move(decoded.error())); }
+  const auto &host = host_code_generator();
   if (!host) { return preparation_error(address, host.error()); }
 
   llvm::LLVMContext context;
   llvm::Module module("blackfin", context);
   module.setTargetTriple(host->target.getTargetTriple().str());
-  module.setDataLayout(host->machine->createDataLayout());
+  module.setDataLayout(host->layout);
   Lowering lowering(module);
-  const auto halfwords = bytes.size() / halfword_bytes;
-  std::vector<std::uint64_t> starts((halfwords + starts_per_word - 1) / starts_per_word);
-  std::vector<Instruction> instructions;
-  auto pc = address;
-  while (!bytes.empty()) {
-    const auto decoded = decode(bytes);
-    if (!decoded) { return preparation_error(pc, decode_error(decoded.error())); }
-    const auto halfword = (pc - address) / halfword_bytes;
-    starts[halfword / starts_per_word] |= std::uint64_t{1} << (halfword % starts_per_word);
-    instructions.push_back(*decoded);
-    bytes = bytes.subspan(decoded->size_bytes);
-    pc += static_cast<std::uint32_t>(decoded->size_bytes);
-  }
-  lowering.instructions(address, instructions);
+  lowering.instructions(address, decoded->instructions);
   lowering.finish();
 
   std::string diagnostic;
@@ -1917,13 +1942,50 @@ PreparedBlock::prepare(std::uint32_t address, std::span<const std::byte> bytes) 
 
   auto object = llvm::orc::SimpleCompiler(*host->machine)(module);
   if (!object) { return preparation_error(address, llvm::toString(object.takeError())); }
-  const auto native_size = (*object)->getBufferSize();
+  if (object_bytes != nullptr) {
+    const auto contents =
+        std::as_bytes(std::span((*object)->getBufferStart(), (*object)->getBufferSize()));
+    object_bytes->assign(contents.begin(), contents.end());
+  }
+  return link(address, std::move(decoded->starts), std::move(*object));
+}
+
+std::expected<PreparedBlock, PreparationError>
+PreparedBlock::load(CodeSpan code, std::span<const std::byte> object) {
+  auto decoded = decode_block(code.address, code.bytes);
+  if (!decoded) { return std::unexpected(std::move(decoded.error())); }
+  const auto data = llvm::StringRef(reinterpret_cast<const char *>(object.data()), object.size());
+  return link(code.address, std::move(decoded->starts), llvm::MemoryBuffer::getMemBufferCopy(data));
+}
+
+const std::expected<std::string, std::string> &PreparedBlock::artifact_target() {
+  static thread_local const auto descriptor = [] -> std::expected<std::string, std::string> {
+    const auto &host = host_code_generator();
+    if (!host) { return std::unexpected(host.error()); }
+    const auto &target = host->target;
+    auto features = target.getFeatures().getFeatures();
+    std::ranges::sort(features);
+    auto text = std::string(LLVM_VERSION_STRING) + '\n' + target.getTargetTriple().str() + '\n' +
+                target.getCPU() + '\n' + host->layout.getStringRepresentation();
+    for (const auto &feature : features) { text += '\n' + feature; }
+    return text;
+  }();
+  return descriptor;
+}
+
+std::expected<PreparedBlock, PreparationError>
+PreparedBlock::link(std::uint32_t address,
+                    std::vector<std::uint64_t> instruction_starts,
+                    std::unique_ptr<llvm::MemoryBuffer> object) {
+  const auto &host = host_code_generator();
+  if (!host) { return preparation_error(address, host.error()); }
+  const auto native_size = object->getBufferSize();
   // The loader only receives object files. Use an IR compiler that creates a
   // target machine lazily, so the loader needs no additional target machine.
   auto loader =
       llvm::orc::LLJITBuilder()
           .setJITTargetMachineBuilder(host->target)
-          .setDataLayout(module.getDataLayout())
+          .setDataLayout(host->layout)
           .setCompileFunctionCreator(
               [](llvm::orc::JITTargetMachineBuilder target)
                   -> llvm::Expected<std::unique_ptr<llvm::orc::IRCompileLayer::IRCompiler>> {
@@ -1931,17 +1993,17 @@ PreparedBlock::prepare(std::uint32_t address, std::span<const std::byte> bytes) 
               })
           .create();
   if (!loader) { return preparation_error(address, llvm::toString(loader.takeError())); }
-  if (auto error = (*loader)->addObjectFile(std::move(*object))) {
+  if (auto error = (*loader)->addObjectFile(std::move(object))) {
     return preparation_error(address, llvm::toString(std::move(error)));
   }
   auto entry = (*loader)->lookup(entry_symbol);
   if (!entry) { return preparation_error(address, llvm::toString(entry.takeError())); }
-  return PreparedBlock(
-      std::make_unique<Implementation>(Implementation{.loader = std::move(*loader),
-                                                      .entry = entry->toPtr<NativeEntry>(),
-                                                      .first = address,
-                                                      .instruction_starts = std::move(starts),
-                                                      .native_size = native_size}));
+  return PreparedBlock(std::make_unique<Implementation>(
+      Implementation{.loader = std::move(*loader),
+                     .entry = entry->toPtr<NativeEntry>(),
+                     .first = address,
+                     .instruction_starts = std::move(instruction_starts),
+                     .native_size = native_size}));
 }
 
 Stop PreparedBlock::run(State &state, const Bus &bus) const noexcept {

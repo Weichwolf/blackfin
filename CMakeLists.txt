@@ -12,12 +12,27 @@ option(BLACKFIN_BUILD_TESTING "Build Blackfin instruction tests" ${PROJECT_IS_TO
 option(BLACKFIN_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+file(GLOB_RECURSE blackfin_compiler_inputs CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/*.hpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/include/*.hpp")
+list(APPEND blackfin_compiler_inputs "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt")
+set(blackfin_source_hashes "")
+foreach(input IN LISTS blackfin_compiler_inputs)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${input}")
+  file(SHA256 "${input}" input_hash)
+  string(APPEND blackfin_source_hashes "${input_hash}")
+endforeach()
+string(SHA256 BLACKFIN_SOURCE_ID "${blackfin_source_hashes}")
+configure_file(src/jit/llvm/identity.hpp.in generated/identity.hpp @ONLY)
+
 add_library(blackfin_core STATIC
   src/core.cpp
   src/core_timer.cpp
   src/decode.cpp
   src/memory.cpp
   src/runtime.cpp
+  src/jit/llvm/artifact.cpp
   src/jit/llvm/prepare.cpp)
 add_library(blackfin::core ALIAS blackfin_core)
 set_target_properties(blackfin_core PROPERTIES EXPORT_NAME core CXX_EXTENSIONS OFF)
@@ -25,7 +40,7 @@ target_compile_features(blackfin_core PUBLIC cxx_std_23)
 target_include_directories(blackfin_core PUBLIC
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
   "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
-target_include_directories(blackfin_core PRIVATE src)
+target_include_directories(blackfin_core PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_include_directories(blackfin_core SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
 llvm_map_components_to_libnames(blackfin_llvm Core OrcJIT native nativecodegen)
 target_link_libraries(blackfin_core PRIVATE ${blackfin_llvm})

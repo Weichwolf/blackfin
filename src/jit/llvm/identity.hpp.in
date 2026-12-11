@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+
+#include <string_view>
+
+namespace blackfin {
+
+inline constexpr std::string_view native_compiler_identity =
+    "blackfin-llvm-@LLVM_PACKAGE_VERSION@-@BLACKFIN_SOURCE_ID@";
+
+}

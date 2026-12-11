@@ -9,6 +9,12 @@
 #include <expected>
 #include <memory>
 #include <span>
+#include <string>
+#include <vector>
+
+namespace llvm {
+class MemoryBuffer;
+}
 
 namespace blackfin {
 
@@ -22,7 +28,13 @@ public:
   // A transfer outside the prepared instructions returns completed with PC set
   // to the destination. An exit at the end of the range has the same contract.
   [[nodiscard]] static std::expected<PreparedBlock, PreparationError>
-  prepare(std::uint32_t address, std::span<const std::byte> bytes);
+  prepare(std::uint32_t address,
+          std::span<const std::byte> bytes,
+          std::vector<std::byte> *object_bytes = nullptr);
+  [[nodiscard]] static std::expected<PreparedBlock, PreparationError>
+  load(CodeSpan code, std::span<const std::byte> object);
+  [[nodiscard]] static const std::expected<std::string, std::string> &artifact_target();
+  [[nodiscard]] std::uint64_t native_size() const noexcept;
 
   // On a fault, PC identifies the instruction and the caller may
   // inspect the architectural effects of the preceding instructions. On IDLE,
@@ -30,7 +42,10 @@ public:
   [[nodiscard]] Stop run(State &state, const Bus &bus = {}) const noexcept;
 
 private:
-  [[nodiscard]] std::uint64_t native_size() const noexcept;
+  [[nodiscard]] static std::expected<PreparedBlock, PreparationError>
+  link(std::uint32_t address,
+       std::vector<std::uint64_t> instruction_starts,
+       std::unique_ptr<llvm::MemoryBuffer> object);
   [[nodiscard]] Stop run_from(State &state,
                               const Bus &bus,
                               std::uint64_t &remaining,
