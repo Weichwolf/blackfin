@@ -35,6 +35,7 @@ public:
   load(CodeSpan code, std::span<const std::byte> object);
   [[nodiscard]] static const std::expected<std::string, std::string> &artifact_target();
   [[nodiscard]] std::uint64_t native_size() const noexcept;
+  [[nodiscard]] bool accepts_entry(std::uint32_t address) const noexcept;
 
   // On a fault, PC identifies the instruction and the caller may
   // inspect the architectural effects of the preceding instructions. On IDLE,
@@ -42,16 +43,16 @@ public:
   [[nodiscard]] Stop run(State &state, const Bus &bus = {}) const noexcept;
 
 private:
-  [[nodiscard]] bool accepts_entry(std::uint32_t address) const noexcept;
   [[nodiscard]] static std::expected<PreparedBlock, PreparationError>
   link(std::uint32_t address,
        std::vector<std::uint64_t> instruction_starts,
        std::unique_ptr<llvm::MemoryBuffer> object);
-  [[nodiscard]] Stop run_from(State &state,
-                              const Bus &bus,
-                              std::uint64_t &remaining,
-                              const std::uint8_t &yield,
-                              std::uint64_t cycle_budget) const noexcept;
+  // The core has already checked that PC names a decoded instruction start.
+  [[nodiscard]] Stop run_entered(State &state,
+                                 const Bus &bus,
+                                 std::uint64_t &remaining,
+                                 const std::uint8_t &yield,
+                                 std::uint64_t cycle_budget) const noexcept;
   friend class Core;
 
   struct Implementation;
