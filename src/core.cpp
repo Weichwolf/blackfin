@@ -62,6 +62,7 @@ std::expected<CodeSpan, PreparationError> select_block(CodeSpan span,
   if (options.stop_before && *options.stop_before >= span.address) {
     limit = std::min<std::size_t>(limit, *options.stop_before - span.address);
   }
+  const auto basic = options.selection == CodeSelection::basic_blocks;
   std::size_t size{};
   for (std::size_t instruction = 0; instruction < options.block_instruction_limit && size < limit;
        ++instruction) {
@@ -77,10 +78,11 @@ std::expected<CodeSpan, PreparationError> select_block(CodeSpan span,
       return std::unexpected(PreparationError{.address = span.address,
                                               .detail = "requested address splits an instruction"});
     }
-    const bool transfer = is_transfer(*decoded);
-    if (transfer && size != 0) { break; }
+    const bool boundary = is_transfer(*decoded) &&
+                          (basic || !std::holds_alternative<ConditionalBranch>(decoded->operation));
+    if (basic && boundary && size != 0) { break; }
     size += decoded->size_bytes;
-    if (transfer) { break; }
+    if (boundary) { break; }
   }
   span.bytes = span.bytes.first(size);
   return span;
@@ -135,7 +137,7 @@ std::expected<NativeVariant, PreparationError> compile_variant(const CodeVariant
   NativeVariant variant{.id = specification.id, .spans = {}};
   variant.spans.reserve(spans.size());
   for (auto span : spans) {
-    if (options.selection == CodeSelection::basic_blocks) {
+    if (options.selection != CodeSelection::complete_spans) {
       const auto selected = select_block(span, options);
       if (!selected) { return std::unexpected(selected.error()); }
       span = *selected;
