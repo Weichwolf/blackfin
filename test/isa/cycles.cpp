@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <optional>
 #include <span>
 
 namespace {
@@ -122,6 +123,48 @@ bool cycle_deadlines(const blackfin::NativeImage &image, std::uint32_t address) 
   return limited.progress == expected.progress && bounded.state() == stepped.state();
 }
 
+bool extended_timing() {
+  using blackfin::CodeSelection;
+  const std::array spans{
+      blackfin::CodeSpan{.address = timing_entry, .bytes = std::as_bytes(std::span(timing_code))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const blackfin::CodeImage fixture{.identity = "conditional-flow", .variants = variants};
+  const auto basic = blackfin::Core::compile(
+      fixture, {.selection = CodeSelection::basic_blocks, .stop_before = std::nullopt});
+  const auto extended = blackfin::Core::compile(
+      fixture, {.selection = CodeSelection::extended_blocks, .stop_before = std::nullopt});
+  constexpr auto first_branch = timing_entry + 6U;
+  constexpr auto taken_target = timing_entry + 10U;
+  constexpr auto instruction_limit = 3U;
+  const auto stopped = blackfin::Core::compile(
+      fixture, {.selection = CodeSelection::extended_blocks, .stop_before = taken_target});
+  const auto limited = blackfin::Core::compile(fixture,
+                                               {.selection = CodeSelection::extended_blocks,
+                                                .block_instruction_limit = instruction_limit,
+                                                .stop_before = std::nullopt});
+  if (!basic || !extended || !stopped || !limited || !nominal_timing(*extended) ||
+      !cycle_deadlines(*extended, timing_entry)) {
+    return false;
+  }
+
+  blackfin::Core core;
+  for (const auto *image : {&*basic, &*limited}) {
+    core.install(*image, 0);
+    core.reset(timing_entry);
+    const auto result = core.run(11);
+    if (result.execution != ExecutionState::transfer ||
+        result.progress.instructions != instruction_limit || core.registers().pc != first_branch) {
+      return false;
+    }
+  }
+  core.install(*stopped, 0);
+  core.reset(timing_entry);
+  const auto result = core.run(11);
+  return result.execution == ExecutionState::transfer &&
+         result.progress.instructions == instruction_limit + 1 &&
+         core.registers().pc == taken_target;
+}
+
 }
 
 int main() {
@@ -131,7 +174,8 @@ int main() {
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
   const auto image = blackfin::Core::compile({.identity = "cycle-counter", .variants = variants});
   if (!image || !read_counter(*image) || !nominal_timing(*image) ||
-      !cycle_deadlines(*image, entry) || !cycle_deadlines(*image, timing_entry)) {
+      !cycle_deadlines(*image, entry) || !cycle_deadlines(*image, timing_entry) ||
+      !extended_timing()) {
     std::cerr << "Blackfin cycle-counter test failed\n";
     return EXIT_FAILURE;
   }

@@ -164,12 +164,12 @@ struct CodeImage {
   std::span<const CodeVariant> variants;
 };
 
-enum class CodeSelection : std::uint8_t { complete_spans, basic_blocks };
+enum class CodeSelection : std::uint8_t { complete_spans, basic_blocks, extended_blocks };
 
 struct CompileOptions {
   CodeSelection selection{CodeSelection::complete_spans};
-  // In basic-block mode, build from each span's first address, preserving
-  // encoded control-flow and stopping before an unsupported instruction.
+  // The block modes stop before unsupported instructions. Extended blocks
+  // include conditional fallthrough and the terminating transfer.
   std::size_t block_instruction_limit{64};
   std::optional<std::uint32_t> stop_before;
 };

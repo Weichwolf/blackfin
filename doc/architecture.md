@@ -25,7 +25,9 @@ instruction spans to LLVM IR, emits relocatable host objects and links them with
 ORC. `Core::install` selects a prepared variant. Read the compilation metadata
 from `NativeImage::report()`. A core can use a shared native image with its own
 CPU state and memory. The basic-block compile option supports incremental
-instruction probing of machine images.
+instruction probing of machine images. The extended-block option follows
+conditional fallthrough and includes the terminating transfer. Consumers
+must keep the prepared instruction bytes valid while the core runs them.
 
 `Core::run` executes up to the requested instruction count and dispatches among
 the installed spans. `Core::run_until` also accepts an absolute nominal cycle
