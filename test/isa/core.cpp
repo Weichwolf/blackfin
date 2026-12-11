@@ -295,7 +295,7 @@ bool check_interrupt_latched_by_read() {
   constexpr auto read_pc = 0x1030U;
   constexpr auto handler_pc = 0x1040U;
   constexpr auto event = 10U;
-  constexpr auto startup_and_read = 11U;
+  constexpr auto startup = 10U;
   auto code = external_event;
   std::ranges::copy(std::span(second).first<2>(), code.begin() + (read_pc - entry));
   const std::array spans{
@@ -326,11 +326,16 @@ bool check_interrupt_latched_by_read() {
   core.set_registers(registers);
   core.install(*image, 0);
 
-  const auto result = core.run(startup_and_read);
+  if (core.run(startup).execution != ExecutionState::yielded || core.registers().pc != read_pc) {
+    return false;
+  }
+  const auto deadline = core.progress().cycles + 1;
+  const auto result = core.run_until(deadline);
   registers = core.registers();
   constexpr auto bit = 1U << event;
   return result.execution == ExecutionState::yielded &&
-         result.progress.instructions == startup_and_read && registers.pc == handler_pc &&
+         result.progress == blackfin::Progress{.instructions = 1, .cycles = 1} &&
+         core.progress().cycles == deadline && registers.pc == handler_pc &&
          reg(registers, Register::r1) == io_value &&
          reg(registers, Register::reti) == read_pc + 2 && (core.state().events.active & bit) != 0 &&
          core.state().events.latched == 0;
