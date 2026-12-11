@@ -4,8 +4,10 @@
 #include "memory_bus.hpp"
 #include "runtime.hpp"
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -14,7 +16,22 @@ namespace blackfin {
 namespace {
 
 constexpr auto address_space = std::uint64_t{1} << 32U;
-constexpr auto byte_bits = 8U;
+
+template <typename Word> Word little_endian(Word value) noexcept {
+  if constexpr (std::endian::native == std::endian::big) { return std::byteswap(value); }
+  return value;
+}
+
+template <typename Word> Word load(const std::byte *source) noexcept {
+  Word value{};
+  std::memcpy(&value, source, sizeof(value));
+  return little_endian(value);
+}
+
+template <typename Word> void store(std::byte *destination, Word value) noexcept {
+  value = little_endian(value);
+  std::memcpy(destination, &value, sizeof(value));
+}
 
 std::uint64_t end_of(const Ram &region) noexcept {
   return std::uint64_t{region.first} + region.bytes.size();
@@ -76,11 +93,11 @@ bool MemoryBus::read(MemoryWidth width,
   const auto offset = static_cast<std::size_t>(address - region->first);
   const auto size = static_cast<std::size_t>(width);
   if (size > region->bytes.size() - offset) { return false; }
-  value = 0;
-  unsigned shift{};
-  for (const auto byte : region->bytes.subspan(offset, size)) {
-    value |= std::to_integer<std::uint32_t>(byte) << shift;
-    shift += byte_bits;
+  const auto *const source = region->bytes.data() + offset;
+  switch (width) {
+    case MemoryWidth::byte: value = std::to_integer<std::uint8_t>(*source); break;
+    case MemoryWidth::halfword: value = load<std::uint16_t>(source); break;
+    case MemoryWidth::word: value = load<std::uint32_t>(source); break;
   }
   return true;
 }
@@ -96,9 +113,11 @@ bool MemoryBus::write(MemoryWidth width,
   const auto offset = static_cast<std::size_t>(address - region->first);
   const auto size = static_cast<std::size_t>(width);
   if (size > region->bytes.size() - offset) { return false; }
-  for (auto &byte : region->bytes.subspan(offset, size)) {
-    byte = static_cast<std::byte>(value);
-    value >>= byte_bits;
+  auto *const destination = region->bytes.data() + offset;
+  switch (width) {
+    case MemoryWidth::byte: *destination = static_cast<std::byte>(value); break;
+    case MemoryWidth::halfword: store(destination, static_cast<std::uint16_t>(value)); break;
+    case MemoryWidth::word: store(destination, value); break;
   }
   return true;
 }

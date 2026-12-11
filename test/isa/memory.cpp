@@ -3,6 +3,7 @@
 
 #include "blackfin/core.hpp"
 #include "jit/llvm/prepare.hpp"
+#include "memory_bus.hpp"
 #include "runtime.hpp"
 
 #include <array>
@@ -214,10 +215,41 @@ bool stack_frames() {
          reg(state, Register::p5) == 0x8094;
 }
 
+bool mapped_transfer_widths() {
+  constexpr auto sentinel = std::byte{0x7e};
+  alignas(std::uint32_t) std::array<std::byte, 8> storage{sentinel};
+  blackfin::MemoryBus memory(
+      blackfin::Memory::window({.first = base, .bytes = std::span(storage).subspan(1)}), nullptr);
+  const auto bus = memory.bindings();
+  constexpr auto word = 0x89abcdefU;
+  constexpr auto halfword = 0x1357U;
+  constexpr auto byte = 0x42U;
+  if (!bus.access(bus.context, BusOperation::write_word, base, word) ||
+      !bus.access(bus.context, BusOperation::write_halfword, base + 4, halfword) ||
+      !bus.access(bus.context, BusOperation::write_byte, base + 6, byte)) {
+    return false;
+  }
+  constexpr auto expected = std::to_array<std::byte>({sentinel,
+                                                      std::byte{0xef},
+                                                      std::byte{0xcd},
+                                                      std::byte{0xab},
+                                                      std::byte{0x89},
+                                                      std::byte{0x57},
+                                                      std::byte{0x13},
+                                                      std::byte{0x42}});
+  std::uint32_t value{};
+  return bus.read(bus.context, MemoryWidth::word, base, value) && value == word &&
+         bus.read(bus.context, MemoryWidth::halfword, base + 4, value) && value == halfword &&
+         bus.read(bus.context, MemoryWidth::byte, base + 6, value) && value == byte &&
+         !bus.read(bus.context, MemoryWidth::word, base + 4, value) && value == byte &&
+         !bus.access(bus.context, BusOperation::write_word, base + 4, 0) && storage == expected;
+}
+
 }
 
 int main() try {
-  if (!scalar_transfers() || !load_faults() || !pointer_modified_transfers() || !stack_frames()) {
+  if (!scalar_transfers() || !load_faults() || !pointer_modified_transfers() || !stack_frames() ||
+      !mapped_transfer_widths()) {
     std::cerr << "Incorrect memory transfer, scalar branch or stack-frame behavior\n";
     return EXIT_FAILURE;
   }
