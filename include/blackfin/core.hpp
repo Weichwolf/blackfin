@@ -172,6 +172,8 @@ struct CompileOptions {
   // include conditional fallthrough and forward targets across intervening transfers.
   std::size_t block_instruction_limit{64};
   std::optional<std::uint32_t> stop_before;
+  // Retain the encoded artifact alongside the linked native code.
+  bool retain_artifact{};
 };
 
 struct PreparationError {
@@ -193,6 +195,9 @@ class NativeImage {
 public:
   NativeImage() = default;
   [[nodiscard]] PreparationReport report() const;
+  // A default image or compilation without retain_artifact has an empty view.
+  // The view stays valid for the lifetime of the shared image.
+  [[nodiscard]] std::span<const std::byte> artifact() const noexcept;
   // Returns zero when no prepared span starts at this location.
   [[nodiscard]] std::size_t prepared_span_size(CodeLocation location) const noexcept;
 
@@ -227,6 +232,8 @@ public:
   [[nodiscard]] static std::string_view compiler_identity() noexcept;
   [[nodiscard]] static std::expected<NativeImage, PreparationError>
   compile(const CodeImage &image, const CompileOptions &options = {});
+  [[nodiscard]] static std::expected<NativeImage, PreparationError>
+  load(const CodeImage &image, const CompileOptions &options, std::span<const std::byte> artifact);
   void install(const NativeImage &image, std::uint32_t variant);
 
   [[nodiscard]] const State &state() const noexcept;

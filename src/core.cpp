@@ -3,6 +3,8 @@
 
 #include "blackfin/memory.hpp"
 #include "decode.hpp"
+#include "identity.hpp"
+#include "jit/llvm/artifact.hpp"
 #include "jit/llvm/prepare.hpp"
 #include "memory_bus.hpp"
 #include "runtime.hpp"
@@ -155,8 +157,9 @@ struct NativeVariant {
   }
 };
 
-std::expected<NativeVariant, PreparationError> compile_variant(const CodeVariant &specification,
-                                                               const CompileOptions &options) {
+template <typename Prepare>
+std::expected<NativeVariant, PreparationError>
+prepare_variant(const CodeVariant &specification, const CompileOptions &options, Prepare &prepare) {
   if (specification.spans.empty()) {
     return std::unexpected(
         PreparationError{.address = 0, .detail = "Blackfin code variant requires a span"});
@@ -175,7 +178,7 @@ std::expected<NativeVariant, PreparationError> compile_variant(const CodeVariant
       return std::unexpected(
           PreparationError{.address = span.address, .detail = "Blackfin code spans overlap"});
     }
-    auto block = PreparedBlock::prepare(span.address, span.bytes);
+    auto block = prepare(span.address, span.bytes);
     if (!block) { return std::unexpected(block.error()); }
     const auto end = span.address + static_cast<std::uint32_t>(span.bytes.size());
     variant.spans.push_back({.first = span.address, .end = end, .block = std::move(*block)});
@@ -183,11 +186,42 @@ std::expected<NativeVariant, PreparationError> compile_variant(const CodeVariant
   return variant;
 }
 
+template <typename Prepare>
+std::expected<std::vector<NativeVariant>, PreparationError>
+prepare_variants(const CodeImage &image, const CompileOptions &options, Prepare prepare) {
+  if (image.variants.empty()) {
+    return std::unexpected(
+        PreparationError{.address = 0, .detail = "Blackfin code image requires a variant"});
+  }
+  std::vector<NativeVariant> variants;
+  variants.reserve(image.variants.size());
+  for (const auto &specification : image.variants) {
+    if (std::ranges::find(variants, specification.id, &NativeVariant::id) != variants.end()) {
+      return std::unexpected(
+          PreparationError{.address = 0, .detail = "Duplicate Blackfin code variant"});
+    }
+    auto variant = prepare_variant(specification, options, prepare);
+    if (!variant) { return std::unexpected(std::move(variant.error())); }
+    variants.push_back(std::move(*variant));
+  }
+  return variants;
+}
+
 }
 
 struct NativeImage::Impl {
+  Impl(std::string_view identity, std::vector<NativeVariant> prepared, std::vector<std::byte> bytes)
+      : report{.identity = std::string(identity)},
+        variants(std::move(prepared)),
+        artifact(std::move(bytes)) {
+    for (const auto &variant : variants) {
+      for (const auto &span : variant.spans) { report.native_bytes += span.block.native_size(); }
+    }
+  }
+
   PreparationReport report;
   std::vector<NativeVariant> variants;
+  std::vector<std::byte> artifact;
 };
 
 struct Core::Impl {
@@ -205,6 +239,10 @@ PreparationReport NativeImage::report() const {
   return impl_ ? impl_->report : PreparationReport{};
 }
 
+std::span<const std::byte> NativeImage::artifact() const noexcept {
+  return impl_ ? std::span(impl_->artifact) : std::span<const std::byte>{};
+}
+
 std::size_t NativeImage::prepared_span_size(CodeLocation location) const noexcept {
   if (!impl_) { return 0; }
   const auto selected = std::ranges::find(impl_->variants, location.variant, &NativeVariant::id);
@@ -218,33 +256,67 @@ Core::Core(Memory memory, const Io *io) : impl_(std::make_unique<Impl>(memory, i
 Core::~Core() = default;
 
 std::string_view Core::compiler_identity() noexcept {
-  return "blackfin-llvm19-v6";
+  return native_compiler_identity;
 }
 
 std::expected<NativeImage, PreparationError> Core::compile(const CodeImage &image,
                                                            const CompileOptions &options) {
-  if (image.variants.empty()) {
-    return std::unexpected(
-        PreparationError{.address = 0, .detail = "Blackfin code image requires a variant"});
-  }
-  auto compiled = std::make_shared<NativeImage::Impl>();
-  compiled->report.identity = image.identity;
-  compiled->variants.reserve(image.variants.size());
-  for (const auto &specification : image.variants) {
-    if (std::ranges::find(compiled->variants, specification.id, &NativeVariant::id) !=
-        compiled->variants.end()) {
-      return std::unexpected(
-          PreparationError{.address = 0, .detail = "Duplicate Blackfin code variant"});
+  std::vector<std::byte> artifact;
+  if (options.retain_artifact) {
+    const auto &target = PreparedBlock::artifact_target();
+    if (!target) {
+      return std::unexpected(PreparationError{.address = 0, .detail = target.error()});
     }
-    auto variant = compile_variant(specification, options);
-    if (!variant) { return std::unexpected(variant.error()); }
-    for (const auto &span : variant->spans) {
-      compiled->report.native_bytes += span.block.native_size();
-    }
-    compiled->variants.push_back(std::move(*variant));
+    artifact = begin_artifact(image, options, *target);
   }
+  auto variants = prepare_variants(image, options, [&](std::uint32_t address, auto bytes) {
+    if (!options.retain_artifact) { return PreparedBlock::prepare(address, bytes); }
+    std::vector<std::byte> object;
+    auto block = PreparedBlock::prepare(address, bytes, &object);
+    if (block) { append_artifact_object(artifact, object); }
+    return block;
+  });
+  if (!variants) { return std::unexpected(std::move(variants.error())); }
+  if (options.retain_artifact) { finish_artifact(artifact); }
+
   NativeImage result;
-  result.impl_ = std::move(compiled);
+  result.impl_ = std::make_shared<NativeImage::Impl>(
+      image.identity, std::move(*variants), std::move(artifact));
+  return result;
+}
+
+std::expected<NativeImage, PreparationError> Core::load(const CodeImage &image,
+                                                        const CompileOptions &options,
+                                                        std::span<const std::byte> artifact) {
+  const auto &target = PreparedBlock::artifact_target();
+  if (!target) { return std::unexpected(PreparationError{.address = 0, .detail = target.error()}); }
+  auto payload = read_artifact(image, options, *target, artifact);
+  if (!payload) {
+    return std::unexpected(PreparationError{
+        .address = 0, .detail = "Invalid or incompatible Blackfin native artifact"});
+  }
+  auto variants = prepare_variants(
+      image,
+      options,
+      [&](std::uint32_t address, auto bytes) -> std::expected<PreparedBlock, PreparationError> {
+        const auto object = take_artifact_object(*payload);
+        if (!object) {
+          return std::unexpected(
+              PreparationError{.address = address, .detail = "Missing Blackfin native object"});
+        }
+        return PreparedBlock::load({.address = address, .bytes = bytes}, *object);
+      });
+  if (!variants) { return std::unexpected(std::move(variants.error())); }
+  if (!payload->empty()) {
+    return std::unexpected(
+        PreparationError{.address = 0, .detail = "Unexpected data after Blackfin native objects"});
+  }
+
+  NativeImage result;
+  result.impl_ =
+      std::make_shared<NativeImage::Impl>(image.identity,
+                                          std::move(*variants),
+                                          std::vector<std::byte>(artifact.begin(), artifact.end()));
   return result;
 }
 
