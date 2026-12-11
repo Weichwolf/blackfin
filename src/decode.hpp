@@ -478,6 +478,7 @@ struct Branch {
   // A displacement is relative to the address of the branch instruction.
   std::variant<std::int32_t, Register> target;
   bool link;
+  bool register_relative_to_pc{};
   bool operator==(const Branch &) const = default;
 };
 

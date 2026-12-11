@@ -1065,12 +1065,16 @@ std::expected<Instruction, DecodeError> decode_control(std::uint16_t prefix) noe
   constexpr auto indirect_mask = 0xfff8U;
   constexpr auto indirect_jump = 0x0050U;
   constexpr auto indirect_call = 0x0060U;
+  constexpr auto relative_call = 0x0070U;
+  constexpr auto relative_jump = 0x0080U;
   const auto indirect = prefix & indirect_mask;
-  if (indirect == indirect_jump || indirect == indirect_call) {
+  const auto relative = indirect == relative_call || indirect == relative_jump;
+  if (indirect == indirect_jump || indirect == indirect_call || relative) {
     return Instruction{
         .size_bytes = halfword_bytes,
         .operation = Branch{.target = bank_register(Register::p0, prefix & data_register_mask),
-                            .link = indirect == indirect_call}};
+                            .link = indirect == indirect_call || indirect == relative_call,
+                            .register_relative_to_pc = relative}};
   }
   return std::unexpected(DecodeError::unsupported);
 }

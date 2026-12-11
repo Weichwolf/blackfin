@@ -184,11 +184,68 @@ bool check_disabled_loop() {
          reg(state, Register::lc0) == 0 && reg(state, Register::lt0) == entry + 8;
 }
 
+bool check_pc_relative_register_branches() {
+  // GNU as 2.42, -mcpu=bf531, from .text.pc_relative in flow.s. The final NOP
+  // is outside the prepared span so the native runner reports its destination.
+  constexpr auto code = std::to_array<std::uint8_t>({0x40, 0x68, 0x70, 0x00, 0x51, 0x68, 0x81, 0x00,
+                                                     0x07, 0x20, 0x08, 0x64, 0x10, 0x00, 0xf8, 0x63,
+                                                     0xb2, 0x6b, 0x82, 0x00, 0xf0, 0x63});
+  constexpr auto call_pc = entry + 2;
+  constexpr auto subroutine_pc = entry + 10;
+  const std::array spans{
+      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(code))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image =
+      blackfin::Core::compile({.identity = "relative-register", .variants = variants});
+  if (!image) { return false; }
+
+  blackfin::Core core(blackfin::Memory::external());
+  core.reset(entry);
+  core.install(*image, 0);
+  const auto complete = core.run(16);
+  auto state = core.state();
+  if (complete.execution != blackfin::ExecutionState::transfer ||
+      complete.progress != blackfin::Progress{.instructions = 9, .cycles = 29} ||
+      state.registers.pc != entry + code.size() || reg(state, Register::r0) != 1 ||
+      reg(state, Register::rets) != entry + 4) {
+    return false;
+  }
+
+  core.reset(call_pc);
+  state = core.state();
+  reg(state, Register::p0) = 8;
+  reg(state, Register::lb0) = call_pc;
+  reg(state, Register::lt0) = entry;
+  reg(state, Register::lc0) = 2;
+  core.set_registers(state.registers);
+  const auto loop_call = core.run(1);
+  state = core.state();
+  if (loop_call.progress != blackfin::Progress{.instructions = 1, .cycles = 5} ||
+      state.registers.pc != subroutine_pc || reg(state, Register::rets) != entry ||
+      reg(state, Register::lc0) != 1) {
+    return false;
+  }
+
+  core.reset(call_pc);
+  state = core.state();
+  reg(state, Register::p0) = 1;
+  reg(state, Register::rets) = memory;
+  core.set_registers(state.registers);
+  const auto misaligned = core.run(1);
+  state = core.state();
+  return misaligned.execution == blackfin::ExecutionState::fault &&
+         misaligned.progress == blackfin::Progress{} &&
+         misaligned.fault == blackfin::Fault{.reason = blackfin::FaultReason::misaligned_target,
+                                             .address = call_pc} &&
+         state.registers.pc == call_pc && reg(state, Register::rets) == memory;
+}
+
 }
 
 int main() try {
   if (!check_nested_loops() || !check_rejected_loop_store() || !check_return_exit() ||
-      !check_disabled_loop() || !check_linked_branch_cycle_boundary()) {
+      !check_disabled_loop() || !check_linked_branch_cycle_boundary() ||
+      !check_pc_relative_register_branches()) {
     std::cerr << "Incorrect loop, call, return or fault behavior\n";
     return EXIT_FAILURE;
   }
