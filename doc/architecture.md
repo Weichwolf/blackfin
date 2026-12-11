@@ -31,6 +31,8 @@ the installed spans. `Core::run_until` also accepts an absolute nominal cycle
 deadline. It yields after the entire instruction that reaches or crosses that
 cycle. A call whose deadline is already due retires zero instructions.
 An uncovered destination returns as a transfer with its next guest PC.
+Each prepared span indexes decoded instruction starts by halfword. A PC
+inside the span that misses this index faults before interrupt service.
 Progress counts retired instructions and nominal core cycles.
 A synchronous callback can
 request a yield after the current instruction. `IDLE` returns a waiting state
