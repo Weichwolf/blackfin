@@ -29,6 +29,7 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Value.h>
@@ -361,6 +362,8 @@ private:
                             llvm::Value *address = nullptr,
                             llvm::Value *value = nullptr);
   llvm::BasicBlock *fault_block(llvm::Value *condition);
+  void
+  probable_branch(llvm::Value *condition, llvm::BasicBlock *likely, llvm::BasicBlock *unlikely);
   void fail_if(llvm::Value *condition, Stop stop);
   void return_with_progress(llvm::IRBuilder<> &path, llvm::Value *stop);
 
@@ -1412,10 +1415,17 @@ void Lowering::shift(const DspWordShift &operation) {
   write(operation.destination, result);
 }
 
+void Lowering::probable_branch(llvm::Value *condition,
+                               llvm::BasicBlock *likely,
+                               llvm::BasicBlock *unlikely) {
+  auto weights = llvm::MDBuilder(builder_.getContext()).createBranchWeights(100, 1);
+  builder_.CreateCondBr(condition, likely, unlikely, weights);
+}
+
 llvm::BasicBlock *Lowering::fault_block(llvm::Value *condition) {
   auto *const failure = llvm::BasicBlock::Create(builder_.getContext(), "fault", function_);
   auto *const continuation = llvm::BasicBlock::Create(builder_.getContext(), "continue", function_);
-  builder_.CreateCondBr(condition, failure, continuation);
+  probable_branch(builder_.CreateNot(condition), continuation, failure);
   builder_.SetInsertPoint(continuation);
   return failure;
 }
@@ -1465,7 +1475,7 @@ void Lowering::require_aligned(llvm::Value *address,
     fail_if(misaligned, fault);
   } else {
     auto *const aligned = llvm::BasicBlock::Create(builder_.getContext(), "ram.aligned", function_);
-    builder_.CreateCondBr(misaligned, retry, aligned);
+    probable_branch(builder_.CreateNot(misaligned), aligned, retry);
     builder_.SetInsertPoint(aligned);
   }
 }
@@ -1875,7 +1885,7 @@ llvm::Value *Lowering::next_address(std::uint32_t address, std::uint32_t sequent
   auto &context = builder_.getContext();
   auto *const retirement = llvm::BasicBlock::Create(context, "loop.retire", function_, exit_);
   auto *const done = llvm::BasicBlock::Create(context, "loop.done", function_, exit_);
-  builder_.CreateCondBr(builder_.CreateOr(bottoms[0], bottoms[1]), retirement, done);
+  probable_branch(builder_.CreateNot(builder_.CreateOr(bottoms[0], bottoms[1])), done, retirement);
   builder_.SetInsertPoint(retirement);
   llvm::Value *repeats = builder_.getFalse();
   llvm::Value *next = fallthrough;
@@ -2257,7 +2267,7 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
     auto *const inactive = builder_.CreateIsNull(read(loop_register(Register::lc0, index)));
     safe = builder_.CreateAnd(safe, builder_.CreateOr(outside_run, inactive));
   }
-  builder_.CreateCondBr(safe, grouped, scalar);
+  probable_branch(safe, grouped, scalar);
 
   builder_.SetInsertPoint(grouped);
   auto current = address;
