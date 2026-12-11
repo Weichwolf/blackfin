@@ -30,7 +30,6 @@ public:
   [[nodiscard]] Stop run(State &state, const Bus &bus = {}) const noexcept;
 
 private:
-  [[nodiscard]] bool contains(std::uint32_t address) const noexcept;
   [[nodiscard]] std::uint64_t native_size() const noexcept;
   [[nodiscard]] Stop run_from(State &state,
                               const Bus &bus,

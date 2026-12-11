@@ -112,6 +112,10 @@ struct NativeVariant {
   std::vector<NativeSpan> spans;
 
   [[nodiscard]] const NativeSpan *find(std::uint32_t address) const noexcept {
+    if (spans.size() == 1) {
+      const auto &span = spans.front();
+      return address >= span.first && address < span.end ? &span : nullptr;
+    }
     const auto position = std::ranges::partition_point(
         spans, [address](const NativeSpan &span) { return span.first <= address; });
     if (position == spans.begin()) { return nullptr; }
@@ -297,9 +301,7 @@ RunResult Core::run_with_limit(std::uint64_t instruction_budget,
       break;
     }
     const auto cycles_left = cycle_budget - (state.progress.cycles - initial_cycles);
-    const auto stop = span->block.contains(address)
-                          ? span->block.run_from(state, bus, remaining, impl_->yield, cycles_left)
-                          : Stop::wrong_entry;
+    const auto stop = span->block.run_from(state, bus, remaining, impl_->yield, cycles_left);
     if (stop == Stop::completed) { continue; }
     if (stop == Stop::idle) {
       state.execution = ExecutionState::waiting;

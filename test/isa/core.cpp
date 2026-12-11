@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+#include <algorithm>
 #include <array>
 #include <blackfin/core.hpp>
 #include <blackfin/memory.hpp>
@@ -186,6 +187,43 @@ bool check_memory_fault_and_rebind() {
   return core.run(1).execution == ExecutionState::yielded && peripheral.reads == 1;
 }
 
+bool check_mixed_width_entries() {
+  constexpr auto word_boundary = 128U;
+  constexpr auto long_start = word_boundary - 2;
+  constexpr auto long_instruction_bytes = 4;
+  // NOPs surround a four-byte instruction whose second halfword starts a new word of the index.
+  std::array<std::uint8_t, word_boundary + 4> code{};
+  std::ranges::copy(std::span(external_event).first<long_instruction_bytes>(),
+                    std::span(code).subspan<long_start>().begin());
+  const std::array spans{
+      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(code))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image =
+      blackfin::Core::compile({.identity = "mixed-width-entry", .variants = variants});
+  if (!image) { return false; }
+
+  blackfin::Core core;
+  static_cast<void>(core.install(*image, 0));
+  core.reset(entry + long_start);
+  if (core.run(1).execution != ExecutionState::yielded ||
+      core.registers().pc != entry + word_boundary + 2 ||
+      core.run(1).execution != ExecutionState::yielded) {
+    return false;
+  }
+  const std::array bad_entries{entry + word_boundary, entry + long_start + 1};
+  for (const auto address : bad_entries) {
+    core.reset(address);
+    const auto fault = core.run(1);
+    if (fault.execution != ExecutionState::fault || fault.progress.instructions != 0 ||
+        fault.fault != blackfin::Fault{.reason = blackfin::FaultReason::unprepared_entry,
+                                       .address = address}) {
+      return false;
+    }
+  }
+  core.reset(entry + code.size());
+  return core.run(1).execution == ExecutionState::transfer;
+}
+
 bool check_external_interrupt_before_resuming() {
   constexpr auto interrupted = 0x1032U;
   constexpr auto handler_entry = 0x1040U;
@@ -230,15 +268,25 @@ bool check_external_interrupt_before_resuming() {
   static_cast<void>(core.install(*image, 0));
   const auto retired = core.run(1);
   registers = core.registers();
-  return retired.progress.instructions == 1 && registers.pc == interrupted + 2 &&
-         reg(registers, Register::r0) == event_bit + 1 && reg(registers, Register::r2) == 1;
+  if (retired.progress.instructions != 1 || registers.pc != interrupted + 2 ||
+      reg(registers, Register::r0) != event_bit + 1 || reg(registers, Register::r2) != 1) {
+    return false;
+  }
+  // An invalid entry inside a prepared span faults before the pending interrupt is taken.
+  registers.pc = entry + 2;
+  core.set_registers(registers);
+  core.latch_interrupt(event);
+  const auto fault = core.run(1);
+  return fault.fault.reason == blackfin::FaultReason::unprepared_entry &&
+         fault.fault.address == registers.pc && core.state().events.latched == event_bit;
 }
 
 }
 
 int main() try {
   if (!run_images_after_compile_threads_exit() || !run_image() || !reject_invalid_memory() ||
-      !check_memory_fault_and_rebind() || !check_external_interrupt_before_resuming()) {
+      !check_memory_fault_and_rebind() || !check_mixed_width_entries() ||
+      !check_external_interrupt_before_resuming()) {
     std::cerr << "Blackfin public Core or Memory contract failed\n";
     return EXIT_FAILURE;
   }

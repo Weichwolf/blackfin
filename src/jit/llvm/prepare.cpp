@@ -55,6 +55,8 @@ constexpr auto quotient_flag = 1U << 6U;
 constexpr auto biased_rounding = 1U << 8U;
 constexpr auto word_bits = 32U;
 constexpr auto halfword_bits = 16U;
+constexpr auto halfword_bytes = 2U;
+constexpr auto starts_per_word = static_cast<unsigned>(std::numeric_limits<std::uint64_t>::digits);
 constexpr auto accumulator_bits = 40U;
 constexpr auto condition_flag = 1U << 5U;
 constexpr auto cycle_counter_enable = 1U << 1U;
@@ -1754,8 +1756,17 @@ std::expected<HostCodeGenerator, std::string> make_host_code_generator() {
 struct PreparedBlock::Implementation {
   std::unique_ptr<llvm::orc::LLJIT> loader;
   NativeEntry entry;
-  std::vector<std::uint32_t> entries;
+  std::uint32_t first;
+  std::vector<std::uint64_t> instruction_starts;
   std::uint64_t native_size;
+
+  [[nodiscard]] bool is_instruction_start(std::uint32_t address) const noexcept {
+    const auto bytes = address - first;
+    const auto halfword = bytes / halfword_bytes;
+    const auto word = halfword / starts_per_word;
+    return bytes % halfword_bytes == 0 && word < instruction_starts.size() &&
+           ((instruction_starts[word] >> (halfword % starts_per_word)) & 1U) != 0;
+  }
 };
 
 PreparedBlock::PreparedBlock(std::unique_ptr<Implementation> implementation) noexcept
@@ -1779,12 +1790,14 @@ PreparedBlock::prepare(std::uint32_t address, std::span<const std::byte> bytes) 
   module.setTargetTriple(host->target.getTargetTriple().str());
   module.setDataLayout(host->machine->createDataLayout());
   Lowering lowering(module);
-  std::vector<std::uint32_t> entries;
+  const auto halfwords = bytes.size() / halfword_bytes;
+  std::vector<std::uint64_t> starts((halfwords + starts_per_word - 1) / starts_per_word);
   auto pc = address;
   while (!bytes.empty()) {
     const auto decoded = decode(bytes);
     if (!decoded) { return preparation_error(pc, decode_error(decoded.error())); }
-    entries.push_back(pc);
+    const auto halfword = (pc - address) / halfword_bytes;
+    starts[halfword / starts_per_word] |= std::uint64_t{1} << (halfword % starts_per_word);
     lowering.instruction(pc, *decoded);
     bytes = bytes.subspan(decoded->size_bytes);
     pc += static_cast<std::uint32_t>(decoded->size_bytes);
@@ -1819,22 +1832,17 @@ PreparedBlock::prepare(std::uint32_t address, std::span<const std::byte> bytes) 
   return PreparedBlock(
       std::make_unique<Implementation>(Implementation{.loader = std::move(*loader),
                                                       .entry = entry->toPtr<NativeEntry>(),
-                                                      .entries = std::move(entries),
+                                                      .first = address,
+                                                      .instruction_starts = std::move(starts),
                                                       .native_size = native_size}));
 }
 
 Stop PreparedBlock::run(State &state, const Bus &bus) const noexcept {
-  if (!implementation_ || state.registers.pc != implementation_->entries.front()) {
+  if (!implementation_ || state.registers.pc != implementation_->first) {
     return Stop::wrong_entry;
   }
   auto remaining = std::numeric_limits<std::uint64_t>::max();
   return run_from(state, bus, remaining, 0, std::numeric_limits<std::uint64_t>::max());
-}
-
-bool PreparedBlock::contains(std::uint32_t address) const noexcept {
-  return implementation_ && std::binary_search(implementation_->entries.begin(),
-                                               implementation_->entries.end(),
-                                               address);
 }
 
 std::uint64_t PreparedBlock::native_size() const noexcept {
@@ -1847,6 +1855,7 @@ Stop PreparedBlock::run_from(State &state,
                              const std::uint8_t &yield,
                              std::uint64_t cycle_budget) const noexcept {
   const auto address = state.registers.pc;
+  if (!implementation_->is_instruction_start(address)) { return Stop::wrong_entry; }
   const auto pending = service_interrupts(state);
   if (pending != Stop::completed || state.registers.pc != address) { return pending; }
   Runtime runtime{.state = state, .bus = bus};
