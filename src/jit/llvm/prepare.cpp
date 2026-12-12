@@ -170,10 +170,10 @@ bool can_group(const Instruction &decoded) noexcept {
 }
 
 bool can_end_group(const Instruction &decoded) noexcept {
-  if (const auto *branch = std::get_if<Branch>(&decoded.operation)) {
-    return std::holds_alternative<std::int32_t>(branch->target);
-  }
-  return std::holds_alternative<ConditionalBranch>(decoded.operation);
+  const auto *control = std::get_if<Control>(&decoded.operation);
+  return std::holds_alternative<Branch>(decoded.operation) ||
+         std::holds_alternative<ConditionalBranch>(decoded.operation) ||
+         (control != nullptr && *control == Control::return_subroutine);
 }
 
 bool use_guard(std::span<const Instruction> run) noexcept {
@@ -368,11 +368,20 @@ private:
   llvm::ConstantInt *loop_target(std::uint32_t address);
   void setup_loop(std::uint32_t address, const LoopSetup &operation);
   llvm::Value *next_address(std::uint32_t address, std::uint32_t sequential);
+  void dispatch_group(llvm::Value &next_pc,
+                      std::uint32_t sequential,
+                      llvm::ConstantInt *target,
+                      bool unconditional,
+                      bool retires_loop,
+                      llvm::ConstantInt *loop_head);
+  llvm::Value *guarded_target(std::uint32_t address,
+                              const Instruction &op,
+                              llvm::Value *remaining,
+                              std::size_t count,
+                              std::uint32_t cycles);
   llvm::Value *branch_target(std::uint32_t address, const Branch &operation);
   BranchDecision
   decide_branch(std::uint32_t address, const ConditionalBranch &branch, llvm::Value *fallthrough);
-  llvm::ConstantInt *
-  direct_branch(std::uint32_t address, const Branch &branch, llvm::Value *fallthrough);
   void dispatch_next(llvm::Value &next_pc,
                      std::uint32_t sequential,
                      llvm::ConstantInt *known_target,
@@ -2244,12 +2253,6 @@ BranchDecision Lowering::decide_branch(std::uint32_t address,
               taken, builder_.getInt32(taken_cycles), builder_.getInt32(skipped_cycles))};
 }
 
-llvm::ConstantInt *
-Lowering::direct_branch(std::uint32_t address, const Branch &branch, llvm::Value *fallthrough) {
-  if (branch.link) { builder_.CreateStore(fallthrough, location(Register::rets)); }
-  return llvm::cast<llvm::ConstantInt>(branch_target(address, branch));
-}
-
 void Lowering::dispatch_next(llvm::Value &next_pc,
                              std::uint32_t sequential,
                              llvm::ConstantInt *known_target,
@@ -2286,6 +2289,49 @@ llvm::Value *Lowering::guard_memory_reads(std::span<const Instruction> decoded, 
   return safe;
 }
 
+void Lowering::dispatch_group(llvm::Value &next_pc,
+                              std::uint32_t sequential,
+                              llvm::ConstantInt *target,
+                              bool unconditional,
+                              bool retires_loop,
+                              llvm::ConstantInt *loop_head) {
+  if (unconditional) {
+    dispatch_next(next_pc, sequential, target, false);
+  } else if (target != nullptr || retires_loop) {
+    dispatch_next(next_pc, sequential, target != nullptr ? target : loop_head, true);
+  } else {
+    builder_.CreateBr(next_);
+  }
+}
+
+llvm::Value *Lowering::guarded_target(std::uint32_t address,
+                                      const Instruction &op,
+                                      llvm::Value *remaining,
+                                      std::size_t count,
+                                      std::uint32_t cycles) {
+  const auto *const transfer = std::get_if<Branch>(&op.operation);
+  const auto *const control = std::get_if<Control>(&op.operation);
+  if (transfer == nullptr && (control == nullptr || *control != Control::return_subroutine)) {
+    return nullptr;
+  }
+  auto *const destination =
+      transfer != nullptr ? branch_target(address, *transfer) : read(Register::rets);
+  if (llvm::isa<llvm::ConstantInt>(destination)) { return destination; }
+
+  // Reject an odd target before updating the link or either loop counter.
+  // The prefix may have computed the bad pointer and must still retire.
+  auto &context = builder_.getContext();
+  auto *const aligned = llvm::BasicBlock::Create(context, "aligned", function_, exit_);
+  auto *const fault = llvm::BasicBlock::Create(context, "unaligned", function_, exit_);
+  probable_branch(builder_.CreateIsNull(builder_.CreateAnd(destination, 1)), aligned, fault);
+  builder_.SetInsertPoint(fault);
+  retire_run(*builder_.getInt32(address), remaining, count, builder_.getInt32(cycles));
+  return_with_progress(builder_,
+                       builder_.getInt32(static_cast<std::uint32_t>(Stop::misaligned_target)));
+  builder_.SetInsertPoint(aligned);
+  return destination;
+}
+
 std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instruction> decoded) {
   auto &context = builder_.getContext();
   auto *const guard = next_;
@@ -2297,7 +2343,7 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
   auto *entry = scalar_entries.data();
   auto pc = address;
   const auto *const branch = std::get_if<ConditionalBranch>(&decoded.back().operation);
-  const auto *const direct = std::get_if<Branch>(&decoded.back().operation);
+  const auto *const transfer = std::get_if<Branch>(&decoded.back().operation);
   const auto prefix = can_end_group(decoded.back()) ? decoded.first(decoded.size() - 1) : decoded;
   for (const auto &op : decoded) {
     *entry++ = next_;
@@ -2367,6 +2413,8 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
     retired_cycles += nominal_cycles(op);
     current += static_cast<std::uint32_t>(op.size_bytes);
   }
+  auto *const destination =
+      guarded_target(current, decoded.back(), remaining, prefix.size(), retired_cycles);
   auto *next_pc = retires_loop_at_end ? next_address(last_address, pc) : builder_.getInt32(pc);
   llvm::Value *elapsed_cycles = builder_.getInt32(retired_cycles);
   llvm::ConstantInt *target = nullptr;
@@ -2375,19 +2423,15 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
     next_pc = decision.next_pc;
     elapsed_cycles = builder_.CreateAdd(elapsed_cycles, decision.cycles);
     target = decision.target;
-  } else if (direct != nullptr) {
-    target = direct_branch(current, *direct, next_pc);
-    next_pc = target;
+  } else if (destination != nullptr) {
+    if (transfer != nullptr && transfer->link) { write(Register::rets, next_pc); }
+    target = llvm::dyn_cast<llvm::ConstantInt>(destination);
+    next_pc = destination;
     elapsed_cycles =
         builder_.CreateAdd(elapsed_cycles, builder_.getInt32(nominal_cycles(decoded.back())));
   }
   retire_run(*next_pc, remaining, decoded.size(), elapsed_cycles);
-  if (target == nullptr) { target = loop_head; }
-  if (target != nullptr || retires_loop_at_end) {
-    dispatch_next(*next_pc, pc, target, direct == nullptr);
-  } else {
-    builder_.CreateBr(next_);
-  }
+  dispatch_group(*next_pc, pc, target, destination != nullptr, retires_loop_at_end, loop_head);
   return pc;
 }
 

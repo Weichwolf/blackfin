@@ -529,6 +529,93 @@ bool local_jumps() {
   return true;
 }
 
+constexpr auto indirect_entry = 0x1c00U;
+constexpr auto indirect_stride = 6U;
+constexpr auto indirect_target = 0x2000U;
+
+bool check_indirect(blackfin::Core &stepped,
+                    blackfin::Core &grouped,
+                    std::uint32_t pc,
+                    std::uint32_t target,
+                    std::uint32_t count) {
+  const auto branch = pc + 4;
+  grouped.reset(pc);
+  auto registers = grouped.registers();
+  registers.values[static_cast<std::size_t>(Register::r0)] =
+      pc == indirect_entry + indirect_stride ? target - branch : target;
+  registers.values[static_cast<std::size_t>(Register::rets)] = target;
+  registers.values[static_cast<std::size_t>(Register::lt0)] = pc;
+  registers.values[static_cast<std::size_t>(Register::lb0)] = branch;
+  registers.values[static_cast<std::size_t>(Register::lc0)] = count;
+  grouped.set_registers(registers);
+  const auto initial = grouped.save();
+  for (std::uint64_t limit = 1; limit <= 8; ++limit) {
+    stepped.restore(initial);
+    grouped.restore(initial);
+    while (stepped.progress().cycles < limit) {
+      if (stepped.run(1).execution != ExecutionState::yielded) { break; }
+    }
+    static_cast<void>(grouped.run_until(limit));
+    if (grouped.state() != stepped.state()) { return false; }
+  }
+  const auto state = grouped.state();
+  if (target != indirect_target) {
+    return state.execution == ExecutionState::fault &&
+           state.fault == blackfin::Fault{.reason = blackfin::FaultReason::misaligned_target,
+                                          .address = branch} &&
+           state.progress.instructions == 2 && state.progress.cycles == 2 &&
+           reg(state.registers, Register::rets) == target &&
+           reg(state.registers, Register::lc0) == count;
+  }
+  const auto fallthrough = count == 0 ? pc + indirect_stride : pc;
+  const auto link = pc == indirect_entry ? fallthrough : target;
+  return state.execution == ExecutionState::transfer && state.registers.pc == target &&
+         state.progress.instructions == 3 && state.progress.cycles == 7 &&
+         reg(state.registers, Register::rets) == link &&
+         reg(state.registers, Register::lc0) == count / 2;
+}
+
+bool indirect_transfers() {
+  // GNU as 2.42, -mcpu=bf531, section .text.indirect in cycles.s.
+  constexpr auto instructions = std::to_array<std::uint8_t>({
+      0x00,
+      0x32,
+      0x09,
+      0x64,
+      0x60,
+      0x00, // CALL (P0)
+      0x00,
+      0x32,
+      0x09,
+      0x64,
+      0x80,
+      0x00, // JUMP (PC + P0)
+      0x08,
+      0x64,
+      0x09,
+      0x64,
+      0x10,
+      0x00, // RTS
+  });
+  const std::array spans{blackfin::CodeSpan{.address = indirect_entry,
+                                            .bytes = std::as_bytes(std::span(instructions))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image = blackfin::Core::compile({.identity = "indirect", .variants = variants});
+  if (!image) { return false; }
+  blackfin::Core stepped;
+  blackfin::Core grouped;
+  stepped.install(*image, 0);
+  grouped.install(*image, 0);
+  for (auto pc = indirect_entry; pc < indirect_entry + instructions.size(); pc += indirect_stride) {
+    for (const auto target : {indirect_target, indirect_target + 1}) {
+      for (const auto count : {0U, 2U}) {
+        if (!check_indirect(stepped, grouped, pc, target, count)) { return false; }
+      }
+    }
+  }
+  return true;
+}
+
 bool forward_targets() {
   constexpr auto far_entry = 0x1500U;
   constexpr auto overlap_entry = 0x1600U;
@@ -597,7 +684,8 @@ int main() {
       !cycle_deadlines(*image, guarded_conditional_entry, 1) || !extended_timing() ||
       !cycle_deadlines(*image, guarded_dsp_entry, signed_halfword_max) ||
       !guarded_dsp_loop(*image) || !guarded_call() || !guarded_direct_branches() ||
-      !guarded_loop_edge() || !local_jump_boundaries() || !local_jumps() || !forward_targets()) {
+      !guarded_loop_edge() || !local_jump_boundaries() || !local_jumps() || !indirect_transfers() ||
+      !forward_targets()) {
     std::cerr << "Blackfin cycle-counter test failed\n";
     return EXIT_FAILURE;
   }

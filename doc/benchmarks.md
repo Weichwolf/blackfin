@@ -810,3 +810,82 @@ over 16-bit and 32-bit instructions in a complete span. Compare freshly
 compiled and reloaded execution at the exact first jump deadline, after
 the second jump and on exit. The bounded selection cases also cover a
 split instruction, two skipped instructions and a truncated target.
+
+### Guarded indirect transfers
+
+At Blackfin `2c8fdc0`, a guard can end in an immediate branch. Extend
+that rule to register jumps, register calls and RTS. Resolve the target
+after executing the prefix. If bit zero is set, retire only that prefix
+and fault at the transfer. This preserves the caller's RETS and any
+active hardware loop counter. For a valid call the link still comes
+from loop-aware fallthrough.
+
+Assemble `.text.indirect` in `test/isa/cycles.s` with GNU as 2.42 for
+BF531. Compare the 18 bytes with the fixture. For CALL (P0), JUMP
+(PC + P0) and RTS, compare complete machine state with single stepping
+at cycle limits 1 through 8, with even and odd targets and with LC0 at
+zero and two. The first two instructions compute P0 or update data
+registers. A fault must leave exactly those two instructions retired.
+The successful cases retire three instructions in seven cycles.
+All six full kernel checks matched the expected instruction, cycle
+and interrupt counts.
+
+Use SR-18 `293682e`, firmware 1.02 and the pattern and twelve-strike
+inputs from the preceding experiments. Rebuilding the same 2,952
+pattern blocks changed 638 ELF payloads. Their total size across all
+blocks rose from 32,934,976 to 32,942,696 bytes.
+The twelve-strike replay matched all 748,628 timestamped SPORT0 words.
+Every pattern run reproduced all 262,796 timed words and 133,509 stereo
+frames. Prepared playback loaded 2,952 blocks, compiled zero and used
+no fallback.
+
+Alternate order on logical CPU 0 of the i5-1135G7. Measure 1,315 prepared
+post-startup steps of 64 frames at 44.1 kHz. Other compute jobs were
+active on the machine, so retain both slow outliers.
+
+| Pair | Original p99 ms | Grouped p99 ms | Original late | Grouped late |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 2.967 | 2.074 | 658 | 318 |
+| 2 | 2.261 | 2.385 | 451 | 423 |
+| 3 | 2.326 | 2.446 | 490 | 548 |
+| 4 | 2.386 | 3.181 | 331 | 1,011 |
+
+Host instructions fell from 16.106 to 15.919 billion in every pair.
+Median cycles fell from 6.737 to 6.629 billion, while the median of
+step medians rose from 1.385 to 1.3905 ms. The grouped p99 was higher
+in three pairs. These results show reduced instruction count without
+a consistent reduction in elapsed time.
+
+Repeat twelve strikes on a separate synchronous dummy JACK server at
+44,100 Hz and 64 frames without real-time scheduling. For each run,
+identify the first frame in either channel at or above 0.0001 absolute
+amplitude in the 100 ms following each strike. Count misses among the
+48 attempts per version in each round. At this rate the 5 ms limit
+is 220 whole frames. Compare four pairs per round, starting the pairs with
+grouped, original, original and grouped respectively. The first round overlapped
+other CPU-intensive work. Repeat the entire series after the builds
+and static analysis finished.
+
+| Round | Version | Missing / total periods | XRuns | Median render p99 µs | Detected | Within 5 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Original | 18,557 / 19,511 | 356 | 2,538.5 | 9/48 | 1/48 |
+| 1 | Grouped | 18,714 / 19,467 | 630 | 3,139 | 9/48 | 0/48 |
+| 2 | Original | 16,365 / 19,546 | 146 | 2,410.5 | 23/48 | 4/48 |
+| 2 | Grouped | 14,352 / 19,494 | 170 | 2,393.5 | 27/48 | 6/48 |
+
+Each run preloaded 484 blocks before JACK activation, received all
+28 MIDI events without drops and used zero preparation periods. JACK
+reported a memory lock warning. The second round favored grouping on
+missing periods and render p99 in three of four pairs. Total XRuns
+increased in both rounds. The host load varied considerably. These
+dummy-server runs do not establish a live speedup or hardware latency.
+
+Keep the grouped path for the repeatable 1.16% reduction in host
+instructions on the prepared pattern. Both versions miss the audio
+deadline. The application still needs a separate live qualification.
+
+After extracting the target and dispatch helpers, rebuild both sets
+of native objects. All 2,952 pattern and 3,212 strike-cache ELF payloads
+were byte-identical to those used for timing. Repeat the twelve strikes
+with that build and compare all 748,628 timed words again. Host timing
+above refers to the measured build.
