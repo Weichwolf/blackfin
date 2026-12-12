@@ -120,14 +120,13 @@ bool plain_register(Register reg) noexcept {
 }
 
 bool can_group(const Instruction &decoded) noexcept {
-  // A guarded bundle may retry as a whole. Memory lanes cannot have written
-  // anything before a later lane requests that retry.
-  if (decoded.memory_slots &&
-      (std::endian::native != std::endian::little ||
-       std::ranges::any_of(*decoded.memory_slots, [](const MemorySlot &slot) {
-         return std::holds_alternative<Store>(slot);
-       }))) {
-    return false;
+  if (decoded.memory_slots) {
+    // A retry replays the whole packet. A store must be its last memory access.
+    const auto &[first, second] = *decoded.memory_slots;
+    if (std::endian::native != std::endian::little ||
+        (std::holds_alternative<Store>(first) && std::holds_alternative<Load>(second))) {
+      return false;
+    }
   }
   // These operations leave the loop registers and event state untouched.
   const auto &op = decoded.operation;
@@ -2184,7 +2183,7 @@ bool Lowering::memory_slot(const MemorySlot &slot,
     return true;
   }
   if (const auto *transfer = std::get_if<Store>(&slot)) {
-    store(*transfer);
+    store(*transfer, retry);
     return true;
   }
   if (const auto *dag = std::get_if<DagModify>(&slot)) { modify_dag(*dag); }

@@ -217,6 +217,12 @@ A supported 8-byte parallel bundle uses the register values from its entry.
 Memory callbacks run in slot order. The core commits the bundle's register
 writes and advances the PC after both slots succeed, then checks for pending
 interrupts. Progress counts one retired instruction per bundle.
+A guarded bundle may contain a store as its last memory access.
+The decoder rejects two stores. A store followed by a load stays
+on the scalar path because a later load miss would replay the store.
+For a final store, alignment, mapping and notification checks precede
+the write. A failed check retires the earlier instructions and retries
+the entire bundle with its original register values.
 
 Both 40-bit accumulators expose their word and eight-bit extension components
 in snapshots. Guest moves sign-extend the extension on reads. The unsigned
