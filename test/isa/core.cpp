@@ -564,6 +564,68 @@ bool check_lookup_yield(blackfin::Core &core,
   return true;
 }
 
+bool check_overlapping_lookup(blackfin::CodeSelection selection) {
+  // The immediate of P0.L = 0x6408 also decodes as R0 += 1 at entry + 2.
+  constexpr auto bytes = std::to_array<std::uint8_t>({0x08, 0xe1, 0x08, 0x64, 0x08, 0x64});
+  constexpr auto interior = entry + 2U;
+  const auto code = std::as_bytes(std::span(bytes));
+  const std::array linear{blackfin::CodeSpan{.address = entry, .bytes = code}};
+  const std::array alternate{blackfin::CodeSpan{.address = interior, .bytes = code.subspan(2)}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = linear},
+                            blackfin::CodeVariant{.id = 1, .spans = alternate}};
+  using blackfin::CodeSelection;
+  const auto image = blackfin::Core::compile({.identity = "overlap", .variants = variants},
+                                             {.selection = selection, .stop_before = std::nullopt});
+  if (!image) { return false; }
+
+  struct Resolver {
+    const blackfin::NativeImage &image;
+    unsigned calls{};
+  } resolver{.image = *image};
+
+  const blackfin::NativeLookup lookup{.owner = &resolver,
+                                      .find =
+                                          [](void *owner, std::uint32_t address) noexcept {
+                                            auto &r = *static_cast<Resolver *>(owner);
+                                            ++r.calls;
+                                            if (address != interior) {
+                                              return blackfin::NativeTarget{};
+                                            }
+                                            return blackfin::NativeTarget{.image = &r.image,
+                                                                          .variant = 1};
+                                          },
+                                      .images_stable_for_run = true};
+  blackfin::Core core;
+  core.install(*image, 0);
+  for (const auto pc : {entry + 1U, interior}) {
+    core.reset(pc);
+    if (core.run_until(4, 0, lookup).progress != blackfin::Progress{} || resolver.calls != 0) {
+      return false;
+    }
+    const auto result = core.run_until(4, 1, lookup);
+    if (selection != CodeSelection::extended_blocks || pc != interior) {
+      if (resolver.calls != 0 || result.execution != ExecutionState::fault ||
+          result.fault.reason != blackfin::FaultReason::unprepared_entry ||
+          result.fault.address != pc || result.progress != blackfin::Progress{}) {
+        return false;
+      }
+      continue;
+    }
+    if (resolver.calls != 1 || result.execution != ExecutionState::yielded ||
+        result.progress != blackfin::Progress{.instructions = 1, .cycles = 1} ||
+        core.registers().pc != interior + 2) {
+      return false;
+    }
+    const auto resumed = core.run(1);
+    auto registers = core.registers();
+    if (resumed.progress != blackfin::Progress{.instructions = 1, .cycles = 1} ||
+        registers.pc != interior + 4 || reg(registers, Register::r0) != 2) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool check_native_transfer_lookup() {
   constexpr auto destination = entry + 0x10U;
   // R0 = 1; JUMP.S destination
@@ -1024,6 +1086,9 @@ int main() try {
       !check_memory_fault_and_rebind() || !check_fixed_reads_and_mapped_relocation() ||
       !check_short_guards() || !check_guarded_read_prefix() ||
       !check_intermediate_state_at_read() || !check_native_transfer_lookup() ||
+      !check_overlapping_lookup(blackfin::CodeSelection::complete_spans) ||
+      !check_overlapping_lookup(blackfin::CodeSelection::basic_blocks) ||
+      !check_overlapping_lookup(blackfin::CodeSelection::extended_blocks) ||
       !check_fixed_write_notification() || !check_mapped_write_range() ||
       !check_mixed_width_entries() || !check_external_interrupt_before_resuming() ||
       !check_interrupt_latched_by_read()) {
