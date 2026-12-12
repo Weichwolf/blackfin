@@ -1092,3 +1092,78 @@ periods. JACK reported a memory lock warning. Render p99 rose in both
 pairs. Missing periods and XRuns moved in opposite directions in each
 pair. Keep the original dispatch loop. The reduction in retired
 instructions did not translate into a repeatable timing improvement.
+
+### Shared retirement of two instructions
+
+At `5976cf8`, two instructions can retire under a shared guard when a
+comparison precedes a conditional branch. Test the same guard on every
+eligible pair. Preserve the instruction and cycle budgets, timer checks,
+loop boundaries and memory retry logic.
+
+Use the final two instructions of `.text.loop_edge` in `cycles.s` as
+a separate image without an LSETUP hint. With LC0 set to three, set
+the bottom first to the increment and then to the store. Require four
+and six retired instructions respectively and a final stored value of
+six. Split at cycle one without a loop and verify the store is still
+pending. A misaligned destination must fault at the second PC after
+one instruction and one cycle, leaving R1 at two and memory unchanged.
+
+Run all six full release kernels on CPU 2. The instruction columns report
+host instructions per guest instruction. Native sizes are in bytes.
+
+| Kernel | Control instructions | Pair instructions | Control bytes | Pair bytes |
+| --- | ---: | ---: | ---: | ---: |
+| K1 | 41.922 | 41.922 | 22,200 | 22,616 |
+| K2 | 15.396 | 15.396 | 36,760 | 36,760 |
+| K3 | 18.016 | 18.057 | 27,888 | 28,840 |
+| K4 | 17.115 | 16.841 | 26,496 | 27,736 |
+| K5 | 43.330 | 43.329 | 7,360 | 7,568 |
+| K6 | 43.440 | 43.440 | 22,200 | 22,616 |
+
+The five-million-block transfer benchmark falls from 231 to 226 host
+instructions per block when retaining images and from 205 to 200 when
+borrowing. Each block has one increment and a direct jump.
+
+With SR-18 firmware 1.02 and consumer `58d9b34`, sum executable ELF
+section sizes across the same 2,952 cached pattern objects. The size
+changes for 1,232 objects. The total grows from 26,742,079 to 27,409,927
+bytes (+2.50%). Alternate control and candidate order across four pairs
+on CPU 0 at 44.1 kHz with 64-frame steps. Report medians across runs
+and count late steps after startup.
+
+| Guard | Billion host instructions | Billion host cycles | Median ms | p99 ms | Late / 5,260 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control | 15.548 | 6.402 | 1.200 | 2.192 | 1,038 |
+| All eligible pairs | 15.499 | 5.800 | 1.136 | 1.905 | 457 |
+
+The table covers pairs three through six. In the first pair Clang-Tidy
+ran on CPU 4, the sibling of CPU 0. Control and candidate missed 1,315
+and 1,314 of 1,315 deadlines with p99 of 2.753 and 2.609 ms respectively.
+Move Clang-Tidy to CPU 3 during pair two. That pair missed 137 and 532
+deadlines with p99 of 2.151 and 2.431 ms. Repeat both orders after the
+move. Pairs three and four preceded the JACK runs and five and six
+followed them. All twelve runs loaded 2,952 objects without compilation
+and matched all 262,796 timed SPORT0 words and 133,509 stereo frames.
+
+Across pairs three through six the candidate reduces host instructions
+by 0.31%. Both median and p99 render time fall in each pair. In the
+last pair p99 differs by only 1 µs and the candidate misses 113
+deadlines against 85 for the control. Host load varied across runs.
+
+The twelve-strike replay matches 748,628 timed words exactly.
+Run the isolated synchronous JACK dummy probe at normal clock speed
+with 64 frames and 44.1 kHz. Count attacks above 0.0001 within 100 ms.
+
+| Run | Periods | Missing audio | XRuns | Render p99 µs | Attacks / 12 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control 1 | 4,904 | 3,237 | 76 | 2,393 | 8 |
+| Pairs 1 | 4,862 | 2,925 | 53 | 2,358 | 11 |
+| Pairs 2 | 4,883 | 1,600 | 39 | 2,114 | 12 |
+| Control 2 | 4,900 | 1,975 | 36 | 2,239 | 12 |
+
+JACK reported a memory lock warning. Each run received 28 MIDI events
+without drops or preparation periods. Render p99 and missing periods
+fell in both pairs. The second pair detected all strikes on both builds.
+Logical MIDI-to-audio p99 rose from 20.888 to 22.715 ms in that pair.
+The first pair missed attacks on both builds. Live qualification remains
+open.

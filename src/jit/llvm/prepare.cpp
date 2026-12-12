@@ -176,13 +176,6 @@ bool can_end_group(const Instruction &decoded) noexcept {
          (control != nullptr && *control == Control::return_subroutine);
 }
 
-bool use_guard(std::span<const Instruction> run) noexcept {
-  constexpr std::size_t minimum_run = 3;
-  if (run.size() >= minimum_run) { return true; }
-  return run.size() == 2 && std::holds_alternative<Compare>(run.front().operation) &&
-         std::holds_alternative<ConditionalBranch>(run.back().operation);
-}
-
 std::uint32_t guard_cycle_bound(std::span<const Instruction> decoded) noexcept {
   // The condition can depend on earlier effects in the run. Guard both paths.
   const bool conditional = std::holds_alternative<ConditionalBranch>(decoded.back().operation);
@@ -2470,9 +2463,8 @@ void Lowering::instructions(std::uint32_t address, std::span<const Instruction> 
       pc += static_cast<std::uint32_t>(decoded[i - 1].size_bytes);
       if (loop_heads.contains(pc)) { count = i; }
     }
-    const auto run = decoded.first(count);
-    if (use_guard(run)) {
-      address = guarded_run(address, run);
+    if (count >= 2) {
+      address = guarded_run(address, decoded.first(count));
       decoded = decoded.subspan(count);
     } else {
       const auto &op = decoded.front();
