@@ -63,6 +63,22 @@ constexpr auto guarded_conditional_code =
 constexpr auto guarded_direct_code =
     std::to_array<std::uint8_t>({0x08, 0x64, 0x00, 0x93, 0x00, 0xe3, 0x05, 0x00, 0x11, 0x64,
                                  0x0b, 0x64, 0x03, 0x20, 0x22, 0x64, 0x10, 0x00, 0x00, 0x00});
+constexpr auto local_jump_code = std::to_array<std::uint8_t>({0x02,
+                                                              0x20,
+                                                              0x08,
+                                                              0x64,
+                                                              0x19,
+                                                              0x64,
+                                                              0x03,
+                                                              0x20,
+                                                              0x02,
+                                                              0xe1,
+                                                              0x34,
+                                                              0x12,
+                                                              0x0b,
+                                                              0x64,
+                                                              0x51,
+                                                              0x00});
 constexpr auto guarded_dsp_code = std::to_array<std::uint8_t>(
     {0x08, 0x64, 0x04, 0xc6, 0x00, 0x02, 0x00, 0xc4, 0x09, 0x04, 0x00, 0xc4, 0x11, 0x06});
 
@@ -437,6 +453,82 @@ bool guarded_loop_edge() {
   return true;
 }
 
+bool local_jump_boundaries() {
+  constexpr auto start = 0x1c00U;
+  constexpr auto single_jump = [](const auto &bytes) {
+    const std::array spans{
+        blackfin::CodeSpan{.address = start, .bytes = std::as_bytes(std::span(bytes))}};
+    const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+    const auto image = blackfin::Core::compile(
+        {.identity = "jump-boundary", .variants = variants},
+        {.selection = blackfin::CodeSelection::extended_blocks, .stop_before = std::nullopt});
+    return image && image->prepared_span_size({.variant = 0, .address = start}) == 2;
+  };
+  // Keep the span bounded when a jump splits a long instruction, skips
+  // two instructions or lands on a truncated instruction.
+  constexpr auto load_prefix = local_jump_code[9];
+  auto split = local_jump_code;
+  split[3] = load_prefix;
+  auto two = local_jump_code;
+  two[0] = 3;
+  auto truncated = local_jump_code;
+  truncated[5] = load_prefix;
+  return single_jump(split) && single_jump(two) && single_jump(std::span(truncated).first<6>());
+}
+
+bool local_jumps() {
+  constexpr auto expected_cycles = 17U;
+  using blackfin::CodeSelection;
+  constexpr auto start = 0x1c00U;
+  constexpr auto first_join = start + 4U;
+  constexpr auto second_join = start + 12U;
+  constexpr auto exit = 0x1d00U;
+  const std::array spans{
+      blackfin::CodeSpan{.address = start, .bytes = std::as_bytes(std::span(local_jump_code))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const blackfin::CodeImage fixture{.identity = "local-jumps", .variants = variants};
+  constexpr auto extended = CodeSelection::extended_blocks;
+  constexpr blackfin::CompileOptions options{.selection = CodeSelection::complete_spans,
+                                             .stop_before = std::nullopt,
+                                             .retain_artifact = true};
+  const auto image = blackfin::Core::compile(fixture, options);
+  if (!image) { return false; }
+  const auto loaded = blackfin::Core::load(fixture, options, image->artifact());
+  const auto basic = blackfin::Core::compile(
+      fixture, {.selection = CodeSelection::basic_blocks, .stop_before = std::nullopt});
+  const auto stopped =
+      blackfin::Core::compile(fixture, {.selection = extended, .stop_before = first_join});
+  const auto limited = blackfin::Core::compile(
+      fixture, {.selection = extended, .block_instruction_limit = 2, .stop_before = std::nullopt});
+  if (!loaded || !basic || !stopped || !limited) { return false; }
+  blackfin::Core core;
+  for (const auto *bounded : {&*basic, &*limited, &*stopped}) {
+    core.install(*bounded, 0);
+    core.reset(start);
+    if (core.run(8).execution != ExecutionState::transfer || core.registers().pc != first_join ||
+        core.progress() != blackfin::Progress{.instructions = 1, .cycles = 5}) {
+      return false;
+    }
+  }
+  for (const auto *full : {&*image, &*loaded}) {
+    core.install(*full, 0);
+    core.reset(start);
+    auto regs = core.registers();
+    regs.values[static_cast<std::size_t>(Register::p1)] = exit;
+    core.set_registers(regs);
+    if (core.run_until(5).execution != ExecutionState::yielded ||
+        core.registers().pc != first_join || core.run(2).execution != ExecutionState::yielded ||
+        core.registers().pc != second_join || core.run(8).execution != ExecutionState::transfer ||
+        core.registers().pc != exit ||
+        core.progress() != blackfin::Progress{.instructions = 5, .cycles = expected_cycles} ||
+        reg(core.registers(), Register::r0) != 0 || reg(core.registers(), Register::r1) != 3 ||
+        reg(core.registers(), Register::r2) != 0 || reg(core.registers(), Register::r3) != 1) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool forward_targets() {
   constexpr auto far_entry = 0x1500U;
   constexpr auto overlap_entry = 0x1600U;
@@ -505,7 +597,7 @@ int main() {
       !cycle_deadlines(*image, guarded_conditional_entry, 1) || !extended_timing() ||
       !cycle_deadlines(*image, guarded_dsp_entry, signed_halfword_max) ||
       !guarded_dsp_loop(*image) || !guarded_call() || !guarded_direct_branches() ||
-      !guarded_loop_edge() || !forward_targets()) {
+      !guarded_loop_edge() || !local_jump_boundaries() || !local_jumps() || !forward_targets()) {
     std::cerr << "Blackfin cycle-counter test failed\n";
     return EXIT_FAILURE;
   }
