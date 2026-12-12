@@ -235,14 +235,24 @@ struct Core::Impl {
   Impl(Memory mapped_memory, const Io *io) noexcept : memory(mapped_memory, io) {}
 
   [[nodiscard]] bool
-  resolve_entry(std::uint32_t address, const NativeLookup &lookup, const NativeSpan *&resolved) {
-    if (redirect_uncovered_entry(state)) { return true; }
+  resolve_entry(std::uint32_t address, const NativeLookup &lookup, const NativeSpan *&span) {
+    // Only extended blocks may overlap another instruction at an even halfword.
+    if (span != nullptr &&
+        ((address & 1U) != 0 || installed->selection != CodeSelection::extended_blocks)) {
+      state.fault = {.reason = FaultReason::unprepared_entry, .address = address};
+      state.execution = ExecutionState::fault;
+      return false;
+    }
+    if (redirect_uncovered_entry(state)) {
+      span = nullptr;
+      return true;
+    }
     if (state.execution != ExecutionState::transfer || lookup.find == nullptr) { return false; }
-    resolved =
-        select_target(lookup.find(lookup.owner, address), address, lookup.images_stable_for_run);
-    if (resolved == nullptr) { return false; }
+    span = select_target(lookup.find(lookup.owner, address), address, lookup.images_stable_for_run);
+    if (span == nullptr) { return false; }
     state.execution = ExecutionState::yielded;
-    return true;
+    // A resolver may request a yield even when it supplies a valid target.
+    return yield == 0;
   }
 
   [[nodiscard]] const NativeSpan *
@@ -464,28 +474,17 @@ RunResult Core::run_with_limit(std::uint64_t instruction_budget,
   if (cycle) { cycle_budget = *cycle > initial_cycles ? *cycle - initial_cycles : 0; }
   state.execution = ExecutionState::yielded;
   NativeExecution execution(state, core.bus);
-  const NativeSpan *resolved{};
   while (remaining != 0 && core.yield == 0 &&
          state.progress.cycles - initial_cycles < cycle_budget) {
     const auto address = state.registers.pc;
-    const auto *span = std::exchange(resolved, nullptr);
-    auto admitted = span != nullptr;
-    if (!admitted && core.installed != nullptr) {
-      span = core.installed->find(address);
-      admitted = span != nullptr && span->accepts_entry(address);
+    const auto *span = core.installed == nullptr ? nullptr : core.installed->find(address);
+    if (span == nullptr || !span->accepts_entry(address)) {
+      if (!core.resolve_entry(address, lookup, span)) { break; }
+      if (span == nullptr) { continue; } // An interrupt redirected the PC.
     }
     const auto cycles_left = cycle_budget - (state.progress.cycles - initial_cycles);
-    const auto stop = admitted
-                          ? span->block.run_entered(execution, remaining, core.yield, cycles_left)
-                          : Stop::wrong_entry;
+    const auto stop = span->block.run_entered(execution, remaining, core.yield, cycles_left);
     if (stop == Stop::completed) { continue; }
-    // A linear scan may have consumed this halfword as part of an instruction.
-    // Give the consumer a chance to prepare the actual entry.
-    if (span == nullptr || (stop == Stop::wrong_entry && (address & 1U) == 0 &&
-                            core.installed->selection == CodeSelection::extended_blocks)) {
-      if (core.resolve_entry(address, lookup, resolved)) { continue; }
-      break;
-    }
     if (stop == Stop::idle) {
       state.execution = ExecutionState::waiting;
     } else if (stop != Stop::yielded) {

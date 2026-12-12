@@ -1862,3 +1862,67 @@ without compilation. Median offline throughput went from 1.280 to
 went from 1.725 to 1.705 ms, above the 1.451 ms budget. Median
 simulated misses went from 66 to 74. The masked case saves eight
 instructions, but the pattern shows no reliable real-time gain.
+
+### Dispatch after a successful lookup
+
+Compare `fac045b` with dispatch that enters the selected span in
+the same iteration. A successful lookup previously carried the span
+through another check of progress and the instruction budget. Lookup
+cannot retire instructions. Keep the yield check after installing the
+image and the interrupt poll at native entry. Check instruction
+exhaustion on a branch, a deadline crossed by the same branch, and
+resumption under both ownership modes.
+
+Build both cores with the same transfer benchmark on the i5-1135G7.
+Time five million blocks per ownership mode on CPU 2 and reverse
+the order on even pairs. The interior case enters at the second
+halfword of each independent image. An extra increment at the first
+halfword must never execute. The prefix case retains eight increments
+and a jump per block. Report medians of eight runs per build.
+
+| Transfer | Ownership | Host instructions before | After | Host cycles before | After |
+|---|---|---:|---:|---:|---:|
+| Short | Retain | 216.5 | 200.5 | 47.20 | 42.66 |
+| Short | Borrow | 188.5 | 172.5 | 42.42 | 38.07 |
+| Masked IVG10 | Retain | 260.5 | 242.5 | 59.66 | 56.03 |
+| Masked IVG10 | Borrow | 232.5 | 214.5 | 57.72 | 51.70 |
+| Interior | Retain | 265.5 | 245.5 | 59.46 | 52.12 |
+| Interior | Borrow | 237.5 | 217.5 | 53.74 | 45.88 |
+| Eight increments | Retain | 295.5 | 279.5 | 66.33 | 62.25 |
+| Eight increments | Borrow | 267.5 | 251.5 | 59.37 | 54.22 |
+
+Use SR-18 consumer `a46f87b`, firmware 1.02 and the three-note
+diagnostic ROM `0cbf1b9b` for the pattern comparison. Match the
+3,145 cached native object payloads across builds. Pin to CPU 0
+and run four pairs in alternating order. Compare the full timestamped
+SPORT stream and stereo float output byte for byte against the
+control after each timed run.
+
+All eight runs compiled zero blocks and matched 262,796 SPORT words
+and 133,509 stereo frames. Median host instructions fell from 14.623
+to 14.246 billion and median host cycles from 5.596 to 5.479 billion.
+Throughput increased from 1.272 to 1.305 times real time. Median
+simulated misses decreased from 56.5 to 43. The median of the four
+per-run 99th percentiles increased from 1.775 to 1.903 ms. Individual
+p99 values ranged from 1.492 to 2.149 ms before and 1.546 to 1.970 ms
+after. The lower instruction count did not establish a latency gain.
+
+For a separate integration check, use the consumer's `d4081faf`
+sound bank and a 120-byte drum rehearsal with 3,408 matching cached
+objects. Run the emulator on CPU 1 against a dummy JACK server on CPU 2
+at 44,100 Hz and 64 frames. The probe on CPU 6 measures from the MIDI
+frame to the first stereo magnitude of at least 0.0001. Each run had a
+memory lock warning, 28 MIDI events, zero drops, 12 detected attacks and
+zero preparation periods during live playback.
+
+| Build in run order | Render p99 (ms) | Missing periods | XRuns | Attack p99 (ms) |
+|---|---:|---:|---:|---:|
+| Before | 1.853 | 456 | 9 | 10.7154 |
+| After | 1.765 | 362 | 9 | 26.3909 |
+| After | 1.545 | 274 | 6 | 4.7619 |
+| Before | 1.892 | 521 | 11 | 25.9077 |
+
+Both revised runs missed fewer periods, but all four exceeded the
+1.451 ms render budget at p99. One revised run met the 5 ms onset
+target. Neither met the zero-XRun requirement. Hardware qualification
+remains open.
