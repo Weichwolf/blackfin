@@ -12,6 +12,19 @@ uses smaller workloads for CTest. Full workloads retire at least ten million
 Blackfin instructions. They use the public [core](../../include/blackfin/core.hpp)
 and [memory](../../include/blackfin/memory.hpp) interfaces.
 
+Pass `--ccen` with any workload to enable the guest cycle counter before
+execution. This starts CYCLES at `0xfffffff0` to exercise the carry into
+the live high word even in the short tests. The default uses the reset
+configuration with counting disabled. Both modes verify the counter and
+the unchanged CYCLES2 read latch against each kernel's expected cycle
+count outside the timed interval. K6 includes cycles spent in the handler.
+Keep the two CSV outputs separate when comparing the modes.
+
+```sh
+build/release/test/bench/blackfin-kernels --ccen --full-check
+build/release/test/bench/blackfin-kernels all --ccen
+```
+
 | Kernel | Workload | Verified results |
 | --- | --- | --- |
 | K1 | 64-tap causal FIR over 256 blocks of 1,024 samples | All Q1.15 samples and the contract SHA-256 |

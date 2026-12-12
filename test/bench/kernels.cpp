@@ -208,11 +208,14 @@ int main(int argc, char *argv[]) {
     std::string_view selected = "all";
     bool check = false;
     bool short_run = false;
+    bool count_cycles = false;
     for (auto *argument : std::span(argv, static_cast<std::size_t>(argc)).subspan(1)) {
       const std::string_view option(argument);
       if (option == "--check" || option == "--full-check") {
         check = true;
         short_run = option == "--check";
+      } else if (option == "--ccen") {
+        count_cycles = true;
       } else {
         selected = option;
       }
@@ -220,7 +223,7 @@ int main(int argc, char *argv[]) {
     const auto kernel_names = std::to_array<std::string_view>({"K1", "K2", "K3", "K4", "K5", "K6"});
     if (selected != "all" && std::ranges::find(kernel_names, selected) == kernel_names.end()) {
       throw std::runtime_error(
-          "Usage: blackfin-kernels [all|K1|K2|K3|K4|K5|K6] [--check|--full-check]");
+          "Usage: blackfin-kernels [all|K1|K2|K3|K4|K5|K6] [--ccen] [--check|--full-check]");
     }
     std::optional<Counters> counters;
     if (!check) {
@@ -234,8 +237,17 @@ int main(int argc, char *argv[]) {
     }
     for (std::size_t i = 0; i < workloads.size(); ++i) {
       if (selected == "all" || selected == kernel_names[i]) {
-        measure(
-            fixture(workloads[i], short_run), check, short_run, counters ? &*counters : nullptr);
+        auto workload = fixture(workloads[i], short_run);
+        if (count_cycles) {
+          auto &regs = workload.registers;
+          set_register(regs,
+                       blackfin::Register::syscfg,
+                       read_register(regs, blackfin::Register::syscfg) | cycle_counter_enable);
+          // Exercise low-word carry even on the short verification workloads.
+          constexpr auto initial_low = 0xfffffff0U;
+          set_register(regs, blackfin::Register::cycles, initial_low);
+        }
+        measure(workload, check, short_run, counters ? &*counters : nullptr);
       }
     }
   } catch (const std::exception &error) {

@@ -173,6 +173,49 @@ bool cycle_deadlines(const blackfin::NativeImage &image,
   return limited.progress == expected.progress && bounded.state() == stepped.state();
 }
 
+// Resume the same native span on both sides of a CCEN change. None of
+// these instructions reads CYCLES, so the visible CYCLES2 latch stays put.
+bool counter_resume(const blackfin::NativeImage &image) {
+  constexpr auto count = 15U;
+  constexpr auto ccen = 2U;
+  constexpr auto latch = 0x12345678U;
+  constexpr auto initial = 0xfffffffffffffffcULL;
+  blackfin::Core core;
+  core.install(image, 0);
+  for (const bool enabled : {false, true}) {
+    for (auto split = 1U; split < count; ++split) {
+      core.reset(register_run_entry);
+      auto registers = core.registers();
+      auto &values = registers.values;
+      if (enabled) { values[static_cast<std::size_t>(Register::syscfg)] |= ccen; }
+      values[static_cast<std::size_t>(Register::cycles)] = static_cast<std::uint32_t>(initial);
+      values[static_cast<std::size_t>(Register::cycles2)] = latch;
+      registers.cycles_high = static_cast<std::uint32_t>(initial >> 32U);
+      core.set_registers(registers);
+      const auto matches = [&core](std::uint64_t expected) {
+        const auto current = core.registers();
+        return reg(current, Register::cycles) == static_cast<std::uint32_t>(expected) &&
+               current.cycles_high == expected >> 32U && reg(current, Register::cycles2) == latch;
+      };
+      const auto first = core.run_until(split);
+      if (first.progress != blackfin::Progress{.instructions = split, .cycles = split} ||
+          !matches(enabled ? initial + split : initial)) {
+        return false;
+      }
+      registers = core.registers();
+      values[static_cast<std::size_t>(Register::syscfg)] ^= ccen;
+      core.set_registers(registers);
+      const auto second = core.run_until(count);
+      const auto rest = count - split;
+      if (second.progress != blackfin::Progress{.instructions = rest, .cycles = rest} ||
+          !matches(initial + (enabled ? split : rest))) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 bool register_run_boundaries(const blackfin::NativeImage &image) {
   constexpr auto counter_low = 0xfffffffdU;
   blackfin::Core core;
@@ -680,7 +723,7 @@ int main() {
   if (!image || !read_counter(*image) || !nominal_timing(*image) ||
       !cycle_deadlines(*image, entry) || !cycle_deadlines(*image, timing_entry) ||
       !cycle_deadlines(*image, register_run_entry) || !register_run_boundaries(*image) ||
-      !cycle_deadlines(*image, guarded_conditional_entry) ||
+      !counter_resume(*image) || !cycle_deadlines(*image, guarded_conditional_entry) ||
       !cycle_deadlines(*image, guarded_conditional_entry, 1) || !extended_timing() ||
       !cycle_deadlines(*image, guarded_dsp_entry, signed_halfword_max) ||
       !guarded_dsp_loop(*image) || !guarded_call() || !guarded_direct_branches() ||
