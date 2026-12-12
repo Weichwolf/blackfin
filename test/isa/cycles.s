@@ -114,3 +114,14 @@
 .Llong_join:
   R3 += 1;
   JUMP (P1);
+
+.section .text.indirect,"ax",@progbits
+  P0 = R0;
+  R1 += 1;
+  CALL (P0);
+  P0 = R0;
+  R1 += 1;
+  JUMP (PC + P0);
+  R0 += 1;
+  R1 += 1;
+  RTS;

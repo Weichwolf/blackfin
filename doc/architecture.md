@@ -133,7 +133,11 @@ The scalar instruction then sees the exact guest PC and cycle count for I/O,
 a mapped-write notification or a fault.
 The last instruction in a run may be a conditional branch. The guard
 allows enough cycles for either outcome, and retirement uses the actual
-branch timing and the actual next PC.
+branch timing and the actual next PC. A jump, call or RTS can also
+finish the run. Resolve a register target after the prefix, adding
+the transfer PC for PC-relative addressing. If the address is odd,
+retire only the prefix and report the fault at the transfer PC. Check
+alignment before updating RETS or decrementing a loop counter.
 Entry inside the run and a guard that fails both use individual
 instruction retirement.
 
