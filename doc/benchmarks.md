@@ -2004,3 +2004,52 @@ billion. The median before that transition rose from 1.044 to 1.052
 billion. The stereo reference and sampled guest counters, PC and event
 registers were identical between builds. See the
 [replay protocol](https://github.com/Weichwolf/sr18-emu/issues/412).
+
+### Primary variant storage and secondary transfers
+
+Compare `4e4766d` with a trial that moves the first prepared variant
+into the image header and stores the remaining variants separately.
+This saves one allocation in the single-variant case. The trial favors
+the first variant ID and the first instruction of the primary span.
+Keep both compiler hints in the trial. Without them the short borrowed
+case takes 159.5 retired instructions per block.
+
+Use logical CPU 2, eight pairs with alternating order and five million
+blocks per mode. Use the existing transfer workloads and add
+[`--secondary`](../test/bench/README.md#native-transfers) to exercise
+a successful lookup past a different first variant. Each pair uses
+the same benchmark source. The table reports median host counts per
+block for borrowed images.
+
+| Case | Original instructions | Trial instructions | Original cycles | Trial cycles |
+|---|---:|---:|---:|---:|
+| Short | 158.5 | 157.5 | 32.02 | 30.80 |
+| Masked IVG10 | 158.5 | 157.5 | 32.28 | 31.95 |
+| Interior | 214.5 | 225.5 | 44.07 | 47.35 |
+| Prefix | 242.5 | 241.5 | 51.98 | 52.92 |
+| Secondary variant | 167.5 | 166.5 | 33.74 | 33.90 |
+
+With ownership retained at each transfer the instruction deltas are
+identical. Secondary lookup in that mode changed from 195.5 to 194.5
+instructions and from 38.78 to 38.31 cycles.
+
+For the consumer test use [SR-18 PR 419](https://github.com/Weichwolf/sr18-emu/pull/419),
+firmware 1.02, the second packet sweep at origin 192128, and warm
+compiler-specific caches. Pin the reference process to CPU 1. Replay
+in original, trial, trial, original order. Exclude boot from the
+per-period wall times. All 23,052 guest observations match in frame,
+cycles, instructions, PC and the three event registers. Every run has
+zero compilations and identical PCM over 1,475,264 stereo frames,
+SHA-256 `e607625f0824d982bce83e0f2d23a6b08eda25563b0084516b44e68edcd8231f`.
+
+| Run | Render seconds | Render p99 (ms) | Periods over 64/44100 s |
+|---|---:|---:|---:|
+| Original 1 | 24.9544 | 1.772 | 534 |
+| Trial 1 | 24.7597 | 1.800 | 639 |
+| Trial 2 | 24.7648 | 1.583 | 419 |
+| Original 2 | 24.7734 | 1.630 | 484 |
+
+Discard the layout trial. Its mean render time decreased by 0.41%,
+but it added eleven instructions to interior transfers and showed
+no consistent reduction in deadline misses. These are offline render
+durations. The test does not measure JACK XRuns.

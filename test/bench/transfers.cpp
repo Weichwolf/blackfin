@@ -45,7 +45,8 @@ constexpr auto with_prefix(std::array<std::uint8_t, 2> jump) {
   return bytes;
 }
 
-NativeImage prepare(std::uint32_t address, std::span<const std::uint8_t> code, bool interior) {
+NativeImage
+prepare(std::uint32_t address, std::span<const std::uint8_t> code, bool interior, bool secondary) {
   // Enter after an extra R0 += 1. Executing it would invalidate the final count.
   std::vector<std::uint8_t> extended;
   if (interior) {
@@ -55,8 +56,13 @@ NativeImage prepare(std::uint32_t address, std::span<const std::uint8_t> code, b
     address -= 2;
   }
   const std::array spans{CodeSpan{.address = address, .bytes = std::as_bytes(code)}};
-  const std::array variants{CodeVariant{.id = 0, .spans = spans}};
-  auto result = Core::compile({.identity = "transfer", .variants = variants});
+  // The other variant has no jump. Selecting it by mistake cannot finish a lap.
+  const std::array alternate{
+      CodeSpan{.address = address, .bytes = std::as_bytes(std::span(increment))}};
+  const std::array variants{CodeVariant{.id = 1, .spans = alternate},
+                            CodeVariant{.id = 0, .spans = spans}};
+  const auto selected = std::span<const CodeVariant>(variants).subspan(secondary ? 0 : 1);
+  auto result = Core::compile({.identity = "transfer", .variants = selected});
   if (!result) { throw std::runtime_error(result.error().detail); }
   return std::move(*result);
 }
@@ -114,6 +120,7 @@ int main(int argc, char **argv) {
     bool prefix = false;
     bool masked = false;
     bool interior = false;
+    bool secondary = false;
     for (const auto *arg : args) {
       if (std::string_view(arg) == "--check") {
         check = true;
@@ -123,9 +130,11 @@ int main(int argc, char **argv) {
         masked = true;
       } else if (std::string_view(arg) == "--interior") {
         interior = true;
+      } else if (std::string_view(arg) == "--secondary") {
+        secondary = true;
       } else {
         throw std::runtime_error(
-            "Usage: blackfin-transfers [--check] [--prefix] [--masked] [--interior]");
+            "Usage: blackfin-transfers [--check] [--prefix] [--masked] [--interior] [--secondary]");
       }
     }
     // One or eight R0 += 1 instructions followed by JUMP.S to the other image.
@@ -133,14 +142,15 @@ int main(int argc, char **argv) {
     constexpr auto backward = std::to_array<std::uint8_t>({0x08, 0x64, 0xf7, 0x2f});
     constexpr auto long_forward = with_prefix({0x08, 0x20});
     constexpr auto long_backward = with_prefix({0xe8, 0x2f});
-    Images images = prefix ? Images{.forward = prepare(first, long_forward, interior),
-                                    .backward = prepare(long_target, long_backward, interior),
-                                    .second = long_target,
-                                    .increments = prefix_size}
-                           : Images{.forward = prepare(first, forward, interior),
-                                    .backward = prepare(short_target, backward, interior),
-                                    .second = short_target,
-                                    .increments = 1};
+    Images images =
+        prefix ? Images{.forward = prepare(first, long_forward, interior, secondary),
+                        .backward = prepare(long_target, long_backward, interior, secondary),
+                        .second = long_target,
+                        .increments = prefix_size}
+               : Images{.forward = prepare(first, forward, interior, secondary),
+                        .backward = prepare(short_target, backward, interior, secondary),
+                        .second = short_target,
+                        .increments = 1};
     if (!check) {
       std::cout << "mode,blocks,seconds,host_instructions_per_block,host_cycles_per_block\n";
     }

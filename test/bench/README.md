@@ -101,3 +101,10 @@ jump destination with an extra `R0 += 1`. Neither that instruction
 nor its cycle may retire. The same PC, R0 and progress checks apply
 in both ownership modes. Combine with `--prefix` or `--masked` to
 measure interior transfers under those conditions.
+
+Use `blackfin-transfers --secondary` to place the requested variant
+(ID 0) second in each image. The first variant (ID 1) contains only
+an increment. It cannot reach the other image. This isolates the
+cost of lookup beyond the first variant and checks the same cycle
+deadline, PC and instruction count in both ownership modes. Combine
+with `--interior`, `--prefix` or `--masked` to exercise those paths.

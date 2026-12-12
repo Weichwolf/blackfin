@@ -102,6 +102,44 @@ bool check_sparse_variant() {
   return true;
 }
 
+bool check_variant_selection() {
+  // Nonmonotonic IDs exercise the inline variant and both ends of the remainder.
+  constexpr auto ids = std::to_array<std::uint32_t>({7, 2, 5});
+  constexpr auto stride = 2U;
+  const auto bytes = std::as_bytes(std::span(infinite));
+  const std::array spans{blackfin::CodeSpan{.address = entry, .bytes = bytes},
+                         blackfin::CodeSpan{.address = entry + stride, .bytes = bytes},
+                         blackfin::CodeSpan{.address = entry + (2 * stride), .bytes = bytes}};
+  std::array<blackfin::CodeVariant, ids.size()> variants{};
+  for (std::size_t i = 0; i < variants.size(); ++i) {
+    variants[i] = {.id = ids[i], .spans = std::span(spans).subspan(i, 1)};
+  }
+  const blackfin::CodeImage input{.identity = "variants", .variants = variants};
+  const auto compiled =
+      blackfin::Core::compile(input, {.stop_before = std::nullopt, .retain_artifact = true});
+  if (!compiled) { return false; }
+  const auto loaded = blackfin::Core::load(input, {}, compiled->artifact());
+  if (!loaded) { return false; }
+  blackfin::Core core;
+  for (const auto *image : {&*compiled, &*loaded}) {
+    for (std::size_t i = 0; i < variants.size(); ++i) {
+      core.reset(spans[i].address);
+      core.install(*image, ids[i]);
+      const auto saved = core.save();
+      core.install(*image, ids[(i + 1) % ids.size()]);
+      core.restore(saved);
+      if (core.run(1).progress.instructions != 1 || core.registers().pc != spans[i].address) {
+        return false;
+      }
+    }
+  }
+  for (auto duplicate : {ids.front(), ids[1]}) {
+    variants.back().id = duplicate;
+    if (blackfin::Core::compile(input)) { return false; }
+  }
+  return true;
+}
+
 bool run_image() {
   const std::array spans{
       blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(first))},
@@ -1261,8 +1299,8 @@ bool check_interrupt_latched_by_read() {
 }
 
 int main() try {
-  if (!run_images_after_compile_threads_exit() || !run_image() || !check_sparse_variant() ||
-      !reject_invalid_memory() || !check_memory_fault_and_rebind() ||
+  if (!run_images_after_compile_threads_exit() || !run_image() || !check_variant_selection() ||
+      !check_sparse_variant() || !reject_invalid_memory() || !check_memory_fault_and_rebind() ||
       !check_fixed_reads_and_mapped_relocation() || !check_short_guards() ||
       !check_trailing_return() || !check_register_deadline_without_ram() ||
       !check_guarded_read_prefix() || !check_intermediate_state_at_read() ||
