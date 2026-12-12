@@ -68,10 +68,14 @@ std::uint32_t &reg(blackfin::Registers &registers, Register name) noexcept {
 }
 
 bool check_sparse_variant() {
-  // Reverse order, a gap and a final span near the top of the address space.
+  // Exercise both sides of the inline span boundary and gaps in the sorted tail.
+  constexpr auto adjacent = entry + 2U;
+  constexpr auto middle = entry + 0x100U;
   constexpr auto high = 0xfffffffcU;
   const auto code = std::as_bytes(std::span(infinite));
   const std::array spans{blackfin::CodeSpan{.address = high, .bytes = code},
+                         blackfin::CodeSpan{.address = middle, .bytes = code},
+                         blackfin::CodeSpan{.address = adjacent, .bytes = code},
                          blackfin::CodeSpan{.address = entry, .bytes = code}};
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
   const blackfin::CodeImage input{.identity = "sparse", .variants = variants};
@@ -81,13 +85,14 @@ bool check_sparse_variant() {
   const auto loaded = blackfin::Core::load(input, {}, original->artifact());
   if (!loaded) { return false; }
   for (const auto *image : {&*original, &*loaded}) {
-    for (const auto address : {entry, high}) {
+    for (const auto address : {entry, adjacent, middle, high}) {
       const blackfin::CodeLocation location{.variant = 0, .address = address};
       if (!image->accepts_entry(location) || image->prepared_span_size(location) != code.size()) {
         return false;
       }
     }
-    for (const auto address : {0U, entry - 2, entry + 2, high - 2, high + 2}) {
+    for (const auto address :
+         {0U, entry - 2, adjacent + 2, middle - 2, middle + 2, high - 2, high + 2}) {
       const blackfin::CodeLocation location{.variant = 0, .address = address};
       if (image->accepts_entry(location) || image->prepared_span_size(location) != 0) {
         return false;
