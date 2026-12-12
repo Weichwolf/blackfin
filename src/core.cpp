@@ -146,17 +146,17 @@ struct NativeSpan {
 struct NativeVariant {
   std::uint32_t id;
   CodeSelection selection;
-  // Reject transfers outside the sorted spans before touching their storage.
-  std::uint32_t first{};
-  std::uint32_t end{};
-  std::vector<NativeSpan> spans;
+  // Single-block images need no second allocation or pointer chase on entry.
+  NativeSpan primary;
+  std::uint32_t end;
+  std::vector<NativeSpan> rest;
 
   [[nodiscard]] const NativeSpan *find(std::uint32_t address) const noexcept {
-    if (address < first || address >= end) { return nullptr; }
-    if (spans.size() == 1) { return &spans.front(); }
+    if (address < primary.first || address >= end) { return nullptr; }
+    if (address < primary.end) { return &primary; }
     const auto position = std::ranges::partition_point(
-        spans, [address](const NativeSpan &span) { return span.first <= address; });
-    if (position == spans.begin()) { return nullptr; }
+        rest, [address](const NativeSpan &span) { return span.first <= address; });
+    if (position == rest.begin()) { return nullptr; }
     const auto &span = *std::prev(position);
     return address < span.end ? &span : nullptr;
   }
@@ -165,32 +165,36 @@ struct NativeVariant {
 template <typename Prepare>
 std::expected<NativeVariant, PreparationError>
 prepare_variant(const CodeVariant &specification, const CompileOptions &options, Prepare &prepare) {
-  if (specification.spans.empty()) {
-    return std::unexpected(
-        PreparationError{.address = 0, .detail = "Blackfin code variant requires a span"});
-  }
   auto spans = std::vector(specification.spans.begin(), specification.spans.end());
   std::ranges::sort(spans, {}, &CodeSpan::address);
-  NativeVariant variant{.id = specification.id, .selection = options.selection, .spans = {}};
-  variant.spans.reserve(spans.size());
+  std::optional<NativeVariant> variant;
   for (auto span : spans) {
     if (options.selection != CodeSelection::complete_spans) {
       const auto selected = select_block(span, options);
       if (!selected) { return std::unexpected(selected.error()); }
       span = *selected;
     }
-    if (!variant.spans.empty() && span.address < variant.spans.back().end) {
+    if (variant && span.address < variant->end) {
       return std::unexpected(
           PreparationError{.address = span.address, .detail = "Blackfin code spans overlap"});
     }
     auto block = prepare(span.address, span.bytes);
     if (!block) { return std::unexpected(block.error()); }
     const auto end = span.address + static_cast<std::uint32_t>(span.bytes.size());
-    variant.spans.push_back({.first = span.address, .end = end, .block = std::move(*block)});
+    NativeSpan prepared{.first = span.address, .end = end, .block = std::move(*block)};
+    if (!variant) {
+      variant.emplace(specification.id, options.selection, std::move(prepared), end);
+      variant->rest.reserve(spans.size() - 1);
+    } else {
+      variant->rest.push_back(std::move(prepared));
+      variant->end = end;
+    }
   }
-  variant.first = variant.spans.front().first;
-  variant.end = variant.spans.back().end;
-  return variant;
+  if (!variant) {
+    return std::unexpected(
+        PreparationError{.address = 0, .detail = "Blackfin code variant requires a span"});
+  }
+  return std::move(*variant);
 }
 
 template <typename Prepare>
@@ -222,7 +226,8 @@ struct NativeImage::Impl {
         variants(std::move(prepared)),
         artifact(std::move(bytes)) {
     for (const auto &variant : variants) {
-      for (const auto &span : variant.spans) { report.native_bytes += span.block.native_size(); }
+      report.native_bytes += variant.primary.block.native_size();
+      for (const auto &span : variant.rest) { report.native_bytes += span.block.native_size(); }
     }
   }
 
@@ -445,8 +450,8 @@ Core::Impl::select_target(NativeTarget target, std::uint32_t address, bool borro
     if (match == variants.end()) { return nullptr; }
     selected = &*match;
   }
-  const auto *span = &selected->spans.front();
-  if (selected->first != address) {
+  const auto *span = &selected->primary;
+  if (span->first != address) {
     span = selected->find(address);
     if (span == nullptr || !span->accepts_entry(address)) { return nullptr; }
   }

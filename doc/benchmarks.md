@@ -1926,3 +1926,52 @@ Both revised runs missed fewer periods, but all four exceeded the
 1.451 ms render budget at p99. One revised run met the 5 ms onset
 target. Neither met the zero-XRun requirement. Hardware qualification
 remains open.
+
+### Inline storage for the first span
+
+Compare against `86292a6` on the i5-1135G7. A native variant keeps
+its lowest-address span beside the variant ID. Only additional spans
+need a vector allocation. The lookup checks the full range before
+the inline span, then searches the sorted remainder. A gap before
+the second span still returns a miss. The compiled and reloaded
+sparse-image test covers four reverse-ordered spans with an adjacent
+pair, internal gaps and an entry near the end of the address space.
+
+Build the same transfer benchmark for each core. Pin it to CPU 2,
+use five million blocks per ownership mode and reverse the build
+order on even pairs. The table reports median host cycles per block
+over eight pairs. A separate native compilation ran on CPU 3.
+
+| Transfer | Retain before | Retain after | Borrow before | Borrow after |
+|---|---:|---:|---:|---:|
+| Short | 38.45 | 36.60 | 33.93 | 32.09 |
+| Masked IVG10 | 53.74 | 52.39 | 49.25 | 49.87 |
+| Interior | 52.61 | 49.24 | 47.19 | 44.46 |
+| Prefix | 60.20 | 58.52 | 52.97 | 54.20 |
+
+Interior entry retires four fewer host instructions per block under
+both ownership modes. The other instruction counts are unchanged.
+The borrowed masked and prefix cases took more cycles in this series.
+
+Build a separate SR-18 diagnostic image from the
+[401 stereo refit](https://github.com/Weichwolf/sr18-emu/pull/409)
+with the three-strike benchmark pattern. Its SHA-256 is
+`988c03c49caf07bf3a60531b32ecc7e212f68bb2bcf1effd8da3f9daf5eedeee`.
+Run firmware 1.02 on CPU 0 with the same host build settings and
+a warm compiler-specific cache. Alternate the builds in four pairs,
+reversing the order in the middle two. Each prepared pass matched
+the demand run and the independent original-core reference for
+262,796 cycle-stamped SPORT0 words and 133,509 stereo float frames.
+
+| Median per run | Before | After |
+|---|---:|---:|
+| Host instructions (billions) | 13.44320 | 13.44247 |
+| Host cycles (billions) | 5.363 | 5.198 |
+| Playback speed relative to real time | 1.3255 | 1.3695 |
+| Render p99 (ms) | 1.8545 | 1.5305 |
+| Simulated missed periods | 148.5 | 30.5 |
+
+The four revised runs missed 34, 27, 43 and 3 simulated periods.
+The CPU cycle reduction is about 3.1% in this series. The timing
+measurements vary across runs and still exceed the 1.451 ms
+budget at the median p99. This benchmark cannot certify a live host.
