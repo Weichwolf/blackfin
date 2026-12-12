@@ -638,6 +638,47 @@ bool check_lookup_boundaries(blackfin::Core &core,
   return true;
 }
 
+bool check_transfer_limits(blackfin::Core &core,
+                           const blackfin::NativeImage &source,
+                           blackfin::NativeLookup lookup,
+                           unsigned &calls,
+                           std::uint32_t destination) {
+  // Retire the branch exactly at the instruction limit, well before the
+  // deadline. Resolve only when the next slice can actually enter the target.
+  for (const bool borrow : {false, true}) {
+    core.reset(entry);
+    core.install(source, 0);
+    calls = 0;
+    auto limited = lookup;
+    limited.images_stable_for_run = borrow;
+    const auto branch = core.run_until(20, 2, limited);
+    if (branch.execution != ExecutionState::yielded || calls != 0 ||
+        branch.progress != blackfin::Progress{.instructions = 2, .cycles = 6} ||
+        core.registers().pc != destination) {
+      return false;
+    }
+    const auto next = core.run_until(20, 1, limited);
+    if (next.execution != ExecutionState::yielded || calls != 1 ||
+        next.progress != blackfin::Progress{.instructions = 1, .cycles = 1} ||
+        core.registers().pc != destination + 2) {
+      return false;
+    }
+    // With only the jump left in the installed span, crossing the cycle
+    // deadline must also suppress the lookup.
+    core.reset(entry);
+    core.install(source, 0);
+    calls = 0;
+    if (core.run(1).progress.cycles != 1) { return false; }
+    const auto crossed = core.run_until(2, 2, limited);
+    if (crossed.execution != ExecutionState::yielded || calls != 0 ||
+        crossed.progress != blackfin::Progress{.instructions = 1, .cycles = 5} ||
+        core.registers().pc != destination) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool check_lookup_yield(blackfin::Core &core,
                         const blackfin::NativeImage &source,
                         std::uint32_t destination,
@@ -800,6 +841,9 @@ bool check_native_transfer_lookup() {
     }
   }
   resolver.target.variant = 4;
+  if (!check_transfer_limits(core, *first_image, lookup, resolver.calls, destination)) {
+    return false;
+  }
   if (!check_lookup_yield(core, *first_image, destination, *second_image)) { return false; }
   if (!check_lookup_boundaries(core, *first_image, lookup, destination)) { return false; }
   begin();

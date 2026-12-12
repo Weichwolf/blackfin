@@ -94,3 +94,10 @@ the bit is still latched at the end, in addition to the normal PC,
 register and progress checks. The option combines with `--prefix`
 and `--check`. Compare the same executable without `--masked` to
 measure transfers without a pending event.
+
+Use `blackfin-transfers --interior` to exercise lookup at a decoded
+instruction inside a span. Each image starts two bytes before the
+jump destination with an extra `R0 += 1`. Neither that instruction
+nor its cycle may retire. The same PC, R0 and progress checks apply
+in both ownership modes. Combine with `--prefix` or `--masked` to
+measure interior transfers under those conditions.

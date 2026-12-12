@@ -86,9 +86,13 @@ For cycle-limited runs, the consumer can supply a `NativeLookup` that returns
 an already prepared image and variant for an uncovered destination. The
 lookup can check that the image's instruction bytes still match board memory.
 The core requires a decoded instruction start at that address and continues
-under the same instruction budget and cycle deadline. It carries the selected
-span into the next iteration and polls for interrupts before entering native
-code. A declined or invalid lookup leaves the transfer for the caller to handle.
+under the same instruction budget and cycle deadline. The dispatcher installs
+a valid result and checks the yield flag before entering it in the same
+iteration. The lookup retires no guest instructions and consumes no guest
+cycles. A yield therefore leaves the selected image installed at its first
+unexecuted instruction. Native entry still polls for interrupts. An interrupt
+that redirects the PC before lookup restarts dispatch at the vector.
+A declined or invalid lookup leaves the transfer for the caller to handle.
 If the lookup keeps every returned image handle alive and unchanged until
 `run_until` returns, it can set `images_stable_for_run`. The core then borrows
 intermediate handles, retains the last selected image at return, and retains
