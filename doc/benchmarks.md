@@ -1252,3 +1252,61 @@ Latency uses detected attacks only. The second candidate run reached
 447 periods of backlog and missed six attacks. Both versions exceed
 the 1.451 ms render deadline and the 5 ms latency target. The kernel
 improvement leaves live performance unresolved.
+
+### Experiment with immediate entry after lookup (rejected)
+
+A prepared audible pattern run on `ec2933a` sampled user-mode cycles
+after boot at a period of 400,009. Match native entry ranges to the
+linked objects and restrict the samples to the prepared interval.
+Of 14,389 samples, 67.0% fell in generated code, 23.4% in
+`Core::run_with_limit`, 5.3% in the consumer lookup callback and 1.3%
+in PCM conversion. These are sampled costs, including inlined work.
+
+The candidate resolves an uncovered target and calls its native
+block in the same iteration. This avoids another trip through the budget and span selection
+logic. Exercise an alternate instruction at the second halfword of
+a wide instruction. Check zero budget, an odd PC, all three selection
+modes and resumption after a one-instruction budget. Only extended
+blocks admit the alternate entry. The existing tests cover requests
+to yield during lookup, interrupt redirection and exact cycle deadlines.
+
+Run `blackfin-transfers` on CPU 2 with five million blocks per mode.
+Alternate order between each pair and compare with `ec2933a`.
+The medians for 16 pairs were as follows.
+
+| Ownership | Instructions per block, control → candidate | Cycles per block, control → candidate |
+| --- | ---: | ---: |
+| Retain | 226 → 219 | 51.58 → 51.50 |
+| Borrow | 200 → 190 | 44.36 → 45.33 |
+
+A shorter six-pair run during concurrent compilation had higher candidate
+cycle counts for both modes. The reduction in instructions did not
+translate into consistent cycle savings.
+
+For the prepared firmware pattern, alternate four pairs on CPU 0 with
+1,315 post-boot periods each at 44.1 kHz and 64 frames. Each run loaded
+2,952 objects without compilation and matched all 262,796 timed SPORT0
+words and 133,509 stereo frames. A separate twelve-strike replay matched
+748,628 timed words. All embedded ELF objects matched across builds in
+both the pattern and expanded 3,212-object caches.
+
+| Version | Median host instructions (G) | Median host cycles (G) | Median of run p99 (ms) | Late periods / 5,260 |
+| --- | ---: | ---: | ---: | ---: |
+| Control | 15.4699 | 5.8684 | 1.917 | 426 |
+| Immediate | 15.3891 | 5.9304 | 2.038 | 482 |
+
+The isolated synchronous JACK dummy server reported a memory lock
+warning. Preload 484 additional blocks before activation. Each run
+accepted all 28 MIDI events with zero preparation periods. Detect attacks
+above 0.0001 within 100 ms. Latency only covers detected attacks.
+
+| Run | Periods | Missing audio | XRuns | Render p99 µs | Attacks / 12 | Logical latency p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control 1 | 4,858 | 4,438 | 77 | 3,396 | 3 | 88.144 |
+| Immediate 1 | 4,912 | 4,335 | 83 | 2,410 | 2 | 12.834 |
+| Immediate 2 | 4,888 | 2,888 | 124 | 2,376 | 10 | 43.810 |
+| Control 2 | 4,898 | 4,897 | 90 | 2,643 | 0 | — |
+
+The second control capture was silent. The host had concurrent CPU
+load and both versions missed the live targets. Keep the existing
+dispatch loop and the new regression test for overlapping entries.
