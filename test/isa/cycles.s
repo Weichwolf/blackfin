@@ -59,12 +59,18 @@
   JUMP (P1);
 
 .section .text.guarded_conditional,"ax",@progbits
+  .rept 9
+  R4 += 1;
+  .endr
   R0 += 1;
   CC = R0 == 2;
   IF CC JUMP .Lconditional_taken;
   R1 += 2;
+  R3 += 1;
 .Lconditional_taken:
   R2 += 4;
+  R2 += 1;
+  R1 += 3;
 
 .section .text.guarded_direct,"ax",@progbits
   R0 += 1;

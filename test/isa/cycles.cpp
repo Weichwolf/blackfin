@@ -58,8 +58,11 @@ constexpr auto register_run_code = std::to_array<std::uint8_t>({
     0x0b, 0x64, 0x0b, 0x64, 0x0b, 0x64, 0x0b, 0x64, 0x0b, 0x64, 0x0b, 0x64,
     0x0b, 0x64, 0x00, 0xc3, 0x01, 0x21, 0x00, 0xc3, 0x41, 0x21,
 });
-constexpr auto guarded_conditional_code =
-    std::to_array<std::uint8_t>({0x08, 0x64, 0x10, 0x0c, 0x02, 0x18, 0x11, 0x64, 0x22, 0x64});
+constexpr auto guarded_conditional_code = std::to_array<std::uint8_t>({
+    0x0c, 0x64, 0x0c, 0x64, 0x0c, 0x64, 0x0c, 0x64, 0x0c, 0x64, 0x0c, 0x64,
+    0x0c, 0x64, 0x0c, 0x64, 0x0c, 0x64, 0x08, 0x64, 0x10, 0x0c, 0x03, 0x18,
+    0x11, 0x64, 0x0b, 0x64, 0x22, 0x64, 0x0a, 0x64, 0x19, 0x64,
+});
 constexpr auto guarded_direct_code =
     std::to_array<std::uint8_t>({0x08, 0x64, 0x00, 0x93, 0x00, 0xe3, 0x05, 0x00, 0x11, 0x64,
                                  0x0b, 0x64, 0x03, 0x20, 0x22, 0x64, 0x10, 0x00, 0x00, 0x00});
@@ -373,6 +376,36 @@ bool guarded_call() {
   start(*stop_at_join, 0);
   return core.run(16).execution == ExecutionState::transfer && core.registers().pc == join &&
          reg(core.registers(), Register::r1) == 0;
+}
+
+bool conditional_join(const blackfin::NativeImage &image) {
+  constexpr auto short_entry = guarded_conditional_entry + 18U;
+  constexpr auto join = short_entry + 10U;
+  constexpr auto interior = join + 2U;
+  constexpr auto exit = guarded_conditional_entry + guarded_conditional_code.size();
+  blackfin::Core core;
+  core.install(image, 0);
+  constexpr blackfin::Progress taken_path{.instructions = 15, .cycles = 23};
+  constexpr blackfin::Progress fallthrough{.instructions = 17, .cycles = 17};
+  for (const bool taken : {false, true}) {
+    core.reset(guarded_conditional_entry);
+    auto registers = core.registers();
+    registers.values[static_cast<std::size_t>(Register::r0)] = taken ? 1U : 0U;
+    core.set_registers(registers);
+    const auto result = core.run(32);
+    // Eleven ALU operations, a 9/1-cycle branch, an optional pair and a three-op suffix.
+    const auto expected = taken ? taken_path : fallthrough;
+    if (result.execution != ExecutionState::transfer || result.progress != expected ||
+        core.registers().pc != exit || reg(core.registers(), Register::r1) != (taken ? 3U : 5U) ||
+        reg(core.registers(), Register::r2) != 5U || reg(core.registers(), Register::r4) != 9U ||
+        reg(core.registers(), Register::r3) != (taken ? 0U : 1U)) {
+      return false;
+    }
+  }
+  return cycle_deadlines(image, guarded_conditional_entry) &&
+         cycle_deadlines(image, guarded_conditional_entry, 1) &&
+         cycle_deadlines(image, short_entry) && cycle_deadlines(image, short_entry, 1) &&
+         cycle_deadlines(image, join) && cycle_deadlines(image, interior);
 }
 
 bool guarded_direct_branches() {
@@ -845,8 +878,7 @@ int main() {
   if (!image || !read_counter(*image) || !nominal_timing(*image) ||
       !cycle_deadlines(*image, entry) || !cycle_deadlines(*image, timing_entry) ||
       !cycle_deadlines(*image, register_run_entry) || !register_run_boundaries(*image) ||
-      !counter_resume(*image) || !cycle_deadlines(*image, guarded_conditional_entry) ||
-      !cycle_deadlines(*image, guarded_conditional_entry, 1) || !extended_timing() ||
+      !counter_resume(*image) || !conditional_join(*image) || !extended_timing() ||
       !cycle_deadlines(*image, guarded_dsp_entry, signed_halfword_max) ||
       !guarded_dsp_loop(*image) || !guarded_call() || !guarded_direct_branches() ||
       !store_pair_boundaries() || !guarded_loop_edge() || !local_jump_boundaries() ||
