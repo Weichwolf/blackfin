@@ -133,7 +133,11 @@ The scalar and grouped paths use the same masks and sign extension.
 Moves involving loop registers, privileged registers or the cycle
 counter still end the run. The native guard checks the instruction
 and cycle budgets, the timer deadline and active hardware
-loop bottoms. A run can retire an active loop bottom at its final
+loop bottoms. For each loop, the guard first compares the bottom
+address with the range requiring scalar retirement. It reads the
+counter only for a bottom in that range. An expired loop can retain
+its bottom address, so a zero counter continues to the next check.
+A run can retire an active loop bottom at its final
 instruction if the decoder found that bottom in a loop setup, the run
 contains a store or its final instruction is a MAC. Each grouped transfer
 checks alignment and the bounds of the eligible RAM windows. A load

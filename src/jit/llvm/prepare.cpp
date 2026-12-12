@@ -263,6 +263,11 @@ private:
   void
   instruction(std::uint32_t address, const Instruction &decoded, llvm::BasicBlock *entry = nullptr);
   std::uint32_t guarded_run(std::uint32_t address, std::span<const Instruction> decoded);
+  void guard_loop_bottom(unsigned index,
+                         std::uint32_t address,
+                         std::uint32_t length,
+                         llvm::BasicBlock *next,
+                         llvm::BasicBlock *scalar);
   llvm::Value *location(Register reg);
   llvm::Value *read(Register reg);
   void write(Register reg, llvm::Value *value);
@@ -2351,6 +2356,24 @@ llvm::Value *Lowering::guarded_target(std::uint32_t address,
   return destination;
 }
 
+void Lowering::guard_loop_bottom(unsigned index,
+                                 std::uint32_t address,
+                                 std::uint32_t length,
+                                 llvm::BasicBlock *next,
+                                 llvm::BasicBlock *scalar) {
+  auto *const relative_bottom =
+      builder_.CreateSub(read(loop_register(Register::lb0, index)), builder_.getInt32(address));
+  auto *const outside_run = builder_.CreateICmpUGE(relative_bottom, builder_.getInt32(length));
+  // Only an in-range bottom needs a counter check. An expired loop
+  // can leave its bottom register pointing into this run.
+  auto *const count =
+      llvm::BasicBlock::Create(builder_.getContext(), "loop.count", function_, exit_);
+  probable_branch(outside_run, next, count);
+  builder_.SetInsertPoint(count);
+  auto *const inactive = builder_.CreateIsNull(read(loop_register(Register::lc0, index)));
+  builder_.CreateCondBr(inactive, next, scalar);
+}
+
 std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instruction> decoded) {
   auto &context = builder_.getContext();
   auto *const guard = next_;
@@ -2401,15 +2424,13 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
   // Retire a decoded loop bottom once, after the run has completed.
   // Any preceding active bottom still requires scalar execution.
   const auto before_bottom = (retires_loop_at_end ? last_address : pc) - address;
-  for (const unsigned index : {0U, 1U}) {
-    auto *const relative_bottom =
-        builder_.CreateSub(read(loop_register(Register::lb0, index)), builder_.getInt32(address));
-    auto *const outside_run =
-        builder_.CreateICmpUGE(relative_bottom, builder_.getInt32(before_bottom));
-    auto *const inactive = builder_.CreateIsNull(read(loop_register(Register::lc0, index)));
-    safe = builder_.CreateAnd(safe, builder_.CreateOr(outside_run, inactive));
-  }
-  probable_branch(safe, grouped, scalar);
+  auto *const check_loops = llvm::BasicBlock::Create(context, "loop.check", function_, exit_);
+  probable_branch(safe, check_loops, scalar);
+  builder_.SetInsertPoint(check_loops);
+  auto *const check_second = llvm::BasicBlock::Create(context, "loop.next", function_, exit_);
+  guard_loop_bottom(0, address, before_bottom, check_second, scalar);
+  builder_.SetInsertPoint(check_second);
+  guard_loop_bottom(1, address, before_bottom, grouped, scalar);
 
   builder_.SetInsertPoint(grouped);
   auto current = address;
