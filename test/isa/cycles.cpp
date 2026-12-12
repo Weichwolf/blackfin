@@ -455,6 +455,60 @@ bool guarded_dsp_loop(const blackfin::NativeImage &image) {
          reg(result, Register::r3) == packed_triple;
 }
 
+bool store_pair_boundaries() {
+  // Last two instructions of .text.loop_edge in cycles.s, isolated to
+  // exercise a pair without an LSETUP hint. R1 += 2; [P0] = R1.
+  constexpr auto pair = std::to_array<std::uint8_t>({0x11, 0x64, 0x01, 0x93});
+  constexpr auto destination = 0x8000U;
+  constexpr auto store = entry + 2U;
+  const std::array spans{
+      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(pair))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image = blackfin::Core::compile({.identity = "store-pair", .variants = variants});
+  if (!image) { return false; }
+
+  std::array<std::byte, 4> data{};
+  const std::array memory{blackfin::Ram{.first = destination, .bytes = data}};
+  blackfin::Core core(blackfin::Memory::fixed_mapped(memory));
+  core.install(*image, 0);
+  const auto start = [&](std::uint32_t address, std::uint32_t bottom) {
+    data.fill(std::byte{});
+    core.reset(entry);
+    auto registers = core.registers();
+    registers.values[static_cast<std::size_t>(Register::p0)] = address;
+    registers.values[static_cast<std::size_t>(Register::lc0)] = bottom == 0 ? 0U : 3U;
+    registers.values[static_cast<std::size_t>(Register::lt0)] = entry;
+    registers.values[static_cast<std::size_t>(Register::lb0)] = bottom;
+    core.set_registers(registers);
+  };
+  for (const auto bottom : {entry, store}) {
+    start(destination, bottom);
+    const auto result = core.run(16);
+    const auto retired = bottom == entry ? 4U : 6U;
+    if (result.execution != ExecutionState::transfer ||
+        result.progress != blackfin::Progress{.instructions = retired, .cycles = retired} ||
+        core.registers().pc != entry + pair.size() || reg(core.registers(), Register::lc0) != 0 ||
+        reg(core.registers(), Register::r1) != 6 || data.front() != std::byte{6}) {
+      return false;
+    }
+  }
+  start(destination, 0);
+  const auto split = core.run_until(1);
+  if (split.execution != ExecutionState::yielded || core.registers().pc != store ||
+      data.front() != std::byte{} || core.run(1).progress.instructions != 1 ||
+      data.front() != std::byte{2}) {
+    return false;
+  }
+  start(destination + 1, 0);
+  const auto failed = core.run(16);
+  return failed.execution == ExecutionState::fault &&
+         failed.fault ==
+             blackfin::Fault{.reason = blackfin::FaultReason::misaligned_store, .address = store} &&
+         failed.progress == blackfin::Progress{.instructions = 1, .cycles = 1} &&
+         core.registers().pc == store && reg(core.registers(), Register::r1) == 2 &&
+         data.front() == std::byte{};
+}
+
 bool guarded_loop_edge() {
   // GNU as 2.42, -mcpu=bf531, from .text.loop_edge in cycles.s.
   constexpr auto code =
@@ -727,8 +781,8 @@ int main() {
       !cycle_deadlines(*image, guarded_conditional_entry, 1) || !extended_timing() ||
       !cycle_deadlines(*image, guarded_dsp_entry, signed_halfword_max) ||
       !guarded_dsp_loop(*image) || !guarded_call() || !guarded_direct_branches() ||
-      !guarded_loop_edge() || !local_jump_boundaries() || !local_jumps() || !indirect_transfers() ||
-      !forward_targets()) {
+      !store_pair_boundaries() || !guarded_loop_edge() || !local_jump_boundaries() ||
+      !local_jumps() || !indirect_transfers() || !forward_targets()) {
     std::cerr << "Blackfin cycle-counter test failed\n";
     return EXIT_FAILURE;
   }
