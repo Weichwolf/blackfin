@@ -67,6 +67,36 @@ std::uint32_t &reg(blackfin::Registers &registers, Register name) noexcept {
   return registers.values[static_cast<std::size_t>(name)];
 }
 
+bool check_sparse_variant() {
+  // Reverse order, a gap and a final span near the top of the address space.
+  constexpr auto high = 0xfffffffcU;
+  const auto code = std::as_bytes(std::span(infinite));
+  const std::array spans{blackfin::CodeSpan{.address = high, .bytes = code},
+                         blackfin::CodeSpan{.address = entry, .bytes = code}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const blackfin::CodeImage input{.identity = "sparse", .variants = variants};
+  const auto original =
+      blackfin::Core::compile(input, {.stop_before = std::nullopt, .retain_artifact = true});
+  if (!original) { return false; }
+  const auto loaded = blackfin::Core::load(input, {}, original->artifact());
+  if (!loaded) { return false; }
+  for (const auto *image : {&*original, &*loaded}) {
+    for (const auto address : {entry, high}) {
+      const blackfin::CodeLocation location{.variant = 0, .address = address};
+      if (!image->accepts_entry(location) || image->prepared_span_size(location) != code.size()) {
+        return false;
+      }
+    }
+    for (const auto address : {0U, entry - 2, entry + 2, high - 2, high + 2}) {
+      const blackfin::CodeLocation location{.variant = 0, .address = address};
+      if (image->accepts_entry(location) || image->prepared_span_size(location) != 0) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 bool run_image() {
   const std::array spans{
       blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(first))},
@@ -1127,11 +1157,11 @@ bool check_interrupt_latched_by_read() {
 }
 
 int main() try {
-  if (!run_images_after_compile_threads_exit() || !run_image() || !reject_invalid_memory() ||
-      !check_memory_fault_and_rebind() || !check_fixed_reads_and_mapped_relocation() ||
-      !check_short_guards() || !check_register_deadline_without_ram() ||
-      !check_guarded_read_prefix() || !check_intermediate_state_at_read() ||
-      !check_native_transfer_lookup() ||
+  if (!run_images_after_compile_threads_exit() || !run_image() || !check_sparse_variant() ||
+      !reject_invalid_memory() || !check_memory_fault_and_rebind() ||
+      !check_fixed_reads_and_mapped_relocation() || !check_short_guards() ||
+      !check_register_deadline_without_ram() || !check_guarded_read_prefix() ||
+      !check_intermediate_state_at_read() || !check_native_transfer_lookup() ||
       !check_overlapping_lookup(blackfin::CodeSelection::complete_spans) ||
       !check_overlapping_lookup(blackfin::CodeSelection::basic_blocks) ||
       !check_overlapping_lookup(blackfin::CodeSelection::extended_blocks) ||
