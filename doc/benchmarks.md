@@ -1975,3 +1975,32 @@ The four revised runs missed 34, 27, 43 and 3 simulated periods.
 The CPU cycle reduction is about 3.1% in this series. The timing
 measurements vary across runs and still exceed the 1.451 ms
 budget at the median p99. This benchmark cannot certify a live host.
+
+### Masked interrupt polling
+
+Compare `0250e8e` with the mask check at dispatch, retirement and
+grouped memory operations. Run `blackfin-transfers` on CPU 2 eight times
+per build and case, reversing the order each pair. Each ownership mode
+runs five million blocks. Report median retired host instructions per
+block. Static analysis ran concurrently, so instruction counts are
+more useful than elapsed time here.
+
+| Case | Retain before | Retain after | Borrow before | Borrow after |
+|---|---:|---:|---:|---:|
+| Short | 184.5 | 186.5 | 156.5 | 158.5 |
+| Masked IVG10 | 226.5 | 186.5 | 198.5 | 158.5 |
+| Interior | 240.5 | 242.5 | 212.5 | 214.5 |
+| Prefix | 268.5 | 270.5 | 240.5 | 242.5 |
+
+The masked case saves 40 instructions per block. The other cases pay
+two additional instructions. With the extra mask check Clang initially
+left `PreparedBlock::run_entered` out of line, costing 177.5 instructions
+for a borrowed short block. Inlining that internal helper recovers 19.
+
+In a separate firmware 1.02 replay, the masked timer stayed latched
+from frame 430208. Over 161 groups of 100 subsequent 64-frame periods,
+the median retired host instruction count fell from 1.431 to 1.052
+billion. The median before that transition rose from 1.044 to 1.052
+billion. The stereo reference and sampled guest counters, PC and event
+registers were identical between builds. See the
+[replay protocol](https://github.com/Weichwolf/sr18-emu/issues/412).

@@ -88,7 +88,9 @@ struct Runtime {
 };
 
 [[nodiscard]] inline bool interrupt_service_due(const State &state) noexcept {
-  return state.events.latched != 0 || state.progress.cycles >= state.timer.deadline;
+  // A masked event stays in ILAT. Timer expiry must still update TCOUNT and ILAT.
+  return (state.events.latched & state.events.mask) != 0 ||
+         state.progress.cycles >= state.timer.deadline;
 }
 
 Stop service_interrupts(State &state) noexcept;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "blackfin/core.hpp"
 #include "blackfin/memory.hpp"
+#include "core_timer.hpp"
 #include "jit/llvm/prepare.hpp"
 #include "runtime.hpp"
 
@@ -21,6 +22,11 @@ constexpr std::uint32_t entry = 0x1000;
 constexpr std::uint32_t irq15 = 0x1040;
 constexpr std::uint32_t after_irq = 0x1048;
 constexpr std::uint32_t irq15_bit = 0x8000;
+constexpr std::uint32_t fixed_mask = 0x1f;
+constexpr std::uint32_t irq15_mask = fixed_mask | irq15_bit;
+constexpr std::uint32_t stack_top = 0x9800;
+constexpr std::uint32_t saved_reti_address = stack_top - 4;
+constexpr std::uint32_t user_stack = 0x9700;
 constexpr std::uint32_t interrupt_disable = 0x10;
 
 // GNU as 2.42, -mcpu=bf531, from events.s. Stop before the final self-jump.
@@ -66,25 +72,29 @@ bool check_reset_and_user_stacks() {
       .context = &writes,
       .access = [](void *context, auto operation, auto address, auto value) noexcept {
         ++*static_cast<unsigned *>(context);
-        return operation == blackfin::BusOperation::write_word && address == 0x97fc &&
+        return operation == blackfin::BusOperation::write_word && address == saved_reti_address &&
                value == after_irq;
       }};
   return block->run(state, bus) == Stop::completed && state.registers.pc == after_irq &&
          writes == 1 && state.events.vectors[15] == irq15 && state.events.latched == 0 &&
-         state.events.active == 0 && state.events.mask == 0x801f &&
-         state.events.supervisor_sp == 0x97fc && reg(state, Register::usp) == 0x9700 &&
-         reg(state, Register::sp) == 0x9700 && reg(state, Register::p3) == 0x9700 &&
-         reg(state, Register::p4) == 0x97fc && reg(state, Register::reti) == after_irq;
+         state.events.active == 0 && state.events.mask == irq15_mask &&
+         state.events.supervisor_sp == saved_reti_address &&
+         reg(state, Register::usp) == user_stack && reg(state, Register::sp) == user_stack &&
+         reg(state, Register::p3) == user_stack && reg(state, Register::p4) == saved_reti_address &&
+         reg(state, Register::reti) == after_irq;
 }
 
 bool check_logical_flags() {
+  constexpr std::uint32_t initial_flags = 0x0300106d;
+  constexpr std::uint32_t first_flags = 0x02001065;
+  constexpr std::uint32_t final_flags = 0x02000062;
   auto block = blackfin::PreparedBlock::prepare(entry, std::as_bytes(std::span(flags)));
   if (!block) { return false; }
   State state{.registers = {.pc = entry}};
   reg(state, Register::r0) = 0x80000000;
-  reg(state, Register::r1) = 0x0300106d;
+  reg(state, Register::r1) = initial_flags;
   return block->run(state) == Stop::completed && reg(state, Register::r0) == 0x80000000 &&
-         reg(state, Register::r2) == 0x02001065 && reg(state, Register::r3) == 0x02000062;
+         reg(state, Register::r2) == first_flags && reg(state, Register::r3) == final_flags;
 }
 
 bool check_same_level_interrupt() {
@@ -110,34 +120,62 @@ bool check_same_level_interrupt() {
          state.events.active == irq15_bit;
 }
 
+bool check_masked_timer() {
+  // STI R0 followed by CLI R7, using the encodings from events.s.
+  constexpr auto code = std::to_array<std::uint8_t>({0x40, 0x00, 0x37, 0x00});
+  const auto block = blackfin::PreparedBlock::prepare(entry, std::as_bytes(std::span(code)));
+  if (!block) { return false; }
+  constexpr auto timer_bit = 1U << blackfin::timer_event;
+  constexpr auto other_bit = 1U << 10U;
+  State state{.registers = {.pc = entry}};
+  state.events.active = irq15_bit;
+  state.events.latched = other_bit;
+  state.events.vectors[blackfin::timer_event] = irq15;
+  state.timer.control = 3;
+  state.timer.deadline = 1;
+  if (blackfin::interrupt_service_due(state)) { return false; }
+  ++state.progress.cycles;
+  if (!blackfin::interrupt_service_due(state) ||
+      blackfin::service_interrupts(state) != Stop::completed ||
+      state.events.latched != (timer_bit | other_bit) || blackfin::interrupt_service_due(state)) {
+    return false;
+  }
+  // The timer must preempt the active IVG15 handler immediately after STI.
+  // The masked IVG10 remains pending and CLI must not retire.
+  reg(state, Register::r0) = timer_bit;
+  return block->run(state) == Stop::completed && state.registers.pc == irq15 &&
+         reg(state, Register::reti) == entry + 2 && state.events.latched == other_bit &&
+         (state.events.mask & timer_bit) != 0 && reg(state, Register::r7) == 0;
+}
+
 bool check_interrupt_control_faults() {
   auto push_block = blackfin::PreparedBlock::prepare(entry, std::as_bytes(std::span(push)));
   auto cli_block = blackfin::PreparedBlock::prepare(entry, std::as_bytes(std::span(cli)));
   if (!push_block || !cli_block) { return false; }
   State state{.registers = {.pc = entry}};
   state.events.active = 0;
-  reg(state, Register::sp) = 0x9800;
+  reg(state, Register::sp) = stack_top;
   if (push_block->run(state) != Stop::illegal_supervisor_resource ||
       cli_block->run(state) != Stop::illegal_supervisor_resource || state.registers.pc != entry ||
-      reg(state, Register::sp) != 0x9800) {
+      reg(state, Register::sp) != stack_top) {
     return false;
   }
   state.events.active = irq15_bit | interrupt_disable;
   state.events.mask |= irq15_bit;
   state.events.latched = irq15_bit;
   if (push_block->run(state) != Stop::bus_fault || state.registers.pc != entry ||
-      reg(state, Register::sp) != 0x9800 ||
+      reg(state, Register::sp) != stack_top ||
       state.events.active != (irq15_bit | interrupt_disable)) {
     return false;
   }
-  return cli_block->run(state) == Stop::completed && state.events.mask == 0x1f &&
-         state.events.latched == irq15_bit && reg(state, Register::r7) == 0x801f;
+  return cli_block->run(state) == Stop::completed && state.events.mask == fixed_mask &&
+         state.events.latched == irq15_bit && reg(state, Register::r7) == irq15_mask;
 }
 
 bool check_interrupt_stack_restore() {
   auto block = blackfin::PreparedBlock::prepare(entry, std::as_bytes(std::span(pop)));
   if (!block) { return false; }
-  constexpr auto stack = 0x9800U;
+  constexpr auto stack = stack_top;
   constexpr auto astat = 0x0300106dU;
   static constexpr std::array saved{
       0xfffffff8U, 0x40U, 0x800000U, 0x800010U, 0xffffff80U, astat, 0x2001U, after_irq};
@@ -166,7 +204,8 @@ bool check_interrupt_stack_restore() {
 
 int main() try {
   if (!check_reset_and_user_stacks() || !check_logical_flags() || !check_same_level_interrupt() ||
-      !check_interrupt_control_faults() || !check_interrupt_stack_restore()) {
+      !check_masked_timer() || !check_interrupt_control_faults() ||
+      !check_interrupt_stack_restore()) {
     std::cerr << "Incorrect reset, flag, interrupt or supervisor stack behavior\n";
     return EXIT_FAILURE;
   }
