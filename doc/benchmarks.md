@@ -648,3 +648,94 @@ in branch misses or qualify live latency.
 
 After formatting, recompilation reproduced every ELF payload in the
 2,952-object pattern cache and the 3,212-object twelve-strike cache.
+
+### Evaluating inline storage for native transfers
+
+On 2026-12-12, a 997 Hz user-cycle profile of the SR-18 key-52 replay
+through 4.8 billion guest cycles attributed 17.23% of samples by period
+to `Core::run_with_limit`. Samples clustered around the variant and span
+loads after a consumer lookup. Sampling alone cannot establish load latency.
+
+The candidate stored one variant inside the image and one span inside
+each variant with LLVM 19 SmallVector. Placing the variants before the
+report kept the common lookup fields together. A single-span,
+single-variant image needed no separate allocations for these two
+lists. Public handles, entry checks and ownership rules stayed unchanged.
+
+#### Initial layout experiment
+
+Compare Blackfin `07cc9dd` with this layout using SR-18 `939ecd3` on
+logical CPU 0 of the i5-1135G7. Link the changed core translation unit
+against the same release objects and use the same cached native code.
+For each prepared pattern replay, time 1,315 post-startup steps with
+the live audio filter at 44.1 kHz and 64 frames. Reverse execution order
+in pairs two and four. Each run loaded 2,952 blocks without compilation
+or fallback and matched 262,796 timed SPORT0 words and 133,509 stereo
+frames exactly.
+
+| Pair | Original p99 ms | Inline p99 ms | Original late | Inline late |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 2.350 | 2.164 | 242 | 205 |
+| 2 | 1.694 | 1.640 | 130 | 49 |
+| 3 | 2.291 | 1.983 | 219 | 125 |
+| 4 | 2.091 | 2.045 | 114 | 176 |
+
+The median of the four p99 values fell from 2.191 to 2.014 ms. The
+median step fell from 1.249 to 1.221 ms. Median host cycles fell from
+6.360 to 6.264 billion while retired instructions increased from 16.106
+to 16.145 billion. The fourth pair missed more deadlines with inline storage.
+
+The separate twelve-strike replay matched all 748,628 timed SPORT0 words.
+On an isolated synchronous JACK dummy server without real-time scheduling,
+each run preloaded 484 blocks, needed zero preparation periods and received
+all 28 MIDI events without drops. Memory locking failed. Rows follow
+execution order.
+
+| Layout | Missing periods | Total periods | XRuns | Render p99 µs | Detected attacks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Inline | 2,315 | 4,861 | 34 | 2,252 | 10/12 |
+| Original | 3,146 | 4,907 | 10 | 2,241 | 9/12 |
+| Original | 2,607 | 4,891 | 9 | 2,091 | 12/12 |
+| Inline | 2,056 | 4,874 | 15 | 2,006 | 12/12 |
+
+Both inline runs lost fewer audio periods and recorded more XRuns than
+their paired controls. The second inline run detected every attack with
+a logical p99 latency of 34.673 ms. The 1.451 ms render deadline and the
+5 ms latency target remain open.
+
+#### Repeating the comparison with complete release builds
+
+The final candidate also qualified the iterator pointers explicitly
+and extracted transfer resolution into a private helper. This changed
+the host code for the execution loop. Repeat the same four offline pairs
+and two JACK pairs. Each version used its own cache. Recompilation
+reproduced all 2,952 ELF payloads for the pattern and all 3,212 for the
+twelve-strike workload. The timed SPORT0 traces and pattern stereo frames
+again matched exactly, with zero fallback blocks.
+
+| Pair | Original p99 ms | Inline p99 ms | Original late | Inline late |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 2.108 | 2.228 | 142 | 204 |
+| 2 | 1.884 | 1.875 | 85 | 107 |
+| 3 | 1.843 | 1.961 | 114 | 128 |
+| 4 | 2.353 | 2.040 | 281 | 218 |
+
+Across the four runs, median p99 was 1.996 ms for the original and
+2.0005 ms for the candidate. Median late counts rose from 128 to 166
+per 1,315 steps. Median host cycles rose from 6.231 to 6.261 billion
+and retired instructions from 16.106 to 16.225 billion.
+
+| Layout | Missing periods | Total periods | XRuns | Render p99 µs | Detected attacks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Inline | 4,386 | 4,867 | 87 | 2,512 | 6/12 |
+| Original | 3,970 | 4,874 | 23 | 2,296 | 9/12 |
+| Original | 4,127 | 4,895 | 44 | 2,327 | 7/12 |
+| Inline | 4,217 | 4,874 | 32 | 2,478 | 2/12 |
+
+Every run received all 28 MIDI events with zero drops and needed zero
+preparation periods. Missing attacks prevent a latency pass. The original
+also lost more periods here than during the initial experiment. Compare
+within each pair to limit the effect of changing host load. The final
+candidate lost more periods and had a higher render p99 in both pairs.
+Keep the original storage and transfer path. The experiment does not
+isolate the effect of the helper extraction from the storage change.
