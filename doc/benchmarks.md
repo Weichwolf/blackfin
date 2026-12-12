@@ -479,3 +479,87 @@ and reported a memory lock failure. Missing audio prevented a latency pass.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | First | 4,352 | 4,892 | 26 | 2,476 | 3,469 |
 | Second | 4,187 | 4,848 | 85 | 2,462 | 2,910 |
+
+## Repeated deadline misses and instruction fetch
+
+On the i5-1135G7, five offline SR-18 pattern replays with core `5c23521`
+and consumer `d03f565` missed 184, 50, 86, 113 and 157 of the 1,315
+post-boot deadlines on CPU 0. Nine steps missed the 1.451 ms deadline
+in all five runs. Four of those steps started about 12 ms after successive
+quarter notes. Their zero-based indices after boot were 74, 419, 763 and
+1,108. To locate them from reset, add 787 and multiply by 64/44,100 s.
+The MIDI Start byte completed at cycle 495,128,000 of the 400 MHz clock.
+
+Separate runs bracketed each step with user-mode performance counters
+on the rendering thread. Each row compares the median across all step
+positions with the median across the four selected positions. Take the
+median of three replays at each position first. Counter pairs were
+measured separately. The two instruction cache events use this host's
+`icache_data.stalls` and `icache_64b.iftag_miss` encodings.
+
+| Host event per step | All positions | Four recurring positions |
+| --- | ---: | ---: |
+| Retired instructions | 12,242,673 | 12,329,421 |
+| CPU cycles | 4,724,590 | 6,255,597 |
+| Code fetch stall cycles | 165,558 | 717,620 |
+| L1 instruction cache tag misses | 608,708 | 654,043 |
+| Retired branches | 2,511,118 | 2,528,495 |
+| Mispredicted branches | 1,696 | 11,132 |
+
+The recurring positions cost 32% more cycles for 0.7% more instructions.
+Code fetch stalls and branch mispredictions rose together. These counters
+can overlap and cannot attribute the cycle difference to a single cause.
+
+### Native code placement experiment
+
+The default loader placed the observed entry points on page boundaries.
+A local LLVM 19 RTDyld section allocator offset each code section by
+`64 * ((guest_address * 2654435769U) >> 26)` bytes with unsigned 32-bit
+arithmetic for alignments up to 64 bytes. Larger alignments kept their
+original placement. This changes the host addresses without recompiling
+the cached objects. It can cost up to 4,032 extra bytes per code section
+before page rounding.
+
+Four alternating pairs measured instruction fetch counters at every
+step. Each row gives the median of per-run statistics. The last two
+columns use the median of the four recurring steps in each run.
+
+| Placement | Mean L1I tag misses per step | Late steps | Recurring step ms | Recurring fetch stall cycles |
+| --- | ---: | ---: | ---: | ---: |
+| Default | 610,890 | 189.5 | 1.701 | 678,577 |
+| Offset | 591,312 | 116 | 1.675 | 666,946 |
+
+The offset reduced late counts in all four instrumented pairs. The
+recurring steps still exceeded the 1.451 ms budget.
+
+Four more pairs reversed the starting order and read counters only
+around the entire post-boot interval. Here each column reports a median
+over the four runs per build.
+
+| Placement | Billion host cycles | Median step ms | p99 ms | Late steps |
+| --- | ---: | ---: | ---: | ---: |
+| Default | 6.478 | 1.281 | 2.1115 | 228.5 |
+| Offset | 6.329 | 1.2385 | 2.099 | 180 |
+
+Both p99 and late count improved in two pairs and regressed in two.
+Every offline replay loaded 2,952 objects without compilation or fallback
+and matched 262,796 timestamped SPORT0 words and 133,509 stereo frames
+exactly against the same reference.
+
+A separate synchronous JACK dummy server ran at normal speed without
+real-time scheduling. JACK could not lock memory. Each run preloaded 484
+additional blocks, needed no preparation during playback and received
+all 28 MIDI events without drops. Rows follow execution order.
+
+| Placement | Missing audio periods | Total periods | XRuns | Render p99 µs | Detected attacks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Default | 4,479 | 4,874 | 33 | 3,571 | 1/12 |
+| Offset | 3,114 | 4,907 | 42 | 2,442 | 8/12 |
+| Offset | 2,775 | 4,894 | 54 | 2,447 | 11/12 |
+| Default | 3,196 | 4,855 | 19 | 2,187 | 11/12 |
+
+The first control accumulated 1,766 periods of backlog, compared with
+seven for the last control. Both offset runs lost fewer audio periods
+and had more XRuns than either control. Missing attacks prevent latency
+qualification. Retain the default loader pending a more consistent
+deadline improvement.
