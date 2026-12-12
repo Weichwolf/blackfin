@@ -1750,3 +1750,68 @@ Keep the change for the lower transfer cost in both ownership modes
 and the smaller instruction count on the firmware workload. The two
 new JACK runs lost fewer audio periods and reported more XRuns than
 their paired controls. Neither meets the live requirements.
+
+### A transfer following eight guarded instructions
+
+Compare against `6a3d4c1` on the i5-1135G7. When eight eligible
+instructions precede a branch or RTS, allow the transfer to retire
+with the prefix. The maximum group size remains twelve. The existing
+rules for loop boundaries, guarded memory, faults, cycle limits and
+forward conditionals still apply. Compare an RTS after eight increments
+against single stepping with budgets of 1–14 instructions and deadlines
+of 1–24 cycles. Include an active hardware loop ending inside the
+prefix. An odd return target must fault at RTS after exactly eight
+increments when the loop is inactive.
+
+Run `blackfin-transfers --prefix` on CPU 2 with five million blocks per
+ownership mode. Use the same benchmark object with each core and reverse
+order on even pairs. The table reports medians over ten pairs.
+
+| Ownership | Original instructions/block | Revised | Original cycles/block | Revised |
+| --- | ---: | ---: | ---: | ---: |
+| Retain | 325.500 | 295.501 | 70.032 | 63.448 |
+| Borrow | 297.500 | 267.500 | 62.900 | 56.845 |
+
+Repeat the SR-18 pattern benchmark on CPU 0 at 44.1 kHz and 64 frames
+with consumer `d41358c`. Of 3,145 native objects, 149 changed. Total
+ELF size fell from 37,459,440 to 37,453,672 bytes. Prepared runs
+loaded the complete cache without compilation. The instrumented
+replays produced identical 262,796 timed SPORT0 words and 133,509
+stereo frames. Median instruction count fell from 14.92577 billion
+to 14.89938 billion, about 0.18%. The first four pairs of instrumented
+and ordinary builds overlapped other work including static analysis
+and compilation. Their median p99 times moved in opposite directions.
+
+| Series | Original p99 ms | Revised p99 ms | Original realtime factor | Revised |
+| --- | ---: | ---: | ---: | ---: |
+| Instrumented | 2.1795 | 2.0045 | 1.1715 | 1.1870 |
+| Ordinary | 1.9465 | 2.0380 | 1.1885 | 1.1840 |
+| Ordinary after builds and analysis | 1.6230 | 1.5260 | 1.2565 | 1.2485 |
+
+The last series used four more pairs with reversed order on alternating
+pairs. Median over-budget periods fell from 38.5 to 22.5. None of the
+runs met every deadline. Neither median throughput nor p99 consistently
+improved across the series.
+
+Repeat the twelve-hit MIDI replay with bank `53bb7fde`. Both builds
+reached cycle 3,458,712,025 with byte-identical traces of 748,628 timed
+SPORT0 words. Use the resulting caches for a separate isolated JACK
+dummy server on CPU 2, emulator on CPU 1 and probe on CPU 6. Run at
+44.1 kHz and 64 frames without real-time scheduling. Search for
+−80 dBFS in the first 100 ms after each strike on the frame timeline.
+The p99 attack latency includes detected strikes only. JACK reported
+a memory lock warning.
+
+| Build | Periods | Missing | XRuns | MIDI | Dropped | Preparation periods | Render p99 µs | Attacks | Attack p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| old1 | 4887 | 1812 | 12 | 28 | 0 | 0 | 2322 | 10/12 | 6.9698 |
+| new1 | 4902 | 1432 | 9 | 28 | 0 | 0 | 2247 | 10/12 | 5.6442 |
+| new2 | 4902 | 1292 | 8 | 28 | 0 | 0 | 2251 | 12/12 | 5.6927 |
+| old2 | 4864 | 1372 | 10 | 28 | 0 | 0 | 2175 | 12/12 | 14.7807 |
+
+The full-prefix benchmark saves about 30 host instructions per block
+and 9–10% of median cycles in both ownership modes. The benefit in
+the firmware pattern is much smaller. Both revised JACK runs lost
+audio periods and had XRuns. All MIDI events arrived, but two of the
+first run's twelve strikes lacked a detected onset. Live qualification
+remains open.

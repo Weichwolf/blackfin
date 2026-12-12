@@ -188,6 +188,9 @@ std::size_t guarded_run_size(std::span<const Instruction> decoded, std::size_t l
   if (boundary != prefix.end() && can_end_group(*boundary)) { ++count; }
   if (count <= limit) { return count; }
 
+  // A transfer immediately after a full prefix can share its retirement.
+  if (count == limit + 1 && can_end_group(prefix[count - 1])) { return count; }
+
   // Keep a nearby forward conditional with the operations computing its condition.
   const auto *branch = std::get_if<ConditionalBranch>(&prefix[count - 1].operation);
   return branch != nullptr && branch->displacement > 0 ? count : limit;

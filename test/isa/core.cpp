@@ -346,6 +346,44 @@ bool matches_single_steps(blackfin::Core &grouped,
   return true;
 }
 
+bool check_trailing_return() {
+  // Eight R0 += 1 instructions, RTS, IDLE.
+  constexpr auto code =
+      std::to_array<std::uint8_t>({0x08, 0x64, 0x08, 0x64, 0x08, 0x64, 0x08, 0x64, 0x08, 0x64,
+                                   0x08, 0x64, 0x08, 0x64, 0x08, 0x64, 0x10, 0x00, 0x20, 0x00});
+  constexpr auto return_pc = entry + 16;
+  constexpr auto idle_pc = return_pc + 2;
+  const std::array spans{
+      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(code))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image = blackfin::Core::compile({.identity = "trailing-return", .variants = variants});
+  if (!image) { return false; }
+  blackfin::Core grouped;
+  blackfin::Core scalar;
+  grouped.install(*image, 0);
+  scalar.install(*image, 0);
+  for (const auto target : {idle_pc, idle_pc + 1}) {
+    blackfin::Registers initial{.pc = entry};
+    reg(initial, Register::rets) = target;
+    if (!matches_single_steps(grouped, scalar, initial)) { return false; }
+    auto registers = grouped.registers();
+    if (reg(registers, Register::r0) != 8) { return false; }
+    if (target == idle_pc) {
+      if (grouped.state().execution != ExecutionState::waiting) { return false; }
+    } else if (grouped.state().fault !=
+                   blackfin::Fault{.reason = blackfin::FaultReason::misaligned_target,
+                                   .address = return_pc} ||
+               grouped.progress() != blackfin::Progress{.instructions = 8, .cycles = 8}) {
+      return false;
+    }
+    reg(initial, Register::lc0) = 2;
+    reg(initial, Register::lt0) = entry;
+    reg(initial, Register::lb0) = entry + 6;
+    if (!matches_single_steps(grouped, scalar, initial)) { return false; }
+  }
+  return true;
+}
+
 bool check_short_guards() {
   // GNU as 2.42, -mcpu=bf531, from .short_guards in flow.s.
   constexpr auto code = std::to_array<std::uint8_t>(
@@ -1160,8 +1198,9 @@ int main() try {
   if (!run_images_after_compile_threads_exit() || !run_image() || !check_sparse_variant() ||
       !reject_invalid_memory() || !check_memory_fault_and_rebind() ||
       !check_fixed_reads_and_mapped_relocation() || !check_short_guards() ||
-      !check_register_deadline_without_ram() || !check_guarded_read_prefix() ||
-      !check_intermediate_state_at_read() || !check_native_transfer_lookup() ||
+      !check_trailing_return() || !check_register_deadline_without_ram() ||
+      !check_guarded_read_prefix() || !check_intermediate_state_at_read() ||
+      !check_native_transfer_lookup() ||
       !check_overlapping_lookup(blackfin::CodeSelection::complete_spans) ||
       !check_overlapping_lookup(blackfin::CodeSelection::basic_blocks) ||
       !check_overlapping_lookup(blackfin::CodeSelection::extended_blocks) ||

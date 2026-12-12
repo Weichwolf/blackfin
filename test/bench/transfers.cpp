@@ -17,15 +17,35 @@
 namespace blackfin::bench {
 namespace {
 constexpr auto first = 0x1000U;
-constexpr auto second = first + 16;
+constexpr auto short_target = first + 16;
+constexpr auto long_target = first + 32;
 constexpr auto full_blocks = 5'000'000U;
 constexpr auto check_blocks = 1000U;
-constexpr auto block_cycles = 6U;
-using Images = std::array<NativeImage, 2>;
-using Code = std::array<std::uint8_t, 4>;
+constexpr auto jump_cycles = 5U;
 
-NativeImage prepare(std::uint32_t address, const Code &code) {
-  const std::array spans{CodeSpan{.address = address, .bytes = std::as_bytes(std::span(code))}};
+struct Images {
+  NativeImage forward;
+  NativeImage backward;
+  std::uint32_t second;
+  std::uint32_t increments;
+};
+
+constexpr std::size_t prefix_size = 8;
+
+constexpr auto with_prefix(std::array<std::uint8_t, 2> jump) {
+  constexpr std::array<std::uint8_t, 2> increment{0x08, 0x64};
+  std::array<std::uint8_t, 2 * (prefix_size + 1)> bytes{};
+  for (std::size_t index = 0; index < prefix_size; ++index) {
+    bytes[2 * index] = increment[0];
+    bytes[(2 * index) + 1] = increment[1];
+  }
+  bytes[2 * prefix_size] = jump[0];
+  bytes.back() = jump[1];
+  return bytes;
+}
+
+NativeImage prepare(std::uint32_t address, std::span<const std::uint8_t> code) {
+  const std::array spans{CodeSpan{.address = address, .bytes = std::as_bytes(code)}};
   const std::array variants{CodeVariant{.id = 0, .spans = spans}};
   auto result = Core::compile({.identity = "transfer", .variants = variants});
   if (!result) { throw std::runtime_error(result.error().detail); }
@@ -33,28 +53,32 @@ NativeImage prepare(std::uint32_t address, const Code &code) {
 }
 
 NativeTarget lookup(void *owner, std::uint32_t pc) noexcept {
-  if (pc != first && pc != second) { return {}; }
   const auto &images = *static_cast<const Images *>(owner);
-  return {.image = &images[pc == first ? 0 : 1], .variant = 0};
+  if (pc == first) { return {.image = &images.forward}; }
+  if (pc == images.second) { return {.image = &images.backward}; }
+  return {};
 }
 
 void measure(Images &images, bool borrow, bool check) {
   const std::uint64_t blocks = check ? check_blocks : full_blocks;
+  const auto block_cycles = images.increments + jump_cycles;
+  const auto instructions = (images.increments + 1) * blocks;
   Core core;
   core.reset(first);
-  core.install(images.front(), 0);
+  core.install(images.forward, 0);
   const NativeLookup resolver{.owner = &images, .find = lookup, .images_stable_for_run = borrow};
   Counters counters;
   using Clock = std::chrono::steady_clock;
   counters.start();
   const auto start = Clock::now();
-  const auto result = core.run_until(block_cycles * blocks, 3 * blocks, resolver);
+  const auto result = core.run_until(block_cycles * blocks, instructions + blocks, resolver);
   const auto elapsed = std::chrono::duration<double>(Clock::now() - start).count();
   const auto counts = counters.stop();
   const auto regs = core.registers();
   if (result.execution != ExecutionState::yielded ||
-      result.progress != Progress{.instructions = 2 * blocks, .cycles = block_cycles * blocks} ||
-      regs.pc != first || regs.values[static_cast<std::size_t>(Register::r0)] != blocks) {
+      result.progress != Progress{.instructions = instructions, .cycles = block_cycles * blocks} ||
+      regs.pc != first ||
+      regs.values[static_cast<std::size_t>(Register::r0)] != images.increments * blocks) {
     throw std::runtime_error("Unexpected native transfer result");
   }
   if (check) { return; }
@@ -74,12 +98,31 @@ void measure(Images &images, bool borrow, bool check) {
 int main(int argc, char **argv) {
   using namespace blackfin::bench;
   try {
-    const bool check = argc == 2 && std::string_view(argv[1]) == "--check";
-    if (argc != 1 && !check) { throw std::runtime_error("Usage: blackfin-transfers [--check]"); }
-    // R0 += 1 followed by JUMP.S to the other image.
-    constexpr Code forward{0x08, 0x64, 0x07, 0x20};
-    constexpr Code backward{0x08, 0x64, 0xf7, 0x2f};
-    Images images{prepare(first, forward), prepare(second, backward)};
+    const auto args = std::span(argv, static_cast<std::size_t>(argc)).subspan(1);
+    bool check = false;
+    bool prefix = false;
+    for (const auto *arg : args) {
+      if (std::string_view(arg) == "--check") {
+        check = true;
+      } else if (std::string_view(arg) == "--prefix") {
+        prefix = true;
+      } else {
+        throw std::runtime_error("Usage: blackfin-transfers [--check] [--prefix]");
+      }
+    }
+    // One or eight R0 += 1 instructions followed by JUMP.S to the other image.
+    constexpr auto forward = std::to_array<std::uint8_t>({0x08, 0x64, 0x07, 0x20});
+    constexpr auto backward = std::to_array<std::uint8_t>({0x08, 0x64, 0xf7, 0x2f});
+    constexpr auto long_forward = with_prefix({0x08, 0x20});
+    constexpr auto long_backward = with_prefix({0xe8, 0x2f});
+    Images images = prefix ? Images{.forward = prepare(first, long_forward),
+                                    .backward = prepare(long_target, long_backward),
+                                    .second = long_target,
+                                    .increments = prefix_size}
+                           : Images{.forward = prepare(first, forward),
+                                    .backward = prepare(short_target, backward),
+                                    .second = short_target,
+                                    .increments = 1};
     if (!check) {
       std::cout << "mode,blocks,seconds,host_instructions_per_block,host_cycles_per_block\n";
     }
