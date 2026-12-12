@@ -393,6 +393,53 @@ bool check_guarded_read_prefix() {
          observer.reads == 1;
 }
 
+bool check_intermediate_state_at_read() {
+  // R0 = 1; [P0] = R0; R1 = [P1]; R2 = [P0]; R0 = 2; [P0] = R0
+  constexpr auto code = std::to_array<std::uint8_t>(
+      {0x08, 0x60, 0x00, 0x93, 0x09, 0xa0, 0x02, 0xa0, 0x10, 0x60, 0x00, 0x93});
+  const std::array spans{
+      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(code))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image =
+      blackfin::Core::compile({.identity = "intermediate-state", .variants = variants});
+  if (!image) { return false; }
+
+  struct Observer {
+    blackfin::Core *core{};
+    std::array<std::byte, 4> ram{};
+    unsigned reads{};
+  } observer;
+
+  const blackfin::Io io{
+      .owner = &observer, .read = [](void *owner, auto address, auto width, auto &value) noexcept {
+        auto &probe = *static_cast<Observer *>(owner);
+        auto registers = probe.core->registers();
+        if (address != io_address || width != blackfin::MemoryWidth::word ||
+            registers.pc != entry + 4 || probe.core->progress().cycles != 2 ||
+            reg(registers, Register::r0) != 1 || probe.ram.front() != std::byte{1}) {
+          return false;
+        }
+        ++probe.reads;
+        probe.ram.front() = std::byte{3};
+        value = io_value;
+        return true;
+      }};
+  blackfin::Core core(blackfin::Memory::window({.first = ram_address, .bytes = observer.ram}), &io);
+  observer.core = &core;
+  core.install(*image, 0);
+  core.reset(entry);
+  auto registers = core.registers();
+  reg(registers, Register::p0) = ram_address;
+  reg(registers, Register::p1) = io_address;
+  core.set_registers(registers);
+  const auto result = core.run(6);
+  registers = core.registers();
+  return result.execution == ExecutionState::yielded && result.progress.instructions == 6 &&
+         observer.reads == 1 && reg(registers, Register::r0) == 2 &&
+         reg(registers, Register::r1) == io_value && reg(registers, Register::r2) == 3 &&
+         observer.ram.front() == std::byte{2};
+}
+
 bool check_native_transfer_lookup() {
   constexpr auto destination = entry + 0x10U;
   // R0 = 1; JUMP.S destination
@@ -848,10 +895,10 @@ bool check_interrupt_latched_by_read() {
 int main() try {
   if (!run_images_after_compile_threads_exit() || !run_image() || !reject_invalid_memory() ||
       !check_memory_fault_and_rebind() || !check_fixed_reads_and_mapped_relocation() ||
-      !check_guarded_read_prefix() || !check_native_transfer_lookup() ||
-      !check_fixed_write_notification() || !check_mapped_write_range() ||
-      !check_mixed_width_entries() || !check_external_interrupt_before_resuming() ||
-      !check_interrupt_latched_by_read()) {
+      !check_guarded_read_prefix() || !check_intermediate_state_at_read() ||
+      !check_native_transfer_lookup() || !check_fixed_write_notification() ||
+      !check_mapped_write_range() || !check_mixed_width_entries() ||
+      !check_external_interrupt_before_resuming() || !check_interrupt_latched_by_read()) {
     std::cerr << "Blackfin public Core or Memory contract failed\n";
     return EXIT_FAILURE;
   }

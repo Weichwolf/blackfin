@@ -42,7 +42,7 @@ target_include_directories(blackfin_core PUBLIC
   "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
 target_include_directories(blackfin_core PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_include_directories(blackfin_core SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
-llvm_map_components_to_libnames(blackfin_llvm Core OrcJIT native nativecodegen)
+llvm_map_components_to_libnames(blackfin_llvm Core OrcJIT Passes native nativecodegen)
 target_link_libraries(blackfin_core PRIVATE ${blackfin_llvm})
 target_compile_options(blackfin_core PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror)
 if(BLACKFIN_SANITIZERS)

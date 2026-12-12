@@ -14,6 +14,8 @@
 #include <expected>
 #include <limits>
 #include <llvm/ADT/StringRef.h>
+#include <llvm/Analysis/CGSCCPassManager.h>
+#include <llvm/Analysis/LoopAnalysisManager.h>
 #include <llvm/Config/llvm-config.h>
 #include <llvm/ExecutionEngine/Orc/CompileUtils.h>
 #include <llvm/ExecutionEngine/Orc/IRCompileLayer.h>
@@ -32,8 +34,10 @@
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/PassManager.h>
 #include <llvm/IR/Value.h>
 #include <llvm/IR/Verifier.h>
+#include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/Alignment.h>
 #include <llvm/Support/Casting.h>
 #include <llvm/Support/Error.h>
@@ -41,6 +45,10 @@
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Target/TargetMachine.h>
+#include <llvm/Transforms/InstCombine/InstCombine.h>
+#include <llvm/Transforms/Scalar/DeadStoreElimination.h>
+#include <llvm/Transforms/Scalar/EarlyCSE.h>
+#include <llvm/Transforms/Scalar/SimplifyCFG.h>
 #include <llvm/Transforms/Utils/PromoteMemToReg.h>
 #include <memory>
 #include <optional>
@@ -2475,6 +2483,30 @@ const std::expected<HostCodeGenerator, std::string> &host_code_generator() {
   return host;
 }
 
+void optimize_block(llvm::Module &module, llvm::TargetMachine &machine) {
+  llvm::LoopAnalysisManager loops;
+  llvm::FunctionAnalysisManager functions;
+  llvm::CGSCCAnalysisManager components;
+  llvm::ModuleAnalysisManager modules;
+  llvm::PassBuilder builder(&machine);
+  builder.registerModuleAnalyses(modules);
+  builder.registerCGSCCAnalyses(components);
+  builder.registerFunctionAnalyses(functions);
+  builder.registerLoopAnalyses(loops);
+  builder.crossRegisterProxies(loops, functions, components, modules);
+
+  // Simplify the expanded instruction effects before native instruction selection.
+  // Runtime calls can observe the state, so leave alias analysis conservative.
+  llvm::FunctionPassManager passes;
+  passes.addPass(llvm::EarlyCSEPass(true));
+  passes.addPass(llvm::InstCombinePass());
+  passes.addPass(llvm::DSEPass());
+  passes.addPass(llvm::SimplifyCFGPass());
+  for (auto &function : module) {
+    if (!function.isDeclaration()) { passes.run(function, functions); }
+  }
+}
+
 struct DecodedBlock {
   std::vector<std::uint64_t> starts;
   std::vector<Instruction> instructions;
@@ -2542,6 +2574,7 @@ std::expected<PreparedBlock, PreparationError> PreparedBlock::prepare(
   Lowering lowering(module, address);
   lowering.instructions(address, decoded->instructions);
   lowering.finish();
+  optimize_block(module, *host->machine);
 
   std::string diagnostic;
   llvm::raw_string_ostream diagnostics(diagnostic);

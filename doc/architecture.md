@@ -43,6 +43,14 @@ intervening transfers. The instruction count and optional stop address bound
 the scan. Consumers must keep the prepared instruction bytes valid while the
 core runs them.
 
+Before object emission, the compiler runs LLVM early common subexpression
+elimination with MemorySSA, instruction combining, dead store elimination
+and control-flow simplification. Each compilation owns its analysis
+managers. The runtime can observe intermediate register writes and change
+mapped RAM through I/O callbacks. The optimizer must preserve these effects.
+The [benchmark comparison](benchmarks.md#llvm-optimization-before-object-emission)
+covers preparation cost and warmed execution.
+
 Set `CompileOptions::retain_artifact` to capture the relocatable host objects
 from compilation. `NativeImage::artifact()` borrows the encoded artifact from
 the image. A consumer can copy those bytes to storage and pass them to
