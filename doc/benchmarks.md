@@ -1383,3 +1383,147 @@ Latency covers detected attacks on the logical timeline.
 Keep the simpler per-access check for the consistent reduction in
 code size and executed instructions. Neither version meets the live
 render, XRun or latency requirements.
+
+### Group boundaries at forward conditional targets
+
+Compare `f6d0548` with a change to `Lowering::instructions` that starts
+a new group at every decoded conditional destination. The control
+already does this for backward branches. A forward branch into the
+middle of a group normally enters the scalar path. Splitting there
+allows the shared suffix to retire as a group on both paths, but adds
+a guard to the untaken path if it previously had a single group.
+
+The initial conditional fixture in `test/isa/cycles.s` skips two increments
+before a three-instruction suffix. Check final registers and progress
+on both paths. The taken path executes six instructions in 14 cycles.
+The other executes eight in eight cycles. Compare single stepping
+with cycle deadlines 0–26 from both branch inputs, the join and the
+next halfword. Cross-check the encoded bytes with GNU as.
+
+On the i5-1135G7, K1–K6 retired the same number of host instructions
+per guest instruction to three decimals in both builds. Full checks
+also passed with CCEN enabled. Of 2,952 consumer objects, 287 changed.
+Their combined ELF size across the whole set grew from 33,563,560
+to 33,574,176 bytes.
+
+For the pattern replay use SR-18 `ec0be39` with firmware 1.02 and the
+live filter at 44.1 kHz. Alternate order across four pairs on logical
+CPU 0. Each run loaded 2,952 objects and compiled none. All 262,796
+timed SPORT0 words and 133,509 stereo frames matched byte for byte.
+A separate twelve-strike comparison reproduced all 748,628 timed
+words. The following medians cover 1,315 post-startup 64-frame
+periods per run. Late counts sum all four runs.
+
+| Group boundaries | Host instructions (G) | Host cycles (G) | Median ms | p99 ms | Late / 5,260 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control | 15.3601 | 5.8985 | 1.163 | 1.936 | 421 |
+| Forward targets | 15.3595 | 5.8911 | 1.1565 | 1.862 | 553 |
+
+The instruction reduction is about 0.004%. The forward-target run
+in the second pair alone missed 283 deadlines. Keep this outlier.
+Clang-tidy ran concurrently with these comparisons and the first
+four synchronous JACK dummy runs. Reverse the order for another
+four JACK runs after linting finishes. There is no real-time scheduling
+on this isolated server. Measure attacks above 0.0001 within 100 ms
+on the sample timeline and compute p99 only for detected attacks.
+
+| Run | Periods | Missing | XRuns | Render p99 µs | Attacks | Latency p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control 1 | 4883 | 3276 | 38 | 2310 | 12/12 | 94.7206 |
+| Forward 1 | 4906 | 981 | 28 | 1882 | 12/12 | 5.5186 |
+| Forward 2 | 4858 | 968 | 33 | 2021 | 12/12 | 5.4959 |
+| Control 2 | 4880 | 2220 | 64 | 2323 | 10/12 | 22.3585 |
+| Forward 3 | 4887 | 2372 | 8 | 2468 | 11/12 | 29.1837 |
+| Control 3 | 4912 | 452 | 9 | 1693 | 12/12 | 4.8501 |
+| Control 4 | 4839 | 1205 | 16 | 2021 | 12/12 | 33.8755 |
+| Forward 4 | 4911 | 650 | 11 | 1853 | 12/12 | 8.1562 |
+
+All runs preloaded 484 blocks and took 28 MIDI messages without
+drops or preparation periods. JACK reported a memory locking warning.
+The advantage in the first two pairs did not hold in both additional
+pairs. Given the small change in instruction count, increased object
+size and mixed deadline results, keep the original entry boundaries.
+
+### Extending a group through a forward conditional
+
+In a second experiment keep the original group starts. If the first
+operation that ends a group is a forward conditional at position 9–12,
+allow that branch and the preceding operations to retire together.
+The normal loop checks still apply. This can avoid a separate guard
+for the comparison and branch. The existing conditional timing bound
+covers both taken and untaken paths.
+
+Extend the assembly fixture with nine increments before the original
+prefix. The conditional is now instruction 12. The taken path executes
+15 instructions in 23 cycles and the other executes 17 in 17 cycles.
+Also compare deadline stops starting after the nine increments, directly
+at the join and one instruction into the suffix.
+
+Of the 2,952 pattern objects, 237 changed. Combined ELF size fell
+from 33,563,560 to 33,529,912 bytes. Both frequently sampled blocks
+at 0x1338e and 0x135a0 changed. Their leading runs end with forward
+branches at positions 12 and 9 respectively.
+
+Measure the same four replay pairs after the other builds and lint
+checks finish. Both variants pass all six full kernel checks with
+CCEN enabled. Host instructions per guest instruction agree to three
+decimals across K1–K6. Every pattern run compiled zero objects and
+used zero fallback blocks. The timed words and PCM matched the same
+references as in the first experiment. The separate twelve-strike
+trace matched as well.
+
+| Conditional group | Host instructions (G) | Host cycles (G) | Median ms | p99 ms | Late / 5,260 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control | 15.3601 | 5.7799 | 1.135 | 1.7195 | 253 |
+| Extended | 15.2050 | 5.6558 | 1.1165 | 1.7855 | 309 |
+
+Host instructions decreased by 1.01% in every pair. Median host
+cycles fell by 2.15%. Three pairs recorded fewer late periods with
+the extension. The second pair recorded 212 late periods with the
+extension and 14 with the control. The aggregate late count and
+median p99 increased.
+
+| Run | Periods | Missing | XRuns | Render p99 µs | Attacks | Latency p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control 1 | 4894 | 604 | 19 | 1891 | 12/12 | 8.5254 |
+| Extended 1 | 4854 | 1132 | 13 | 2166 | 10/12 | 5.7000 |
+| Extended 2 | 4852 | 551 | 12 | 1776 | 12/12 | 12.1018 |
+| Control 2 | 4828 | 413 | 20 | 1753 | 12/12 | 8.3027 |
+| Extended 3 | 4831 | 449 | 32 | 1738 | 12/12 | 5.6565 |
+| Control 3 | 4829 | 519 | 17 | 1861 | 12/12 | 12.3549 |
+| Control 4 | 4846 | 413 | 15 | 1759 | 12/12 | 40.4098 |
+| Extended 4 | 4903 | 1247 | 16 | 2028 | 12/12 | 33.4844 |
+
+Each of these synchronous dummy JACK runs accepted 28 MIDI events
+with zero drops and zero preparation periods. The extended version
+missed 3,379 periods versus 1,949 for the control. It detected 46 of
+48 attacks versus 48 of 48. The lower instruction count in pattern
+playback does not establish a live improvement.
+
+After extracting the group-size calculation into a helper, compile
+both object sets again. All 2,952 pattern objects and all 3,212 strike
+objects match the timed version byte for byte after removing cache
+metadata and digests. Repeat both trace comparisons and the pattern
+PCM comparison with the refactored compiler.
+
+For a second workload measure the entire release process, including
+startup, without audio output. Pin the twelve-strike replay to CPU 0
+and stop at 3,458,712,018 guest cycles. Each invocation loaded 3,070
+blocks and compiled zero. Alternate control, extended, extended,
+control. Retired host instructions in billions were 76.6805, 76.0854,
+76.0853 and 76.6805. Host cycles in billions were 28.5184, 29.0616,
+29.4019 and 32.1990.
+
+Repeat two JACK pairs after the refactor on the same isolated server.
+
+| Run | Periods | Missing | XRuns | Render p99 µs | Attacks | Latency p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Extended 1 | 4871 | 1404 | 18 | 2194 | 12/12 | 13.4336 |
+| Control 1 | 4851 | 1036 | 22 | 2056 | 12/12 | 87.8859 |
+| Control 2 | 4869 | 2014 | 25 | 2300 | 10/12 | 50.2492 |
+| Extended 2 | 4895 | 1515 | 7 | 2242 | 10/12 | 8.2256 |
+
+Keep the extended groups for the reproducible reduction in work on
+both firmware streams and the smaller pattern objects. The last two
+pairs show fewer missing periods in total but only one pair improved.
+No run met the zero-XRun and uninterrupted-audio requirements.

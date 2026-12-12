@@ -176,6 +176,18 @@ bool can_end_group(const Instruction &decoded) noexcept {
          (control != nullptr && *control == Control::return_subroutine);
 }
 
+std::size_t guarded_run_size(std::span<const Instruction> decoded, std::size_t limit) {
+  const auto prefix = decoded.first(std::min(decoded.size(), maximum_guarded_run));
+  const auto boundary = std::ranges::find_if_not(prefix, can_group);
+  auto count = static_cast<std::size_t>(boundary - prefix.begin());
+  if (boundary != prefix.end() && can_end_group(*boundary)) { ++count; }
+  if (count <= limit) { return count; }
+
+  // Keep a nearby forward conditional with the operations computing its condition.
+  const auto *branch = std::get_if<ConditionalBranch>(&prefix[count - 1].operation);
+  return branch != nullptr && branch->displacement > 0 ? count : limit;
+}
+
 std::uint32_t guard_cycle_bound(std::span<const Instruction> decoded) noexcept {
   // The condition can depend on earlier effects in the run. Guard both paths.
   const bool conditional = std::holds_alternative<ConditionalBranch>(decoded.back().operation);
@@ -2465,10 +2477,7 @@ void Lowering::instructions(std::uint32_t address, std::span<const Instruction> 
   });
   const auto limit = products >= 2 ? maximum_guarded_run : standard_guarded_run;
   while (!decoded.empty()) {
-    const auto prefix = decoded.first(std::min(decoded.size(), limit));
-    const auto boundary = std::ranges::find_if_not(prefix, can_group);
-    auto count = static_cast<std::size_t>(boundary - prefix.begin());
-    if (boundary != prefix.end() && can_end_group(*boundary)) { ++count; }
+    auto count = guarded_run_size(decoded, limit);
     pc = address;
     for (std::size_t i = 1; i < count; ++i) {
       if (loop_target(pc) != nullptr) {
