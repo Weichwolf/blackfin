@@ -103,3 +103,14 @@
   R1 += 2;
 .Ledge_bottom:
   [P0] = R1;
+
+.section .text.local_jump,"ax",@progbits
+  JUMP.S .Lshort_join;
+  R0 += 1;
+.Lshort_join:
+  R1 += 3;
+  JUMP.S .Llong_join;
+  R2.L = 0x1234;
+.Llong_join:
+  R3 += 1;
+  JUMP (P1);

@@ -739,3 +739,74 @@ within each pair to limit the effect of changing host load. The final
 candidate lost more periods and had a higher render p99 in both pairs.
 Keep the original storage and transfer path. The experiment does not
 isolate the effect of the helper extraction from the storage change.
+
+### Direct jumps over a single instruction
+
+Use the same eight bins as the native diversity trace above. A recurring
+direct jump skipped a single 16-bit instruction. It returned to the
+dispatcher 2,136 times in these bins. The candidate extended the block
+past one skipped instruction when the target also decoded
+within the requested bounds. Across the common 2,952 pattern inputs,
+three ELF payloads changed. Total native object size increased from
+32,934,976 to 32,946,880 bytes.
+
+Repeat the untimed entry trace on SR-18 `939ecd3` with the candidate.
+Compare with the trace on the previous selector. The same transition
+appeared once in the eight bins, which recorded 162,378 native calls
+in total. Across bins 787–2,100, calls fell from 26,955,480 to 26,598,089
+(1.33%). The instrumented replay reproduced all 262,796 timed SPORT0
+words and 133,509 stereo frames. The separate twelve-strike replay
+matched all 748,628 timed words.
+
+For timing, compare against Blackfin `a5bfe0f` without tracing on CPU 0
+of the i5-1135G7. Use the live filter and 1,315 prepared post-startup
+steps of 64 frames at 44.1 kHz. Reverse execution order in pairs two
+and four. Check each trace and PCM stream against the same reference.
+
+| Pair | Original p99 ms | Joined p99 ms | Original late | Joined late |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1.913 | 1.862 | 136 | 138 |
+| 2 | 2.103 | 1.972 | 145 | 145 |
+| 3 | 2.086 | 2.040 | 141 | 115 |
+| 4 | 2.481 | 1.643 | 251 | 141 |
+
+Each run loaded 2,952 blocks, compiled none, used no fallback and matched
+both references. The p99 decreased in every pair. Its median fell from
+2.0945 to 1.917 ms. Median host instructions fell from 16.106 to 16.046
+billion. Median host cycles rose from 6.280 to 6.296 billion and median
+step time rose from 1.2145 to 1.225 ms. Late counts fell in two pairs,
+tied in one and rose in one.
+
+On a synchronous JACK dummy server at normal speed without real-time
+scheduling, repeat the twelve strikes. Reverse the initial order for
+two additional pairs after the first two favored the original selector.
+All runs preloaded 484 blocks and received 28 MIDI events with no drops
+and no preparation periods. Memory locking failed. Rows follow execution
+order.
+
+| Selector | Missing periods | Total periods | XRuns | Render p99 µs | Detected attacks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Joined | 2,857 | 4,861 | 15 | 2,400 | 8/12 |
+| Original | 2,084 | 4,855 | 18 | 2,060 | 12/12 |
+| Original | 1,991 | 4,867 | 19 | 2,062 | 12/12 |
+| Joined | 3,487 | 4,853 | 40 | 2,291 | 9/12 |
+| Original | 1,926 | 4,854 | 15 | 2,044 | 12/12 |
+| Joined | 2,277 | 4,838 | 28 | 2,183 | 12/12 |
+| Joined | 3,398 | 4,857 | 17 | 2,454 | 7/12 |
+| Original | 2,642 | 4,835 | 18 | 2,082 | 11/12 |
+
+The candidate lost more audio periods and had a higher render p99 in
+all four pairs. The original detected 47 of 48 attacks and the candidate
+detected 36. Count the first sample in either channel with absolute
+amplitude of at least 0.0001 in the first 100 ms after each strike.
+At 44.1 kHz, 220 frames is the last integer delay within 5 ms. Only
+14 original and 12 candidate strikes reached that threshold in time.
+All 48 strikes per selector count toward this check, including misses.
+Keep the original selector despite the lower call count and better
+pattern p99. Neither version met the live deadlines.
+
+The retained `.text.local_jump` assembly fixture exercises two jumps
+over 16-bit and 32-bit instructions in a complete span. Compare freshly
+compiled and reloaded execution at the exact first jump deadline, after
+the second jump and on exit. The bounded selection cases also cover a
+split instruction, two skipped instructions and a truncated target.
