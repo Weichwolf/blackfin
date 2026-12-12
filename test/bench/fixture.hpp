@@ -18,6 +18,8 @@ constexpr std::uint32_t ram_start = 0x2000;
 constexpr std::uint64_t event_period = 4096;
 constexpr std::uint64_t run_period = 256;
 
+constexpr auto cycle_counter_enable = 2U;
+
 enum class Kernel : std::uint8_t { fir, biquads, fft, control, copy, event_fir };
 
 struct Result {

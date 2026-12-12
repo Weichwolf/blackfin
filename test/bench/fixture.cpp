@@ -376,6 +376,15 @@ void Fixture::validate(std::span<const std::uint32_t> observed,
                                          observed[offset]));
   }
   const auto &regs = state.registers;
+  // The kernels never write CCEN or read CYCLES to refresh the high latch.
+  const auto counter = [](const Registers &values) {
+    return (std::uint64_t{values.cycles_high} << 32U) | read_register(values, Register::cycles);
+  };
+  const auto enabled = (read_register(registers, Register::syscfg) & cycle_counter_enable) != 0;
+  if (counter(regs) != counter(registers) + (enabled ? progress.cycles : 0) ||
+      read_register(regs, Register::cycles2) != read_register(registers, Register::cycles2)) {
+    throw std::runtime_error(std::format("{} cycle counter or read latch disagrees", name));
+  }
   if ((kernel == Kernel::control || kernel == Kernel::copy) &&
       read_register(regs, Register::r1) != expected.checksum) {
     throw std::runtime_error(std::format("{} checksum disagrees", name));

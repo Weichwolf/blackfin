@@ -954,3 +954,75 @@ fell from 28 to 20 of 48. Median render p99 rose from 2,507.5 to 2,565 µs.
 The load varied too much to attribute the timing differences to the
 layout. Keep the existing lookup path. Neither version passes live
 qualification.
+
+### Counting cycles across CCEN changes
+
+Use the 15 single-cycle instructions at the register-run entry in
+`test/isa/cycles.s`. Split the run after each of the first 14 instructions
+with `run_until`. Toggle SYSCFG.CCEN at the split in both directions.
+Start the guest counter four ticks below 64-bit rollover with a distinct
+CYCLES2 latch. At each deadline check the nominal progress, low word,
+live high word and unchanged latch independently. No instruction in this
+sequence reads CYCLES.
+
+Compare `fe21963` with an LLVM select in `Lowering::advance_cycles`.
+The candidate uses a zero increment when CCEN is clear and always writes
+the sum and carry. The control branches around the counter update when
+disabled. Both advance nominal time unconditionally.
+
+Run the six complete release workloads with default settings on CPU 2,
+then with [`--ccen`](../test/bench/README.md) on CPU 0. Within each
+mode use control, candidate, candidate, control order. Columns show
+host instructions per guest instruction with counting off and on,
+then native object bytes. Concurrent host work makes elapsed time
+comparisons across modes unreliable.
+
+| Kernel | Branch off | Select off | Branch on | Select on | Branch bytes | Select bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| K1 | 41.922 | 43.214 | 43.864 | 43.214 | 22,200 | 22,080 |
+| K2 | 15.396 | 15.908 | 16.097 | 15.908 | 36,760 | 36,576 |
+| K3 | 18.016 | 18.495 | 18.661 | 18.495 | 27,888 | 27,704 |
+| K4 | 17.115 | 18.038 | 18.423 | 18.038 | 26,496 | 26,328 |
+| K5 | 43.330 | 44.663 | 45.330 | 44.663 | 7,360 | 7,320 |
+| K6 | 43.440 | 44.728 | 45.384 | 44.728 | 22,200 | 22,080 |
+
+The select does the same work in both modes. It saves instructions
+with counting enabled and costs more with counting disabled. Both
+variants passed all six full output checks, including 13,209 interrupt
+deliveries in K6 with CCEN set.
+
+Repeat the prepared 44.1 kHz SR-18 pattern with firmware 1.02,
+consumer `cce11b0` and 64-frame steps on CPU 0. Alternate the order
+across four pairs. The candidate and control both loaded all 2,952
+objects with zero compilations during each paired run. Every replay
+matched all 262,796 timed SPORT0 words and all 133,509 stereo frames
+bit for bit. The table gives medians across runs for the first four
+metrics and sums all late steps after startup in the last column.
+
+| Counter | Billion host instructions | Billion host cycles | Median ms | p99 ms | Late / 5,260 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Branch | 15.548 | 6.492 | 1.353 | 2.405 | 2,409 |
+| Select | 15.499 | 6.861 | 1.257 | 2.352 | 1,794 |
+
+The select saved 0.31% of host instructions. Time varied substantially
+under concurrent host load. The control missed 1,300 deadlines in the
+first run and the candidate missed 923 in the fourth. The candidate
+lowered p99 and late counts in pairs one and three and raised them in
+pairs two and four. Neither met the 1.451 ms deadline consistently.
+
+The twelve-strike replay matched all 748,628 timed words. Run the same
+probe on an isolated synchronous JACK dummy server at normal speed and
+44.1 kHz with 64-frame periods. Use control, candidate, candidate,
+control order. Count attacks over 0.0001 within 100 ms of the MIDI event.
+
+| Run | Periods | Missing audio | XRuns | Render p99 µs | Attacks / 12 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Branch 1 | 4,893 | 2,840 | 27 | 2,341 | 11 |
+| Select 1 | 4,880 | 3,377 | 53 | 2,373 | 7 |
+| Select 2 | 4,914 | 3,785 | 87 | 2,446 | 7 |
+| Branch 2 | 4,870 | 3,316 | 62 | 2,302 | 7 |
+
+Each run received all 28 MIDI events and needed zero preparation
+periods. JACK reported a memory lock warning. Missing attacks prevent
+a latency pass. Keep the existing branch. The candidate increased
+render p99 and missing periods in both live pairs under this load.
