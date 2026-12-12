@@ -467,7 +467,7 @@ Lowering::Lowering(llvm::Module &module, std::uint32_t first_address)
   latched_interrupts_ = state_member(offsetof(State, events) + offsetof(CoreEvents, latched));
   entry_cycles_ = builder_.CreateLoad(builder_.getInt64Ty(), elapsed_cycles_);
   auto *const entry_pc = builder_.CreateLoad(word, pc_);
-  builder_.CreateCondBr(
+  probable_branch(
       builder_.CreateICmpEQ(entry_pc, builder_.getInt32(first_address)), next_, resume_);
   builder_.SetInsertPoint(resume_);
   targets_ = builder_.CreateSwitch(builder_.CreateLoad(word, pc_), exit_);
@@ -2264,8 +2264,7 @@ void Lowering::dispatch_next(llvm::Value &next_pc,
     builder_.CreateBr(resume_);
     return;
   }
-  builder_.CreateCondBr(
-      builder_.CreateICmpEQ(&next_pc, builder_.getInt32(sequential)), next_, resume_);
+  probable_branch(builder_.CreateICmpEQ(&next_pc, builder_.getInt32(sequential)), next_, resume_);
 }
 
 llvm::Value *Lowering::guard_memory_reads(std::span<const Instruction> decoded, llvm::Value *safe) {
