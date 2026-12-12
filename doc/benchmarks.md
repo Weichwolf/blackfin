@@ -889,3 +889,68 @@ of native objects. All 2,952 pattern and 3,212 strike-cache ELF payloads
 were byte-identical to those used for timing. Repeat the twelve strikes
 with that build and compare all 748,628 timed words again. Host timing
 above refers to the measured build.
+
+### Resolving the first prepared entry
+
+On the i5-1135G7 a user-cycle profile of Blackfin `2d42bd4` with
+SR-18 `536474c` attributed 14.81% of sampled cycles to
+`Core::run_with_limit`. The profile covers startup, on-demand and
+prepared playback. The timing below covers only the prepared pattern
+after startup. Use firmware 1.02, the live audio filter at 44.1 kHz and
+1,315 steps of 64 stereo frames on logical CPU 0.
+
+Test keeping the first span pointer, variant ID and entry address beside
+the variant vector in the immutable image. Check both ID and address
+before using the span. Other entries still require the selected variant's
+span search and instruction boundary check. Compare two separate 32-bit
+fields with a single 64-bit key containing the ID in its high half.
+
+Link each core translation unit into the same release harness with
+Clang 19 and ThinLTO. Reuse the original code generator and cache identity
+for these experiments. Each run loaded 2,952 prepared objects, compiled
+none and needed zero fallback blocks. All sixteen runs matched the
+baseline's 262,796 timed SPORT0 words and 133,509 stereo frames exactly.
+Use four pairs per layout, starting with the control in odd pairs and the
+candidate in even pairs. Each row gives medians across four runs.
+
+| Layout | Billion host instructions | Billion cycles | Median ms | p99 ms | Late steps |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control for separate fields | 15.919 | 6.249 | 1.2115 | 2.126 | 156 |
+| Separate fields | 15.973 | 6.137 | 1.2045 | 1.9675 | 108.5 |
+| Control for packed key | 15.919 | 6.308 | 1.2335 | 2.116 | 183.5 |
+| Packed key | 16.000 | 6.255 | 1.2195 | 2.043 | 159 |
+
+The separate fields lowered p99 and late counts in three of four pairs.
+The packed key did so in two pairs. Both layouts increased the number
+of host instructions. Neither met the 1.451 ms deadline consistently.
+
+The separate fields also reproduced all 748,628 timed words in the
+twelve-strike replay. Repeat the strikes on an isolated synchronous JACK
+dummy server without real-time scheduling. Use the same 44.1 kHz and
+64 frames with the emulator on CPU 0. Keep the detection threshold of
+0.0001 in either channel within 100 ms of each strike. Count attacks
+within 220 frames toward the 5 ms limit. Rows follow execution order.
+
+| Pair | Layout | Missing / total periods | XRuns | Render p99 µs | Detected | Within 5 ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Separate | 2,475 / 4,902 | 13 | 2,124 | 12 | 4 |
+| 1 | Control | 2,905 / 4,892 | 20 | 2,389 | 11 | 3 |
+| 2 | Control | 2,577 / 4,880 | 26 | 2,327 | 11 | 3 |
+| 2 | Separate | 4,863 / 4,864 | 58 | 3,514 | 0 | 0 |
+| 3 | Control | 4,860 / 4,885 | 135 | 2,626 | 0 | 0 |
+| 3 | Separate | 4,432 / 4,840 | 57 | 2,618 | 3 | 0 |
+| 4 | Separate | 3,849 / 4,838 | 41 | 2,512 | 5 | 2 |
+| 4 | Control | 4,146 / 4,917 | 58 | 3,070 | 6 | 1 |
+
+All runs preloaded 484 additional blocks, received all 28 MIDI events
+without drops and required zero preparation periods. JACK warned about
+memory locking. Other CPU-intensive jobs were active during the series.
+After pair two, reverse the starting order for two additional pairs.
+Keep both runs with zero detected attacks.
+
+Separate fields reduced missing periods in three pairs but increased
+total losses from 14,488 of 19,574 to 15,619 of 19,444. Detected attacks
+fell from 28 to 20 of 48. Median render p99 rose from 2,507.5 to 2,565 µs.
+The load varied too much to attribute the timing differences to the
+layout. Keep the existing lookup path. Neither version passes live
+qualification.

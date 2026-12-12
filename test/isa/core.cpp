@@ -503,6 +503,28 @@ bool check_intermediate_state_at_read() {
          observer.ram.front() == std::byte{2};
 }
 
+bool check_lookup_boundaries(blackfin::Core &core,
+                             const blackfin::NativeImage &source,
+                             blackfin::NativeLookup lookup,
+                             std::uint32_t destination) {
+  // A matching first variant still needs an exact instruction boundary.
+  // Enter its second instruction, then try the halfword just beyond the span.
+  for (const auto offset : {2U, 4U}) {
+    core.reset(destination + offset);
+    core.install(source, 0);
+    const auto result = core.run_until(1, 1, lookup);
+    const bool valid = offset == 2U;
+    const auto retired = valid ? 1U : 0U;
+    auto registers = core.registers();
+    if (result.execution != (valid ? ExecutionState::yielded : ExecutionState::transfer) ||
+        result.progress != blackfin::Progress{.instructions = retired, .cycles = retired} ||
+        reg(registers, Register::r0) != retired || registers.pc != destination + 4) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool check_native_transfer_lookup() {
   constexpr auto destination = entry + 0x10U;
   // R0 = 1; JUMP.S destination
@@ -563,6 +585,8 @@ bool check_native_transfer_lookup() {
       return false;
     }
   }
+  resolver.target.variant = 4;
+  if (!check_lookup_boundaries(core, *first_image, lookup, destination)) { return false; }
   begin();
   const auto at_deadline = core.run_until(6, 16, lookup);
   if (at_deadline.execution != ExecutionState::yielded || resolver.calls != 0 ||
