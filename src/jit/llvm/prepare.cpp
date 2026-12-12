@@ -275,6 +275,7 @@ private:
   llvm::Value *advance_cycles(llvm::Value *elapsed);
   void
   retire_run(llvm::Value &next_pc, llvm::Value *remaining, std::size_t count, llvm::Value *elapsed);
+  llvm::Value *unmasked_interrupts();
   llvm::Value *poll_events(llvm::Value &cycle, llvm::Value *next_pc, bool check_interrupts);
   bool memory_slot(const MemorySlot &slot, llvm::BasicBlock *retry, std::uint32_t prefix_cycles);
   bool parallel(std::uint32_t address,
@@ -437,6 +438,7 @@ private:
   llvm::Value *elapsed_cycles_;
   llvm::Value *timer_deadline_;
   llvm::Value *latched_interrupts_;
+  llvm::Value *interrupt_mask_;
   llvm::Value *cycle_budget_;
   llvm::Value *native_reads_;
   llvm::Value *read_windows_;
@@ -498,6 +500,7 @@ Lowering::Lowering(llvm::Module &module, std::uint32_t first_address)
   cycles_high_ = state_member(offsetof(State, registers) + offsetof(Registers, cycles_high));
   elapsed_cycles_ = state_member(offsetof(State, progress) + offsetof(Progress, cycles));
   timer_deadline_ = state_member(offsetof(State, timer) + offsetof(CoreTimer, deadline));
+  interrupt_mask_ = state_member(offsetof(State, events) + offsetof(CoreEvents, mask));
   latched_interrupts_ = state_member(offsetof(State, events) + offsetof(CoreEvents, latched));
   entry_cycles_ = builder_.CreateLoad(builder_.getInt64Ty(), elapsed_cycles_);
   auto *const entry_pc = builder_.CreateLoad(word, pc_);
@@ -576,6 +579,14 @@ void Lowering::retire_run(llvm::Value &next_pc,
   builder_.CreateStore(builder_.CreateSub(remaining, builder_.getInt64(count)), remaining_);
 }
 
+llvm::Value *Lowering::unmasked_interrupts() {
+  // Reload both fields after callbacks and IMASK writes. A newly enabled
+  // interrupt must be visible at the retirement of the unmasking instruction.
+  auto *const latched = builder_.CreateLoad(builder_.getInt32Ty(), latched_interrupts_);
+  auto *const mask = builder_.CreateLoad(builder_.getInt32Ty(), interrupt_mask_);
+  return builder_.CreateAnd(latched, mask);
+}
+
 llvm::Value *
 Lowering::poll_events(llvm::Value &cycle, llvm::Value *next_pc, bool check_interrupts) {
   auto *const initial = builder_.GetInsertBlock();
@@ -585,8 +596,7 @@ Lowering::poll_events(llvm::Value &cycle, llvm::Value *next_pc, bool check_inter
   auto *const deadline = builder_.CreateLoad(builder_.getInt64Ty(), timer_deadline_);
   auto *pending = builder_.CreateICmpUGE(&cycle, deadline);
   if (check_interrupts) {
-    auto *const latched = builder_.CreateLoad(builder_.getInt32Ty(), latched_interrupts_);
-    pending = builder_.CreateOr(pending, builder_.CreateIsNotNull(latched));
+    pending = builder_.CreateOr(pending, builder_.CreateIsNotNull(unmasked_interrupts()));
   }
   builder_.CreateCondBr(pending, due, resume);
 
@@ -2410,10 +2420,8 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
   // miss the scalar path retries that access, even with no RAM installed.
   if (std::ranges::any_of(decoded,
                           [](const Instruction &op) { return op.memory_slots.has_value(); })) {
-    // Scalar bundles check latched interrupts after either memory lane.
-    safe = builder_.CreateAnd(
-        safe,
-        builder_.CreateIsNull(builder_.CreateLoad(builder_.getInt32Ty(), latched_interrupts_)));
+    // Scalar bundles poll unmasked interrupts after either memory lane.
+    safe = builder_.CreateAnd(safe, builder_.CreateIsNull(unmasked_interrupts()));
   }
   const bool has_store = std::ranges::any_of(
       decoded, [](const Instruction &op) { return std::holds_alternative<Store>(op.operation); });

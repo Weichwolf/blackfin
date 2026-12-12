@@ -78,10 +78,13 @@ consumer can prepare a block starting there. An unaligned PC inside a span
 faults before interrupt service. The other modes also require aligned PCs
 inside a span to match its instruction start index.
 Native code checks the timer deadline at instruction retirement. Instructions
-that can affect interrupt delivery also check the latched bits after their
+that can affect interrupt delivery also check `ILAT & IMASK` after their
 effects, including interrupts raised by a synchronous I/O callback. The host
-checks the timer deadline and latched interrupts on entry to prepared code
+checks the timer deadline and unmasked requests on entry to prepared code
 and before handing an uncovered destination back to the consumer.
+Masked requests remain latched. A timer deadline still triggers service
+when its interrupt is masked. An instruction that enables a pending request
+checks the updated mask before the next instruction can retire.
 For cycle-limited runs, the consumer can supply a `NativeLookup` that returns
 an already prepared image and variant for an uncovered destination. The
 lookup can check that the image's instruction bytes still match board memory.

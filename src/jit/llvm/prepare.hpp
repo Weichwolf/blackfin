@@ -80,10 +80,10 @@ private:
        std::unique_ptr<llvm::MemoryBuffer> object);
 
   // The core has already checked that PC names a decoded instruction start.
-  [[nodiscard]] Stop run_entered(NativeExecution &execution,
-                                 std::uint64_t &remaining,
-                                 const std::uint8_t &yield,
-                                 std::uint64_t cycle_budget) const noexcept {
+  [[nodiscard, gnu::always_inline]] Stop run_entered(NativeExecution &execution,
+                                                     std::uint64_t &remaining,
+                                                     const std::uint8_t &yield,
+                                                     std::uint64_t cycle_budget) const noexcept {
     auto &state = execution.runtime.state;
     const auto address = state.registers.pc;
     if (interrupt_service_due(state)) {
