@@ -197,7 +197,19 @@ bool malformed_packets() noexcept {
          reject_packet(std::as_bytes(std::span(code)).first(4), blackfin::DecodeError::truncated);
 }
 
+auto little_bytes(std::uint32_t word) {
+  if constexpr (std::endian::native == std::endian::big) { word = std::byteswap(word); }
+  return std::bit_cast<std::array<std::byte, sizeof(word)>>(word);
+}
+
 bool byte_alignment() {
+  constexpr auto left = 0xf123ab81U;
+  constexpr auto right = 0x40002000U;
+  constexpr auto initial_status = 0x0103302fU;
+  constexpr auto aligned = 0xab814000U;
+  constexpr auto loaded = 0x12345678U;
+  constexpr auto reserved_width = 0xc0;
+  constexpr auto reserved_bits = 0x50;
   const auto bytes = std::as_bytes(std::span(byte_align_packet));
   const std::array spans{blackfin::CodeSpan{.address = entry, .bytes = bytes}};
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
@@ -205,29 +217,28 @@ bool byte_alignment() {
       blackfin::Core::compile({.identity = "byte-align-bundle", .variants = variants});
   if (!image) { return false; }
 
-  auto word = std::to_array<std::byte>(
-      {std::byte{0x78}, std::byte{0x56}, std::byte{0x34}, std::byte{0x12}});
+  auto word = little_bytes(loaded);
   blackfin::Core core(blackfin::Memory::window({.first = p0, .bytes = word}));
   auto expected = initial_registers();
-  reg(expected, Register::r1) = 0xf123ab81U;
-  reg(expected, Register::r2) = 0x40002000U;
-  reg(expected, Register::astat) = 0x0103302fU;
+  reg(expected, Register::r1) = left;
+  reg(expected, Register::r2) = right;
+  reg(expected, Register::astat) = initial_status;
   core.set_registers(expected);
   core.install(*image, 0);
   const auto result = core.run(2);
 
   expected.pc += bundle_size;
-  reg(expected, Register::r0) = 0xab814000U;
-  reg(expected, Register::r2) = 0x12345678U;
+  reg(expected, Register::r0) = aligned;
+  reg(expected, Register::r2) = loaded;
   auto invalid = byte_align_packet;
   invalid[4] = 0x00; // The DSP and load would both write R0.
   const auto duplicate =
       reject_packet(std::as_bytes(std::span(invalid)), blackfin::DecodeError::invalid_encoding);
   invalid = byte_align_packet;
-  invalid[3] = 0xc0; // Only the 8-, 16- and 24-bit forms are defined.
+  invalid[3] = reserved_width; // Only the 8-, 16- and 24-bit forms are defined.
   const auto reserved_mode =
       reject_packet(std::as_bytes(std::span(invalid)), blackfin::DecodeError::invalid_encoding);
-  invalid[3] = 0x50; // Table C-20 requires bits 12 and 13 to be zero.
+  invalid[3] = reserved_bits; // Table C-20 requires bits 12 and 13 to be zero.
   return result.execution == ExecutionState::transfer && result.progress.instructions == 1 &&
          core.registers() == expected && duplicate && reserved_mode &&
          reject_packet(std::as_bytes(std::span(invalid)), blackfin::DecodeError::invalid_encoding);
@@ -247,6 +258,98 @@ bool malformed_quad_arithmetic() noexcept {
          reject_packet(quad, blackfin::DecodeError::invalid_encoding);
 }
 
+// Two increments followed by the last two packets in bundle.s.
+bool guarded_bundle_stores() {
+  constexpr auto bytes =
+      std::to_array<std::uint8_t>({0x08, 0x64, 0x08, 0x64, 0x04, 0xcc, 0x0a, 0x00, 0x00, 0x92,
+                                   0x00, 0x00, 0x04, 0xcc, 0x0a, 0x00, 0x02, 0x91, 0x02, 0x9e});
+  constexpr auto last_packet = entry + 4U + bundle_size;
+  constexpr auto sum = 0x80000000U;
+  const std::array spans{
+      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(bytes))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image = blackfin::Core::compile({.identity = "bundle-stores", .variants = variants});
+  if (!image) { return false; }
+
+  std::array<std::byte, 8> ram{};
+  ram[4] = std::byte{7};
+  std::array<std::byte, 4> dag{};
+  const std::array windows{blackfin::Ram{.first = p0, .bytes = ram},
+                           blackfin::Ram{.first = i0, .bytes = dag}};
+  blackfin::Core mapped(blackfin::Memory::fixed_mapped(windows));
+  mapped.set_registers(initial_registers());
+  mapped.install(*image, 0);
+  const auto done = mapped.run_until(5, 16);
+  auto registers = mapped.registers();
+  if (done.execution != ExecutionState::transfer ||
+      done.progress != blackfin::Progress{.instructions = 4, .cycles = 4} ||
+      ram.front() != std::byte{2} || dag.front() != std::byte{1} ||
+      reg(registers, Register::p0) != p1 || reg(registers, Register::i0) != i1 ||
+      reg(registers, Register::r0) != sum || reg(registers, Register::r2) != 7) {
+    return false;
+  }
+
+  struct Observer {
+    blackfin::Core *core{};
+    unsigned writes{};
+    bool saw_prefix{};
+  } observer;
+
+  const blackfin::Io watched_io{
+      .owner = &observer,
+      .on_mapped_write = [](void *owner, std::uint32_t address, MemoryWidth width) noexcept {
+        auto &seen = *static_cast<Observer *>(owner);
+        auto before = seen.core->registers();
+        ++seen.writes;
+        seen.saw_prefix = address == p0 && width == MemoryWidth::word && before.pc == entry + 4U &&
+                          seen.core->progress().cycles == 2 && reg(before, Register::p0) == p0 &&
+                          reg(before, Register::r0) == 2;
+        seen.core->request_yield();
+      }};
+  ram.front() = std::byte{};
+  dag.front() = std::byte{};
+  blackfin::Core watched(blackfin::Memory::fixed_mapped(windows), &watched_io);
+  observer.core = &watched;
+  watched.set_registers(initial_registers());
+  watched.install(*image, 0);
+  const auto stop = watched.run_until(5, 16);
+  registers = watched.registers();
+  if (stop.execution != ExecutionState::yielded ||
+      stop.progress != blackfin::Progress{.instructions = 3, .cycles = 3} ||
+      registers.pc != last_packet || reg(registers, Register::p0) != p1 ||
+      reg(registers, Register::r0) != sum || observer.writes != 1 || !observer.saw_prefix ||
+      ram.front() != std::byte{2} || dag.front() != std::byte{}) {
+    return false;
+  }
+
+  observer = {};
+  const blackfin::Io io{
+      .owner = &observer,
+      .write =
+          [](void *owner, std::uint32_t address, MemoryWidth width, std::uint32_t value) noexcept {
+            auto &seen = *static_cast<Observer *>(owner);
+            auto before = seen.core->registers();
+            ++seen.writes;
+            seen.saw_prefix = address == i0 && width == MemoryWidth::word && value == 1 &&
+                              before.pc == last_packet && seen.core->progress().cycles == 3 &&
+                              reg(before, Register::p0) == p1 && reg(before, Register::r0) == sum &&
+                              reg(before, Register::r2) == 1;
+            return false;
+          }};
+  blackfin::Core faulting(blackfin::Memory::fixed_mapped(std::span(windows).first<1>()), &io);
+  observer.core = &faulting;
+  faulting.set_registers(initial_registers());
+  faulting.install(*image, 0);
+  const auto fault = faulting.run_until(5, 16);
+  registers = faulting.registers();
+  return fault.execution == ExecutionState::fault &&
+         fault.progress == blackfin::Progress{.instructions = 3, .cycles = 3} &&
+         fault.fault ==
+             blackfin::Fault{.reason = blackfin::FaultReason::memory, .address = last_packet} &&
+         observer.writes == 1 && observer.saw_prefix && reg(registers, Register::i0) == i0 &&
+         reg(registers, Register::r2) == 1;
+}
+
 bool guarded_bundle_loads() {
   constexpr auto packet = entry + 4U;
   constexpr blackfin::Progress prefix{.instructions = 2, .cycles = 2};
@@ -258,10 +361,6 @@ bool guarded_bundle_loads() {
   const auto image = blackfin::Core::compile({.identity = "bundle-guard", .variants = variants});
   if (!image) { return false; }
 
-  const auto little_bytes = [](std::uint32_t word) {
-    if constexpr (std::endian::native == std::endian::big) { word = std::byteswap(word); }
-    return std::bit_cast<std::array<std::byte, sizeof(word)>>(word);
-  };
   auto first_ram = little_bytes(first_value);
   auto second_ram = little_bytes(first_dag_word);
   const std::array windows{blackfin::Ram{.first = p0, .bytes = first_ram},
@@ -318,7 +417,8 @@ int main() {
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
   const auto image = blackfin::Core::compile({.identity = "bundle", .variants = variants});
   if (!image || !run_bundles(*image) || !reject_load(*image) || !malformed_packets() ||
-      !malformed_quad_arithmetic() || !byte_alignment() || !guarded_bundle_loads()) {
+      !malformed_quad_arithmetic() || !byte_alignment() || !guarded_bundle_loads() ||
+      !guarded_bundle_stores()) {
     std::cerr << "Blackfin multi-issue instruction test failed\n";
     return EXIT_FAILURE;
   }

@@ -1527,3 +1527,66 @@ Keep the extended groups for the reproducible reduction in work on
 both firmware streams and the smaller pattern objects. The last two
 pairs show fewer missing periods in total but only one pair improved.
 No run met the zero-XRun and uninterrupted-audio requirements.
+
+### Guarded stores in DSP packets
+
+Compare against `7a3be24` with SR-18 `4b3c5aa`, firmware 1.02 and the
+diagnostic pattern image `22840d12` on logical CPU 0 of the i5-1135G7.
+Use the live PCM filter at 44.1 kHz and periods of 64 frames. Measure
+user instructions and cycles in the prepared pass from the first
+period with a deadline of at least 457,000,000 cycles through the
+last period, including the partial period. Compute the realtime factor
+and accumulated delay on the 1,314 full periods only. Compare every
+timestamped SPORT0 word and every float PCM byte across builds.
+
+Exercise both store positions with the last packets in `test/isa/bundle.s`.
+The first packet must store the old DSP destination, even when a mapped
+write observer requests a yield. A failed second store must see the
+completed prefix and leave the parallel load and pointer update uncommitted.
+Check all six full kernels with cycle counting both enabled and disabled.
+
+The decoder already rejects packets with two stores. The candidate
+allows a store through the existing bundle guard unless a load follows
+it in the second slot. Pass the packet retry block to the store so
+alignment, mapping and write notifications can redirect to the scalar
+path before committing memory. Retain the existing interrupt check.
+
+In each run the cache supplied 3,130 blocks without compilation.
+The native objects differed for 276 blocks. Total ELF size increased
+from 36,434,392 to 36,521,808 bytes. The instrumented runs matched
+262,796 timestamped words and 133,509 stereo frames across both builds.
+Host instruction counts fell by 1.82%. Median host cycles decreased
+by 0.42%, while median p99 rose from 1.495 to 1.819 ms.
+
+| Run | Billion instructions | Billion cycles | Realtime factor | p99 ms | Over budget | Simulated misses | Peak delay ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| control1 | 15.3650 | 5.6356 | 1.259 | 1.506 | 17 | 19 | 0.374 |
+| candidate1 | 15.0858 | 5.6924 | 1.243 | 1.878 | 63 | 117 | 4.101 |
+| candidate2 | 15.0858 | 5.7224 | 1.243 | 1.89 | 86 | 174 | 2.48 |
+| control2 | 15.3650 | 5.7142 | 1.242 | 1.834 | 69 | 127 | 2.78 |
+| control3 | 15.3650 | 5.6932 | 1.246 | 1.483 | 15 | 17 | 0.288 |
+| candidate3 | 15.0858 | 5.5198 | 1.287 | 1.605 | 26 | 35 | 0.513 |
+| candidate4 | 15.0858 | 5.5885 | 1.267 | 1.76 | 54 | 86 | 2.423 |
+| control4 | 15.3650 | 5.5807 | 1.272 | 1.461 | 16 | 23 | 0.716 |
+
+Repeat with the unmodified consumer pattern benchmark, starting with
+the candidate. Each invocation compares on-demand and prepared output
+internally. Use the same caches and reverse the order between pairs.
+
+| Run | Realtime factor | p99 ms | Over budget | Simulated misses | Peak delay ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| candidate5 | 1.302 | 1.388 | 9 | 10 | 0.276 |
+| control5 | 1.293 | 1.597 | 24 | 36 | 2.162 |
+| control6 | 1.3 | 1.374 | 5 | 7 | 0.348 |
+| candidate6 | 1.305 | 1.483 | 15 | 19 | 0.462 |
+| candidate7 | 1.26 | 1.5 | 26 | 29 | 0.529 |
+| control7 | 1.274 | 1.709 | 49 | 60 | 0.66 |
+| control8 | 1.261 | 1.563 | 31 | 42 | 0.474 |
+| candidate8 | 1.276 | 1.481 | 17 | 26 | 1.194 |
+
+The unmodified benchmark has fewer late renders and a lower p99 in
+three of four pairs. Its median p99 falls from 1.580 to 1.482 ms.
+Keep the reduction in host instructions with exact output. The change
+in timing depends on the executable, and even the best run exceeded
+the period budget on nine renders with the candidate. These measurements
+do not establish live JACK performance.
