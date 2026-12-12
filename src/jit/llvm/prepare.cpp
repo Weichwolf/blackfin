@@ -358,6 +358,14 @@ private:
   void stack_registers(const StackRegisters &operation);
   void stack_frame(const StackFrame &operation);
   void interrupt_control(const InterruptControl &operation);
+
+  struct LoopEdge {
+    std::uint32_t bottom;
+    std::uint32_t top;
+    unsigned index;
+  };
+
+  const LoopEdge *loop_edge(std::uint32_t address) const;
   llvm::ConstantInt *loop_target(std::uint32_t address);
   void setup_loop(std::uint32_t address, const LoopSetup &operation);
   llvm::Value *next_address(std::uint32_t address, std::uint32_t sequential);
@@ -414,7 +422,7 @@ private:
   llvm::BasicBlock *exit_;
   llvm::BasicBlock *next_;
   llvm::SwitchInst *targets_;
-  std::vector<std::pair<std::uint32_t, std::uint32_t>> loop_edges_;
+  std::vector<LoopEdge> loop_edges_;
   std::vector<std::pair<llvm::SwitchInst *, llvm::ConstantInt *>> static_edges_;
 };
 
@@ -1916,12 +1924,14 @@ void Lowering::interrupt_control(const InterruptControl &operation) {
   }
 }
 
+const Lowering::LoopEdge *Lowering::loop_edge(std::uint32_t address) const {
+  const auto edge = std::ranges::find(loop_edges_, address, &LoopEdge::bottom);
+  return edge == loop_edges_.end() ? nullptr : &*edge;
+}
+
 llvm::ConstantInt *Lowering::loop_target(std::uint32_t address) {
-  // The runtime loop registers still decide which PC wins on a shared bottom.
-  for (const auto &[bottom, top] : loop_edges_) {
-    if (bottom == address) { return builder_.getInt32(top); }
-  }
-  return nullptr;
+  const auto *edge = loop_edge(address);
+  return edge == nullptr ? nullptr : builder_.getInt32(edge->top);
 }
 
 void Lowering::setup_loop(std::uint32_t address, const LoopSetup &operation) {
@@ -1939,14 +1949,30 @@ llvm::Value *Lowering::next_address(std::uint32_t address, std::uint32_t sequent
   const std::array bottoms{builder_.CreateICmpEQ(read(Register::lb0), builder_.getInt32(address)),
                            builder_.CreateICmpEQ(read(Register::lb1), builder_.getInt32(address))};
   auto *const fallthrough = builder_.getInt32(sequential);
-  auto *const initial = builder_.GetInsertBlock();
+  auto *direct = builder_.GetInsertBlock();
+  llvm::Value *destination = fallthrough;
   auto &context = builder_.getContext();
   auto *const retirement = llvm::BasicBlock::Create(context, "loop.retire", function_, exit_);
   auto *const done = llvm::BasicBlock::Create(context, "loop.done", function_, exit_);
-  auto *const matches_bottom = builder_.CreateOr(bottoms[0], bottoms[1]);
-  if (loop_target(address) != nullptr) {
-    probable_branch(matches_bottom, retirement, done);
+  if (const auto *edge = loop_edge(address)) {
+    // LSETUP predicts the counter, but the live registers determine the
+    // destination. Loop 1 always wins while it repeats at a shared bottom.
+    direct = llvm::BasicBlock::Create(context, "loop.repeat", function_, exit_);
+    const auto counter = loop_register(Register::lc0, edge->index);
+    auto *const count = read(counter);
+    auto *const selected = edge->index == 1U
+                               ? bottoms[1]
+                               : builder_.CreateAnd(bottoms[0], builder_.CreateNot(bottoms[1]));
+    probable_branch(
+        builder_.CreateAnd(selected, builder_.CreateICmpUGT(count, builder_.getInt32(1))),
+        direct,
+        retirement);
+    builder_.SetInsertPoint(direct);
+    write(counter, builder_.CreateSub(count, builder_.getInt32(1)));
+    destination = read(loop_register(Register::lt0, edge->index));
+    builder_.CreateBr(done);
   } else {
+    auto *const matches_bottom = builder_.CreateOr(bottoms[0], bottoms[1]);
     probable_branch(builder_.CreateNot(matches_bottom), done, retirement);
   }
   builder_.SetInsertPoint(retirement);
@@ -1969,7 +1995,7 @@ llvm::Value *Lowering::next_address(std::uint32_t address, std::uint32_t sequent
   builder_.CreateBr(done);
   builder_.SetInsertPoint(done);
   auto *const result = builder_.CreatePHI(builder_.getInt32Ty(), 2);
-  result->addIncoming(fallthrough, initial);
+  result->addIncoming(destination, direct);
   result->addIncoming(next, retirement);
   return result;
 }
@@ -2435,7 +2461,8 @@ void Lowering::instructions(std::uint32_t address, std::span<const Instruction> 
   for (const auto &op : decoded) {
     if (const auto *loop = std::get_if<LoopSetup>(&op.operation)) {
       loop_heads.insert(pc + loop->top_offset);
-      loop_edges_.emplace_back(pc + loop->bottom_offset, pc + loop->top_offset);
+      loop_edges_.push_back(
+          {.bottom = pc + loop->bottom_offset, .top = pc + loop->top_offset, .index = loop->index});
     } else if (const auto *branch = std::get_if<ConditionalBranch>(&op.operation)) {
       if (branch->displacement < 0) {
         loop_heads.insert(pc + static_cast<std::uint32_t>(branch->displacement));

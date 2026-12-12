@@ -143,8 +143,13 @@ instruction retirement.
 Lowering starts a new run at hardware loop tops and at destinations of
 backward conditional branches in the decoded span. This lets a returning
 iteration use the guard again. Runs end at decoded hardware loop bottoms.
-LLVM favors loop retirement there. Both grouped retirement and scalar fallthrough check
-the actual next PC against the top from `LSETUP`. Matching PCs take a direct edge.
+At a decoded bottom, the first matching `LSETUP` predicts the loop
+index. If the live bottom matches the PC and its count exceeds one,
+loop 1 can repeat immediately. Loop 0 can do so only when `LB1` differs
+from the PC. This path decrements just the selected counter and reads
+its live top. All other cases use the full loop priority rules.
+Both grouped retirement and scalar fallthrough check the actual next
+PC against the top from `LSETUP`. Matching PCs take a direct edge.
 Changing the loop registers or sharing the bottom can select another
 destination, which still goes through normal PC dispatch.
 
