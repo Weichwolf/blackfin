@@ -120,10 +120,12 @@ and scalar RAM transfers together, extending to twelve in blocks with
 repeated standalone DSP products. A shorter group can also extend
 to include a forward conditional at position 9 through 12 if every
 preceding operation is eligible. Loop boundaries can still shorten
-the group. NOPs and immediate loads
-and moves involving the DAG registers I, M, B and L can share a guard
-with the surrounding operations. Transfers involving loop counters or
-loop addresses still end the run. The native guard checks the instruction
+the group. NOPs and immediate loads into data, pointer and DAG registers
+can share a guard with the surrounding operations. Register moves may
+also access ASTAT, RETS and either accumulator's word or extension.
+The scalar and grouped paths use the same masks and sign extension.
+Moves involving loop registers, privileged registers or the cycle
+counter still end the run. The native guard checks the instruction
 and cycle budgets, the timer deadline and active hardware
 loop bottoms. A run can retire an active loop bottom at its final
 instruction if the decoder found that bottom in a loop setup, the run

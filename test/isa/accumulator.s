@@ -90,3 +90,13 @@ fixture_end:
   R2.H = R3.L * R4.L (M, TFU);
   R5.L = (A0 += R3.L * R4.L) (TFU);
   R5.H = (A1 += R3.H * R4.H) (M, TFU);
+
+.section .text.moves,"ax",@progbits
+  A0.X = R0;
+  R1 = A0.X;
+  A1.W = R1;
+  R2 = A1.W;
+  ASTAT = R3;
+  R4 = ASTAT;
+  RETS = R5;
+  RTS;

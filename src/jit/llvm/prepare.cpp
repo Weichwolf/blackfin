@@ -119,6 +119,12 @@ bool plain_register(Register reg) noexcept {
   return reg <= Register::fp;
 }
 
+bool groupable_move_register(Register reg) noexcept {
+  // Loop state, supervisor checks and the cycle latch require scalar retirement.
+  return reg <= Register::l3 || reg == Register::rets || reg == Register::astat ||
+         (reg >= Register::a0x && reg <= Register::a1w);
+}
+
 bool can_group(const Instruction &decoded) noexcept {
   if (decoded.memory_slots) {
     // A retry replays the whole packet. A store must be its last memory access.
@@ -145,7 +151,7 @@ bool can_group(const Instruction &decoded) noexcept {
            (plain_register(address) || (address >= Register::i0 && address <= Register::i3));
   }
   if (const auto *move = std::get_if<RegisterMove>(&op)) {
-    return move->source <= Register::l3 && move->destination <= Register::l3;
+    return groupable_move_register(move->source) && groupable_move_register(move->destination);
   }
   return std::holds_alternative<PointerAdd>(op) || std::holds_alternative<DataAdd>(op) ||
          std::holds_alternative<DataAddShift>(op) || std::holds_alternative<DataBinary>(op) ||
