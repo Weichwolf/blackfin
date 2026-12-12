@@ -131,8 +131,9 @@ bool can_group(const Instruction &decoded) noexcept {
   }
   // These operations leave the loop registers and event state untouched.
   const auto &op = decoded.operation;
+  if (const auto *control = std::get_if<Control>(&op)) { return *control == Control::nop; }
   if (const auto *load = std::get_if<ImmediateLoad>(&op)) {
-    return plain_register(load->destination);
+    return load->destination <= Register::l3;
   }
   if (const auto *load = std::get_if<Load>(&op)) {
     const auto address = load->address;
@@ -145,7 +146,7 @@ bool can_group(const Instruction &decoded) noexcept {
            (plain_register(address) || (address >= Register::i0 && address <= Register::i3));
   }
   if (const auto *move = std::get_if<RegisterMove>(&op)) {
-    return plain_register(move->source) && plain_register(move->destination);
+    return move->source <= Register::l3 && move->destination <= Register::l3;
   }
   return std::holds_alternative<PointerAdd>(op) || std::holds_alternative<DataAdd>(op) ||
          std::holds_alternative<DataAddShift>(op) || std::holds_alternative<DataBinary>(op) ||
@@ -173,6 +174,13 @@ bool can_end_group(const Instruction &decoded) noexcept {
     return std::holds_alternative<std::int32_t>(branch->target);
   }
   return std::holds_alternative<ConditionalBranch>(decoded.operation);
+}
+
+bool use_guard(std::span<const Instruction> run) noexcept {
+  constexpr std::size_t minimum_run = 3;
+  if (run.size() >= minimum_run) { return true; }
+  return run.size() == 2 && std::holds_alternative<Compare>(run.front().operation) &&
+         std::holds_alternative<ConditionalBranch>(run.back().operation);
 }
 
 std::uint32_t guard_cycle_bound(std::span<const Instruction> decoded) noexcept {
@@ -2385,7 +2393,6 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
 }
 
 void Lowering::instructions(std::uint32_t address, std::span<const Instruction> decoded) {
-  constexpr std::size_t minimum_run = 3;
   // Interior entries resume in the scalar path. Give loop back edges their own guard.
   std::unordered_set<std::uint32_t> loop_heads;
   auto pc = address;
@@ -2420,8 +2427,9 @@ void Lowering::instructions(std::uint32_t address, std::span<const Instruction> 
       pc += static_cast<std::uint32_t>(decoded[i - 1].size_bytes);
       if (loop_heads.contains(pc)) { count = i; }
     }
-    if (count >= minimum_run) {
-      address = guarded_run(address, decoded.first(count));
+    const auto run = decoded.first(count);
+    if (use_guard(run)) {
+      address = guarded_run(address, run);
       decoded = decoded.subspan(count);
     } else {
       const auto &op = decoded.front();

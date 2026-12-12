@@ -423,3 +423,59 @@ cmake --build --preset release --target blackfin-kernels
 taskset -c 0 build/release/test/bench/blackfin-kernels all
 build/release/test/bench/blackfin-kernels --full-check
 ```
+
+## Short conditional branches and DAG setup
+
+The comparison uses the same host and logical CPU 0 with Clang/LLVM
+19.1.7. The baseline is `3f072e4`. Two pairs ran in opposite order.
+Each cell gives the mean of the two per-run medians per guest instruction.
+
+| Kernel | Host instructions before | After | Host cycles before | After |
+| --- | ---: | ---: | ---: | ---: |
+| K1 FIR | 42.243 | 42.243 | 8.465 | 8.514 |
+| K2 biquads | 15.870 | 15.493 | 3.330 | 3.231 |
+| K3 FFT | 18.083 | 18.140 | 3.874 | 3.753 |
+| K4 indirect control | 18.889 | 18.885 | 3.718 | 3.726 |
+| K5 checked copy | 43.330 | 43.330 | 9.398 | 9.442 |
+| K6 FIR with interrupts | 43.757 | 43.757 | 9.581 | 9.258 |
+
+K2 had the largest instruction reduction. K3 retired slightly more host
+instructions. Total preparation for the six kernels averaged 0.992 seconds
+before and 1.002 seconds after the change. A separate public Core test
+checks the complete state against single stepping for 1,344 combinations
+of branch outcome, loop configuration, cycle deadline and instruction limit.
+
+Eight alternating pairs used SR-18 revision `a4c483b`, the live converter
+and the same MIDI pattern offline. The second four pairs reversed the
+starting order. All 16 replays loaded 2,952 native objects without
+compilation or fallback and reproduced all 262,796 timestamped SPORT0
+words and 133,509 stereo frames exactly. The objects grew from
+32,777,384 to 33,026,952 bytes. The table reports medians across runs
+for 1,315 post-boot steps at 44.1 kHz and 64 frames.
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Billion host instructions | 16.277 | 16.115 |
+| Billion host cycles | 6.409 | 6.453 |
+| Median step, ms | 1.265 | 1.281 |
+| p99 step, ms | 2.005 | 1.9365 |
+| Late steps | 185 | 167.5 |
+
+All eight pairs used fewer host instructions. The p99 fell in six pairs
+and the late count fell in three. The median step and host cycle count
+increased slightly. Every p99 exceeded the 1.451 ms deadline.
+
+After refactoring the guard predicate, all 2,952 pattern objects and all
+3,212 objects in the separate twelve-strike cache had identical ELF payloads
+to the measured build. The twelve-strike offline replay also matched all
+748,628 timestamped SPORT0 words.
+
+Two normal-clock runs on a synchronous JACK dummy server at 44.1 kHz
+and 64 frames received all 28 MIDI events without drops. Neither run
+required further native preparation. JACK ran without real-time scheduling
+and reported a memory lock failure. Missing audio prevented a latency pass.
+
+| Run | Missing periods | Total periods | XRuns | Render p99 (µs) | Worst render (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First | 4,352 | 4,892 | 26 | 2,476 | 3,469 |
+| Second | 4,187 | 4,848 | 85 | 2,462 | 2,910 |

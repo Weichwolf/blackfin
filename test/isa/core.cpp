@@ -293,6 +293,69 @@ bool check_fixed_reads_and_mapped_relocation() {
          fault.fault == blackfin::Fault{.reason = blackfin::FaultReason::memory, .address = entry};
 }
 
+bool matches_single_steps(blackfin::Core &grouped,
+                          blackfin::Core &scalar,
+                          const blackfin::Registers &initial) {
+  constexpr auto max_cycles = 24U;
+  constexpr auto max_steps = 14U;
+  for (auto deadline = 1U; deadline <= max_cycles; ++deadline) {
+    for (auto budget = 1U; budget <= max_steps; ++budget) {
+      grouped.reset(entry);
+      grouped.set_registers(initial);
+      scalar.reset(entry);
+      scalar.set_registers(initial);
+      const auto result = grouped.run_until(deadline, budget);
+      while (scalar.progress().cycles < deadline && scalar.progress().instructions < budget) {
+        if (scalar.run(1).execution != ExecutionState::yielded) { break; }
+      }
+      if (grouped.state() != scalar.state() || result.progress != scalar.progress()) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool check_short_guards() {
+  // GNU as 2.42, -mcpu=bf531, from .short_guards in flow.s.
+  constexpr auto code = std::to_array<std::uint8_t>(
+      {0x00, 0x0c, 0x02, 0x18, 0x09, 0x64, 0x10, 0xe1, 0x00, 0x80, 0x50, 0xe1, 0x00, 0x00,
+       0x00, 0x00, 0x21, 0x34, 0x80, 0x36, 0x22, 0x36, 0x03, 0x9c, 0xa0, 0x30, 0x20, 0x00});
+  const std::array spans{
+      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(code))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image = blackfin::Core::compile({.identity = "short-guards", .variants = variants});
+  if (!image) { return false; }
+
+  std::array<std::byte, 4> ram{std::byte{7}};
+  const auto memory = blackfin::Memory::window({.first = ram_address, .bytes = ram});
+  blackfin::Core grouped(memory);
+  blackfin::Core scalar(memory);
+  grouped.install(*image, 0);
+  scalar.install(*image, 0);
+  constexpr auto near_counter_wrap = 0xfffffffcU;
+  for (const auto input : {0U, 1U}) {
+    for (const auto repeats : {0U, 2U}) {
+      blackfin::Registers initial{.pc = entry};
+      reg(initial, Register::r0) = input;
+      reg(initial, Register::r2) = ram.size();
+      reg(initial, Register::syscfg) |= 2U;
+      reg(initial, Register::cycles) = near_counter_wrap;
+      reg(initial, Register::lc0) = repeats;
+      reg(initial, Register::lt0) = entry;
+      reg(initial, Register::lb0) = entry;
+      if (!matches_single_steps(grouped, scalar, initial)) { return false; }
+      auto registers = grouped.registers();
+      if (grouped.state().execution != ExecutionState::waiting ||
+          reg(registers, Register::m0) != input || reg(registers, Register::r3) != 7 ||
+          reg(registers, Register::r4) != ram_address) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 bool check_guarded_read_prefix() {
   // R0 = [P0]; R0 += 1; R1 = [P1]; R2 += 1
   constexpr auto code =
@@ -895,10 +958,11 @@ bool check_interrupt_latched_by_read() {
 int main() try {
   if (!run_images_after_compile_threads_exit() || !run_image() || !reject_invalid_memory() ||
       !check_memory_fault_and_rebind() || !check_fixed_reads_and_mapped_relocation() ||
-      !check_guarded_read_prefix() || !check_intermediate_state_at_read() ||
-      !check_native_transfer_lookup() || !check_fixed_write_notification() ||
-      !check_mapped_write_range() || !check_mixed_width_entries() ||
-      !check_external_interrupt_before_resuming() || !check_interrupt_latched_by_read()) {
+      !check_short_guards() || !check_guarded_read_prefix() ||
+      !check_intermediate_state_at_read() || !check_native_transfer_lookup() ||
+      !check_fixed_write_notification() || !check_mapped_write_range() ||
+      !check_mixed_width_entries() || !check_external_interrupt_before_resuming() ||
+      !check_interrupt_latched_by_read()) {
     std::cerr << "Blackfin public Core or Memory contract failed\n";
     return EXIT_FAILURE;
   }
