@@ -1815,3 +1815,50 @@ the firmware pattern is much smaller. Both revised JACK runs lost
 audio periods and had XRuns. All MIDI events arrived, but two of the
 first run's twelve strikes lacked a detected onset. Live qualification
 remains open.
+
+### Transfers with a masked interrupt
+
+Compare against `b8a6bc2` on the i5-1135G7. The new
+`blackfin-transfers --masked` workload keeps IVG10 latched but masked
+for five million two-instruction blocks per ownership mode. The
+companion ISA test raises IVG10 before the firmware unmasks it with
+STI. Check that it remains pending until the reset handler executes
+RTI and that the interrupt return address identifies the user PC.
+
+An initial experiment checked the mask at every native entry and
+uncovered transfer. In eight alternating pairs on CPU 2 this reduced
+median host cycles per borrowed block from 59.52 to 48.08 with IVG10
+pending, but increased them from 40.28 to 48.16 without it. The normal
+path gained 19 host instructions per borrowed block. Discard that
+version.
+
+Count interrupt service requests across both passes of the SR-18
+pattern benchmark with consumer `32594e7`, firmware 1.02 and the
+[revised drum bank](https://github.com/Weichwolf/sr18-emu/pull/369)
+plus the three-note diagnostic. Of 87,950 calls, 102 found no
+unmasked latched bit, 13,694 found global interrupt disable set
+with an unmasked bit and none found the timer due. These counts
+include startup. The remaining calls still require priority checks.
+
+Move the deadline check into interrupt service so it can skip calling
+the timer implementation when nothing is due. Leave the transfer
+path unchanged. Repeat both workloads with the same benchmark code
+on each core, reversing order on even pairs.
+
+Median cost per block across eight pairs on CPU 2 follows.
+
+| Pending | Ownership | Instructions before | After | Cycles before | After |
+|---|---|---:|---:|---:|---:|
+| none | retain | 216.5 | 216.5 | 45.79 | 45.69 |
+| none | borrow | 188.5 | 188.5 | 41.02 | 41.63 |
+| masked | retain | 268.5 | 260.5 | 61.95 | 56.98 |
+| masked | borrow | 240.5 | 232.5 | 60.78 | 54.16 |
+
+For the firmware comparison on CPU 0, use matching warm caches
+with 3,129 identical ELF payloads each. All four alternating pairs
+produced identical traces (262,796 words) and PCM (133,509 frames)
+without compilation. Median offline throughput went from 1.280 to
+1.294 times real time. Median per-run p99 for 64 frames at 44.1 kHz
+went from 1.725 to 1.705 ms, above the 1.451 ms budget. Median
+simulated misses went from 66 to 74. The masked case saves eight
+instructions, but the pattern shows no reliable real-time gain.

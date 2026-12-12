@@ -179,7 +179,9 @@ Stop apply(Runtime &runtime,
 }
 
 Stop service_interrupts(State &state) noexcept {
-  advance_timer(state);
+  if (state.progress.cycles >= state.timer.deadline && state.timer.deadline != CoreTimer::stopped) {
+    expire_timer(state);
+  }
   auto &events = state.events;
   const auto candidates = events.latched & events.mask & implemented_interrupts;
   if (candidates == 0 || (events.active & interrupt_disable) != 0) { return Stop::completed; }

@@ -24,6 +24,7 @@ enum class TimerRegister : std::uint32_t {
 [[nodiscard]] std::optional<std::uint32_t> read_timer(const State &state,
                                                       std::uint32_t address) noexcept;
 bool write_timer(State &state, TimerRegister reg, std::uint32_t value) noexcept;
-void advance_timer(State &state) noexcept;
+// The timer must be running and its deadline must have been reached.
+void expire_timer(State &state) noexcept;
 
 }
