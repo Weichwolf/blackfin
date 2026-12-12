@@ -563,3 +563,88 @@ seven for the last control. Both offset runs lost fewer audio periods
 and had more XRuns than either control. Missing attacks prevent latency
 qualification. Retain the default loader pending a more consistent
 deadline improvement.
+
+### Native block diversity at recurring deadlines
+
+On core `dc26e77` and consumer `8e0cca2`, trace each admitted call to
+`run_entered` in a separate untimed replay. Record the guest PC before
+and after the call. Assign it to a step using the integer part of
+`cycles_after * 44100 / (64 * 400000000)`. This places a return exactly
+on a boundary in the following bin. Compare each recurring position
+with the preceding step. The indices below include boot.
+
+| Step | Calls | Distinct entry PCs | Distinct (entry PC, return PC) pairs | Calls in ten most common pairs |
+| ---: | ---: | ---: | ---: | ---: |
+| 860 | 20,457 | 159 | 275 | 4,953 |
+| 861 | 20,616 | 476 | 670 | 4,778 |
+| 1,205 | 20,420 | 210 | 337 | 4,891 |
+| 1,206 | 20,727 | 503 | 719 | 4,683 |
+| 1,549 | 20,396 | 160 | 279 | 4,906 |
+| 1,550 | 20,747 | 507 | 727 | 4,689 |
+| 1,894 | 20,415 | 218 | 347 | 4,892 |
+| 1,895 | 20,735 | 510 | 724 | 4,687 |
+
+Each recurring step had less than 2% more calls and more than twice
+as many distinct entries as its neighbor. The ten most common pairs
+accounted for fewer calls in each recurring step. These counts cover
+transfers between calls. They omit branches within native functions
+and cannot identify which host branches the CPU mispredicted.
+
+A second trace included each prepared span's first address. Across bins
+787–2,100, 26,788,025 of 26,955,480 calls (99.38%) started there. The
+sequence of entry and return PCs matched the first trace in all eight
+selected bins. Within each recurring bin, 203–227 span bases appeared
+just once, compared with 9–69 in the preceding bin. The recurring bins
+visited 415–437 distinct span bases. Of these, 313–335 received at most
+four calls each, together accounting for only 435–586 calls per bin.
+A benchmark repeating only the most frequent transfers would omit this
+part of the workload.
+
+### First-entry and sequential branch weights
+
+Test LLVM weights of 100:1 for the first PC over resume dispatch in
+`Lowering::Lowering` and for sequential progress over resume dispatch in
+the final conditional of `Lowering::dispatch_next`. Keep the explicit
+target switches unchanged. Rebuilding the 2,952 objects changed 1,788
+object sizes. Total object bytes fell from 33,026,952 to 32,934,976.
+
+Four paired pattern replays on CPU 0 reversed the order in pairs two
+and four. Measure the complete post-boot interval with counters enabled
+once. Report medians of four runs, including the 1,315 step times per
+run at 44.1 kHz and 64 frames.
+
+| Build | Billion instructions | Billion cycles | Median step ms | p99 ms | Late steps |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Default | 16.115 | 6.660 | 1.3025 | 2.3325 | 326.5 |
+| Weighted | 16.106 | 6.436 | 1.2520 | 2.3445 | 197.5 |
+
+All four pairs had fewer late steps. The p99 increased in two pairs
+and fell in two. Separate instrumented runs with the weights used the
+same counter protocol as above. At the four recurring positions the
+median fetch stalls were 624,771.5 cycles and the median branch misses
+were 12,128.5. The corresponding medians over all positions were
+178,629 and 1,766. Every replay matched 262,796 timestamped SPORT0
+words and 133,509 stereo frames exactly with zero fallback blocks.
+
+The separate twelve-strike replay matched all 748,628 timestamped
+SPORT0 words. The synchronous JACK dummy server used normal speed
+without real-time scheduling. The memory lock failed. Each run
+preloaded 484 additional blocks before activation, needed zero
+preparation periods and received all 28 MIDI events without drops.
+Rows are in execution order.
+
+| Build | Missing periods | Total periods | XRuns | Render p99 µs | Detected attacks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Weighted | 4,350 | 4,898 | 54 | 2,578 | 3/12 |
+| Default | 4,781 | 4,875 | 87 | 3,098 | 1/12 |
+| Default | 4,694 | 4,892 | 30 | 2,345 | 1/12 |
+| Weighted | 2,884 | 4,885 | 13 | 2,112 | 11/12 |
+
+Keep the weights for the lower late counts in all four offline pairs
+and fewer missing periods in both live pairs. The size of the benefit
+varied substantially. The weighted runs still lost attacks and exceeded
+the 1.451 ms render budget. These results do not establish a reduction
+in branch misses or qualify live latency.
+
+After formatting, recompilation reproduced every ELF payload in the
+2,952-object pattern cache and the 3,212-object twelve-strike cache.
