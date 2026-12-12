@@ -63,3 +63,18 @@ finish_relative:
 .Lend:
   R2 += 1;
   R3 += 1;
+
+.section .short_guards,"ax"
+  CC = R0 == 0;
+  IF CC JUMP .Lsetup;
+  R1 += 1;
+.Lsetup:
+  I0.L = 0x8000;
+  I0.H = 0;
+  NOP;
+  M0 = R1;
+  B0 = I0;
+  L0 = R2;
+  R3 = [I0++];
+  R4 = I0;
+  IDLE;

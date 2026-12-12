@@ -117,7 +117,11 @@ honor loop 1 priority and let loop 0 count when loop 1 finishes.
 
 The LLVM lowering can retire runs of three to eight register instructions
 and scalar RAM transfers together, extending to twelve in blocks with
-repeated standalone DSP products. The native guard checks the instruction
+repeated standalone DSP products. A comparison followed by a conditional
+branch can also form a two-instruction run. NOPs and immediate loads
+and moves involving the DAG registers I, M, B and L can share a guard
+with the surrounding operations. Transfers involving loop counters or
+loop addresses still end the run. The native guard checks the instruction
 and cycle budgets, the timer deadline and active hardware
 loop bottoms. A run can retire an active loop bottom at its final
 instruction if the decoder found that bottom in a loop setup, the run
