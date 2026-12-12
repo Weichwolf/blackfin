@@ -1662,3 +1662,91 @@ fell from 1.634 to 1.537 ms. The direction of the p99 change depends
 on the executable. Keep the reduction in retired instructions for the
 filter and FFT kernels and the firmware. Even the best candidate run
 missed the render budget on five blocks. Live timing remains open.
+
+### Range checks on native transfers
+
+Compare with `25f0b80`. Keep the first guest address and exclusive end
+of the sorted spans in their variant. An out-of-range PC can now miss
+without reading the span vector. A transfer to the first address can
+use the same lower bound for admission. A PC inside a multi-span range
+still needs a span search and a decoded instruction boundary check.
+Bind the dispatch loop to the same core implementation as its state
+and bus for the duration of the call. The public interface and native
+entry ABI are unchanged.
+
+Test both compilation and artifact loading with spans supplied in
+reverse order at 0x1000 and 0xfffffffc. Check both entries, the gap,
+addresses below the lower bound and the exclusive upper bound.
+
+On the i5-1135G7 run twelve pairs of `blackfin-transfers` on CPU 2
+with five million blocks per ownership mode. Reverse the order on
+even pairs. Report medians of the user-mode hardware counters.
+
+| Mode | Instructions per block, old → new | Cycles per block, old → new |
+| --- | ---: | ---: |
+| Retain | 226 → 221 | 48.099 → 45.747 |
+| Borrow | 200 → 193 | 41.875 → 39.378 |
+
+Repeat the prepared pattern test with SR-18 `c74178e`, firmware 1.02
+and diagnostic bank `0cbf1b9b` on CPU 0. Compare the 1,314 full periods
+at 64 frames and 44.1 kHz for throughput. The historical p99 and late
+counts also include the last partial period. Alternate order on each
+pair. In the first four pairs measure user-mode instructions and cycles
+across the prepared post-boot interval and save digital output for a
+byte comparison across builds. Repeat four pairs with the standard
+release benchmark and its internal comparison of the two passes.
+
+| Run | Billion instructions | Billion cycles | Realtime factor | p99 ms | Over budget | Simulated misses | Peak delay ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| old1 | 15.08579 | 5.57143 | 1.262 | 1.734 | 41 | 56 | 1.853 |
+| new1 | 14.92578 | 5.4715 | 1.284 | 1.46 | 15 | 20 | 0.378 |
+| new2 | 14.92578 | 5.52187 | 1.274 | 1.798 | 65 | 121 | 2.135 |
+| old2 | 15.08579 | 5.62401 | 1.253 | 1.954 | 52 | 116 | 9.939 |
+| old3 | 15.08579 | 5.4472 | 1.292 | 1.443 | 12 | 13 | 0.404 |
+| new3 | 14.92578 | 5.64714 | 1.245 | 1.825 | 74 | 124 | 2.071 |
+| new4 | 14.92578 | 5.53505 | 1.272 | 1.462 | 17 | 21 | 0.44 |
+| old4 | 15.08579 | 5.52564 | 1.269 | 1.591 | 27 | 39 | 0.544 |
+
+| Run | Realtime factor | p99 ms | Over budget | Simulated misses | Peak delay ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| old1 | 1.237 | 1.817 | 64 | 109 | 2.202 |
+| new1 | 1.254 | 1.761 | 35 | 65 | 1.993 |
+| new2 | 1.255 | 1.769 | 51 | 82 | 2.208 |
+| old2 | 1.24 | 1.648 | 47 | 55 | 0.484 |
+| old3 | 1.26 | 1.38 | 8 | 10 | 0.245 |
+| new3 | 1.207 | 1.834 | 80 | 135 | 2.356 |
+| new4 | 1.265 | 1.48 | 17 | 19 | 0.274 |
+| old4 | 1.245 | 1.491 | 18 | 31 | 0.38 |
+
+All runs loaded 3,145 objects without compilation. The 262,796
+timestamped SPORT0 words and 133,509 stereo frames matched. Replay
+twelve MIDI strikes separately with the unmodified bank `4a5040aa`.
+All 748,628 timed words matched through guest cycle 3,458,712,018.
+The expanded caches contain 3,408 identical ELF payloads totaling
+40,900,096 bytes per build.
+
+The instrumented pattern retired 1.06% fewer instructions and used
+0.36% fewer median host cycles. The median realtime factor for the
+ordinary benchmark rose from 1.2425 to 1.2545. Its median p99 rose
+from 1.5695 to 1.765 ms, while the instrumented median p99 fell from
+1.6625 to 1.630 ms. Neither set shows a reliable deadline improvement.
+
+Run the isolated twelve-hit JACK probe with bank `4a5040aa` and the
+expanded caches. Use a non-realtime dummy server on CPU 2, client on
+CPU 1 and probe on CPU 6 at 44.1 kHz and 64 frames. Each client
+preloaded 667 additional blocks, needed zero preparation periods and
+received all 28 MIDI events. JACK reported a memory lock warning.
+All twelve attacks per run reached −80 dBFS within 100 ms. Measure
+attack latency on the JACK frame timeline.
+
+| Run | Periods | Missing periods | XRuns | Render p99 µs | Attack p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| old1 | 4876 | 857 | 11 | 1854 | 4.762 |
+| new1 | 4873 | 786 | 16 | 2143 | 11.124 |
+| new2 | 4870 | 615 | 17 | 1772 | 6.800 |
+| old2 | 4862 | 791 | 14 | 1884 | 8.407 |
+
+Keep the change for the lower transfer cost in both ownership modes
+and the smaller instruction count on the firmware workload. The two
+new JACK runs lost fewer audio periods and reported more XRuns than
+their paired controls. Neither meets the live requirements.

@@ -146,13 +146,14 @@ struct NativeSpan {
 struct NativeVariant {
   std::uint32_t id;
   CodeSelection selection;
+  // Reject transfers outside the sorted spans before touching their storage.
+  std::uint32_t first{};
+  std::uint32_t end{};
   std::vector<NativeSpan> spans;
 
   [[nodiscard]] const NativeSpan *find(std::uint32_t address) const noexcept {
-    if (spans.size() == 1) {
-      const auto &span = spans.front();
-      return address >= span.first && address < span.end ? &span : nullptr;
-    }
+    if (address < first || address >= end) { return nullptr; }
+    if (spans.size() == 1) { return &spans.front(); }
     const auto position = std::ranges::partition_point(
         spans, [address](const NativeSpan &span) { return span.first <= address; });
     if (position == spans.begin()) { return nullptr; }
@@ -187,6 +188,8 @@ prepare_variant(const CodeVariant &specification, const CompileOptions &options,
     const auto end = span.address + static_cast<std::uint32_t>(span.bytes.size());
     variant.spans.push_back({.first = span.address, .end = end, .block = std::move(*block)});
   }
+  variant.first = variant.spans.front().first;
+  variant.end = variant.spans.back().end;
   return variant;
 }
 
@@ -230,6 +233,17 @@ struct NativeImage::Impl {
 
 struct Core::Impl {
   Impl(Memory mapped_memory, const Io *io) noexcept : memory(mapped_memory, io) {}
+
+  [[nodiscard]] bool
+  resolve_entry(std::uint32_t address, const NativeLookup &lookup, const NativeSpan *&resolved) {
+    if (redirect_uncovered_entry(state)) { return true; }
+    if (state.execution != ExecutionState::transfer || lookup.find == nullptr) { return false; }
+    resolved =
+        select_target(lookup.find(lookup.owner, address), address, lookup.images_stable_for_run);
+    if (resolved == nullptr) { return false; }
+    state.execution = ExecutionState::yielded;
+    return true;
+  }
 
   [[nodiscard]] const NativeSpan *
   select_target(NativeTarget target, std::uint32_t address, bool borrow);
@@ -422,7 +436,7 @@ Core::Impl::select_target(NativeTarget target, std::uint32_t address, bool borro
     selected = &*match;
   }
   const auto *span = &selected->spans.front();
-  if (span->first != address) {
+  if (selected->first != address) {
     span = selected->find(address);
     if (span == nullptr || !span->accepts_entry(address)) { return nullptr; }
   }
@@ -439,7 +453,8 @@ Core::Impl::select_target(NativeTarget target, std::uint32_t address, bool borro
 RunResult Core::run_with_limit(std::uint64_t instruction_budget,
                                std::optional<std::uint64_t> cycle,
                                NativeLookup lookup) {
-  auto &state = impl_->state;
+  auto &core = *impl_;
+  auto &state = core.state;
   if (state.execution == ExecutionState::waiting || state.execution == ExecutionState::fault) {
     return {.execution = state.execution, .progress = {}, .fault = state.fault};
   }
@@ -448,35 +463,27 @@ RunResult Core::run_with_limit(std::uint64_t instruction_budget,
   auto cycle_budget = std::numeric_limits<std::uint64_t>::max();
   if (cycle) { cycle_budget = *cycle > initial_cycles ? *cycle - initial_cycles : 0; }
   state.execution = ExecutionState::yielded;
-  NativeExecution execution(state, impl_->bus);
+  NativeExecution execution(state, core.bus);
   const NativeSpan *resolved{};
-  while (remaining != 0 && impl_->yield == 0 &&
+  while (remaining != 0 && core.yield == 0 &&
          state.progress.cycles - initial_cycles < cycle_budget) {
     const auto address = state.registers.pc;
-    auto *span = std::exchange(resolved, nullptr);
+    const auto *span = std::exchange(resolved, nullptr);
     auto admitted = span != nullptr;
-    if (!admitted && impl_->installed != nullptr) {
-      span = impl_->installed->find(address);
+    if (!admitted && core.installed != nullptr) {
+      span = core.installed->find(address);
       admitted = span != nullptr && span->accepts_entry(address);
     }
     const auto cycles_left = cycle_budget - (state.progress.cycles - initial_cycles);
     const auto stop = admitted
-                          ? span->block.run_entered(execution, remaining, impl_->yield, cycles_left)
+                          ? span->block.run_entered(execution, remaining, core.yield, cycles_left)
                           : Stop::wrong_entry;
     if (stop == Stop::completed) { continue; }
     // A linear scan may have consumed this halfword as part of an instruction.
     // Give the consumer a chance to prepare the actual entry.
     if (span == nullptr || (stop == Stop::wrong_entry && (address & 1U) == 0 &&
-                            impl_->installed->selection == CodeSelection::extended_blocks)) {
-      if (redirect_uncovered_entry(state)) { continue; }
-      if (state.execution == ExecutionState::transfer && lookup.find != nullptr) {
-        resolved = impl_->select_target(
-            lookup.find(lookup.owner, address), address, lookup.images_stable_for_run);
-        if (resolved != nullptr) {
-          state.execution = ExecutionState::yielded;
-          continue;
-        }
-      }
+                            core.installed->selection == CodeSelection::extended_blocks)) {
+      if (core.resolve_entry(address, lookup, resolved)) { continue; }
       break;
     }
     if (stop == Stop::idle) {
@@ -487,8 +494,8 @@ RunResult Core::run_with_limit(std::uint64_t instruction_budget,
     }
     break;
   }
-  impl_->retain_image();
-  impl_->yield = 0;
+  core.retain_image();
+  core.yield = 0;
   const Progress completed{.instructions = instruction_budget - remaining,
                            .cycles = state.progress.cycles - initial_cycles};
   state.progress.instructions += completed.instructions;
