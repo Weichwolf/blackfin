@@ -1167,3 +1167,88 @@ fell in both pairs. The second pair detected all strikes on both builds.
 Logical MIDI-to-audio p99 rose from 20.888 to 22.715 ms in that pair.
 The first pair missed attacks on both builds. Live qualification remains
 open.
+
+### Predicting the loop counter from LSETUP
+
+Keep the index alongside the decoded top and bottom. A repeating loop 1
+has priority at a shared bottom, so only its own live bottom and count
+need checking for that prediction. Loop 0 still requires a distinct
+loop 1 bottom. Check nine live register combinations on the compiled
+store loop with each prediction. Run once with a three-instruction
+budget and again with a cycle deadline before the store. Verify the
+PC, both counts, RAM and guest progress.
+
+Compare against `93c6b8b` with Clang and LLVM 19 release builds. Pin the
+kernel benchmark to CPU 2 and run four pairs in alternating order, then
+repeat with `--ccen`. Each value is the median host count per guest
+instruction across four full benchmark invocations. Firmware preparation
+and Clang-Tidy ran concurrently. Treat cycle counts as host observations.
+
+| Kernel | CCEN | Instructions before | After | Cycles before | After | Cycle change |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| K1 | Off | 41.922 | 34.422 | 8.7710 | 6.7825 | -22.67% |
+| K2 | Off | 15.396 | 14.841 | 3.5925 | 3.1145 | -13.31% |
+| K3 | Off | 18.057 | 16.753 | 3.9595 | 3.5505 | -10.33% |
+| K4 | Off | 16.841 | 15.880 | 3.3175 | 3.2260 | -2.76% |
+| K5 | Off | 43.329 | 34.998 | 9.2105 | 7.0890 | -23.03% |
+| K6 | Off | 43.440 | 35.940 | 9.3270 | 7.4675 | -19.94% |
+| K1 | On | 43.864 | 36.364 | 9.3465 | 7.2100 | -22.86% |
+| K2 | On | 16.097 | 15.541 | 3.6285 | 3.3855 | -6.70% |
+| K3 | On | 18.719 | 17.415 | 4.0700 | 3.8505 | -5.39% |
+| K4 | On | 18.072 | 17.111 | 4.0605 | 3.5645 | -12.22% |
+| K5 | On | 45.330 | 36.998 | 9.7160 | 7.6405 | -21.36% |
+| K6 | On | 45.384 | 37.884 | 9.9810 | 8.1030 | -18.82% |
+
+Median host cycles per instruction fall in all twelve comparisons.
+K4 with counting disabled takes 26.7 ms versus 26.0 ms despite the
+lower cycle count. Other measured wall times fall. Native size increases
+by 32 to 160 bytes per kernel compared with the control.
+
+Compare the embedded ELF objects by guest input and settings, excluding
+the compiler identity and artifact checksums. Of 2,952 prepared pattern
+objects, 207 differ from the original control. Their combined size
+increases by 14,792 bytes. Only 17 differ between the two predictions.
+
+The initial experiment always predicted loop 0. Its median p99 on
+the audible pattern rose from 1.990 to 2.188 ms across four pairs.
+A second set measured 1.894 versus 1.902 ms. In the second of two
+JACK runs it detected only nine of twelve attacks. Use the decoded
+index for the following measurements.
+
+Pin the 44.1 kHz pattern comparison to CPU 0 with 64-frame periods.
+All runs load 2,952 cached objects without compilation or fallback and
+match 262,796 timed SPORT0 words and 133,509 stereo frames byte for
+byte. The separate twelve-strike replay matches 748,628 timed words.
+Alternate the order of each pair. Each set contains four pairs with
+1,315 measured steps per run. The first set overlaps Clang-Tidy and
+strike preparation on another core. The second follows the JACK runs.
+
+| Set | Build | Billion host instructions | Billion host cycles | Median ms | p99 ms | Late / 5,260 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| First | Control | 15.4988 | 5.8837 | 1.150 | 1.949 | 414 |
+| First | Decoded | 15.4699 | 5.9066 | 1.161 | 1.954 | 505 |
+| Second | Control | 15.4988 | 6.0975 | 1.203 | 2.185 | 1,127 |
+| Second | Decoded | 15.4699 | 5.9673 | 1.158 | 1.988 | 538 |
+
+Host instructions fall by 0.19% in both sets. Render p99 is slightly
+higher in the first set and lower in the second. The second set includes
+a control run with 604 late steps. The full pattern shows a smaller and
+less consistent benefit than the individual kernels.
+
+In the isolated synchronous JACK dummy probe, use the same 64-frame
+period and the normal 44.1 kHz clock. Both versions preload 484
+additional blocks before activation. Every run receives 28 MIDI events
+with zero drops and zero preparation periods. JACK reports a memory lock
+warning. Count attacks crossing 0.0001 within 100 ms.
+
+| Version | Periods | Missing audio | XRuns | Render p99 µs | Attacks / 12 | Logical latency p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control 1 | 4,929 | 2,136 | 28 | 1,993 | 12 | 14.183 |
+| Decoded 1 | 4,868 | 1,401 | 20 | 2,039 | 12 | 17.744 |
+| Decoded 2 | 4,851 | 3,287 | 83 | 2,956 | 6 | 60.030 |
+| Control 2 | 4,892 | 3,102 | 115 | 2,392 | 12 | 63.281 |
+
+Latency uses detected attacks only. The second candidate run reached
+447 periods of backlog and missed six attacks. Both versions exceed
+the 1.451 ms render deadline and the 5 ms latency target. The kernel
+improvement leaves live performance unresolved.

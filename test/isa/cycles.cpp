@@ -509,17 +509,85 @@ bool store_pair_boundaries() {
          data.front() == std::byte{};
 }
 
+bool resumed_loop_bottom(const blackfin::NativeImage &image) {
+  constexpr auto top = entry + 4U;
+  constexpr auto inner = top + 2U;
+  constexpr auto bottom = top + 4U;
+  constexpr auto after = bottom + 2U;
+  constexpr auto destination = 0x8000U;
+
+  struct Case {
+    std::array<std::uint32_t, 2> bottoms;
+    std::array<std::uint32_t, 2> counts;
+    std::uint32_t next;
+    std::array<std::uint32_t, 2> remaining;
+  };
+
+  constexpr std::array cases{
+      Case{.bottoms = {bottom, 0}, .counts = {3, 4}, .next = top, .remaining = {2, 4}},
+      Case{.bottoms = {bottom, 0}, .counts = {1, 4}, .next = after, .remaining = {0, 4}},
+      Case{.bottoms = {bottom, 0}, .counts = {0, 4}, .next = after, .remaining = {0, 4}},
+      Case{.bottoms = {0, 0}, .counts = {3, 4}, .next = after, .remaining = {3, 4}},
+      Case{.bottoms = {0, bottom}, .counts = {3, 2}, .next = inner, .remaining = {3, 1}},
+      Case{.bottoms = {bottom, bottom}, .counts = {3, 2}, .next = inner, .remaining = {3, 1}},
+      Case{.bottoms = {bottom, bottom}, .counts = {3, 1}, .next = top, .remaining = {2, 0}},
+      Case{.bottoms = {bottom, bottom}, .counts = {3, 0}, .next = top, .remaining = {2, 0}},
+      Case{.bottoms = {bottom, bottom}, .counts = {1, 1}, .next = after, .remaining = {0, 0}},
+  };
+  std::array<std::byte, 4> data{};
+  const std::array memory{blackfin::Ram{.first = destination, .bytes = data}};
+  blackfin::Core core(blackfin::Memory::fixed_mapped(memory));
+  core.install(image, 0);
+  for (const auto &test : cases) {
+    // Resume inside the same image with live loop registers that can
+    // disagree with the decoded LSETUP. A split forces scalar retirement.
+    for (const auto split : {false, true}) {
+      core.reset(top);
+      data.fill(std::byte{});
+      auto registers = core.registers();
+      registers.values[static_cast<std::size_t>(Register::p0)] = destination;
+      registers.values[static_cast<std::size_t>(Register::lb0)] = test.bottoms[0];
+      registers.values[static_cast<std::size_t>(Register::lt0)] = top;
+      registers.values[static_cast<std::size_t>(Register::lc0)] = test.counts[0];
+      registers.values[static_cast<std::size_t>(Register::lb1)] = test.bottoms[1];
+      registers.values[static_cast<std::size_t>(Register::lt1)] = inner;
+      registers.values[static_cast<std::size_t>(Register::lc1)] = test.counts[1];
+      core.set_registers(registers);
+      if (split && (core.run_until(2).progress.instructions != 2 || core.registers().pc != bottom ||
+                    data.front() != std::byte{})) {
+        return false;
+      }
+      static_cast<void>(core.run(split ? 1 : 3));
+      const auto &result = core.registers();
+      if (core.progress() != blackfin::Progress{.instructions = 3, .cycles = 3} ||
+          result.pc != test.next || reg(result, Register::lc0) != test.remaining[0] ||
+          reg(result, Register::lc1) != test.remaining[1] || data.front() != std::byte{2}) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 bool guarded_loop_edge() {
   // GNU as 2.42, -mcpu=bf531, from .text.loop_edge in cycles.s.
-  constexpr auto code =
+  constexpr auto loop0_code =
       std::to_array<std::uint8_t>({0xa2, 0xe0, 0x04, 0x10, 0x08, 0x64, 0x11, 0x64, 0x01, 0x93});
+  auto code = loop0_code;
   constexpr auto store_address = 0x8000U;
   constexpr auto top = entry + 4U;
   const std::array spans{
       blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(code))}};
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  // Toggle the loop selector in the LSETUP prefix. Both predictions
+  // must handle all live register combinations after a resume.
+  constexpr auto loop_select = 0x10U;
+  code[0] ^= loop_select;
+  const auto loop1 = blackfin::Core::compile({.identity = "loop-edge-1", .variants = variants});
+  if (!loop1 || !resumed_loop_bottom(*loop1)) { return false; }
+  code = loop0_code;
   const auto image = blackfin::Core::compile({.identity = "loop-edge", .variants = variants});
-  if (!image) { return false; }
+  if (!image || !resumed_loop_bottom(*image)) { return false; }
 
   std::array<std::byte, 4> data{};
   const std::array memory{blackfin::Ram{.first = store_address, .bytes = data}};
