@@ -81,3 +81,9 @@ Both runs must reach the cycle deadline at the first PC with the expected
 R0 and retired instruction count. CTest uses `--check` to run 1,000
 blocks in each mode. See the [transfer measurements](../../doc/benchmarks.md#direct-entry-after-a-native-transfer)
 for the instruction bytes and comparison against direct entry.
+
+Use `blackfin-transfers --prefix` for a full eight-instruction prefix
+before each jump. The two blocks begin at 0x1000 and 0x1020. Each
+executes eight increments of R0 and one short jump, retiring nine
+instructions in thirteen guest cycles. The check covers both image
+ownership modes and expects 40,000,000 increments in the full run.

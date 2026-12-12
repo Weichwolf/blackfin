@@ -117,10 +117,12 @@ honor loop 1 priority and let loop 0 count when loop 1 finishes.
 
 The LLVM lowering can retire runs of two to eight register instructions
 and scalar RAM transfers together, extending to twelve in blocks with
-repeated standalone DSP products. A shorter group can also extend
-to include a forward conditional at position 9 through 12 if every
-preceding operation is eligible. Loop boundaries can still shorten
-the group. NOPs and immediate loads into data, pointer and DAG registers
+repeated standalone DSP products. A jump, call, RTS or conditional
+branch immediately after eight eligible instructions can retire
+as the ninth instruction. A forward conditional can also finish a run
+at position 10 through 12 if every preceding operation is eligible.
+Loop boundaries can still shorten the group. NOPs and immediate loads
+into data, pointer and DAG registers
 can share a guard with the surrounding operations. Register moves may
 also access ASTAT, RETS and either accumulator's word or extension.
 The scalar and grouped paths use the same masks and sign extension.
