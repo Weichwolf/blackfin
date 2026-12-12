@@ -363,6 +363,60 @@ the 1.451 ms deadline on all 1,315 steps and remains in the results. The
 lower instruction count did not translate into fewer missed deadlines in
 either comparison. Keep the existing transfer path.
 
+### LLVM optimization before object emission
+
+On the i5-1135G7 with LLVM 19.1.7, two alternating Release pairs on
+logical CPU 0 compared `0fcfcb3` with early common subexpression
+elimination using MemorySSA, instruction combining, dead store elimination
+and control-flow simplification. Each column shows the mean of the two
+runs for each revision. Execution costs count host instructions and cycles
+per guest instruction. The byte counts cover emitted native objects.
+
+| Kernel | Instructions before | After | Cycles before | After | Bytes before | After |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| K1 FIR | 40.335 | 42.243 | 9.171 | 8.679 | 23,976 | 22,208 |
+| K2 biquads | 15.275 | 15.870 | 3.385 | 3.396 | 36,504 | 36,360 |
+| K3 FFT | 17.487 | 18.083 | 4.043 | 3.870 | 30,376 | 28,024 |
+| K4 indirect control | 18.466 | 18.889 | 4.694 | 3.664 | 26,008 | 25,744 |
+| K5 checked copy | 42.331 | 43.330 | 8.810 | 9.191 | 7,440 | 7,336 |
+| K6 FIR with interrupts | 41.897 | 43.757 | 9.585 | 9.439 | 23,976 | 22,208 |
+
+All six kernels retired more host instructions. The cycle cost increased
+for K2 and K5. Total cold preparation for the six kernels rose from 0.949
+to 1.025 seconds. The full reference check passed, including all 13,209
+interrupts in K6.
+
+Eight alternating SR-18 replay pairs on logical CPU 0 used revision
+`dbc23be`, the causal live converter and 2,952 preloaded or previously
+prepared blocks with indexed entries. The second four pairs reversed
+the order of the first four. Other work ran on the host during some
+pairs. All replays preserved 262,796 timestamped SPORT0 words and 133,509
+stereo frames exactly, with zero compilations. The aggregate native object
+size fell from 34,560,008 to 32,777,384 bytes. The following values are
+medians across the eight runs per revision, after startup.
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Billion host instructions | 16.748 | 16.613 |
+| Billion host cycles | 6.851 | 6.465 |
+| Median step, ms | 1.340 | 1.287 |
+| p99 step, ms | 2.295 | 1.943 |
+| Late steps out of 1,315 | 362 | 188 |
+
+The 44.1 kHz deadline for 64 frames is 1.451 ms. Three unpaced JACK dummy
+runs each received all 28 MIDI messages with zero drops and no code
+preparation. Each sent 12 strikes. JACK reported a memory lock
+failure. The second run overlapped a lint job. The third ran after
+the other tests and lint finished.
+
+| Run | XRuns | Missing periods | Total periods | Worst render, ms | Windows reaching −80 dBFS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First | 6 | 4,732 | 4,905 | 3.685 | 1 |
+| Second | 36 | 4,897 | 4,899 | 4.274 | 0 |
+| Third | 15 | 4,746 | 4,863 | 3.034 | 1 |
+
+The prepared replay improvement still leaves the real-time requirement open.
+
 ```sh
 cmake --preset release
 cmake --build --preset release --target blackfin-kernels
