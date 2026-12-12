@@ -87,10 +87,9 @@ bool write_timer(State &state, TimerRegister reg, std::uint32_t value) noexcept 
   }
 }
 
-void advance_timer(State &state) noexcept {
+void expire_timer(State &state) noexcept {
   auto &timer = state.timer;
   const auto cycles = state.progress.cycles;
-  if (cycles < timer.deadline || timer.deadline == CoreTimer::stopped) { return; }
 
   timer.control |= expired;
   state.events.latched |= 1U << timer_event;

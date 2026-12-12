@@ -59,13 +59,15 @@ NativeTarget lookup(void *owner, std::uint32_t pc) noexcept {
   return {};
 }
 
-void measure(Images &images, bool borrow, bool check) {
+void measure(Images &images, bool borrow, bool check, bool masked) {
   const std::uint64_t blocks = check ? check_blocks : full_blocks;
   const auto block_cycles = images.increments + jump_cycles;
   const auto instructions = (images.increments + 1) * blocks;
   Core core;
   core.reset(first);
   core.install(images.forward, 0);
+  constexpr auto event = 10U;
+  if (masked) { core.latch_interrupt(event); }
   const NativeLookup resolver{.owner = &images, .find = lookup, .images_stable_for_run = borrow};
   Counters counters;
   using Clock = std::chrono::steady_clock;
@@ -77,7 +79,7 @@ void measure(Images &images, bool borrow, bool check) {
   const auto regs = core.registers();
   if (result.execution != ExecutionState::yielded ||
       result.progress != Progress{.instructions = instructions, .cycles = block_cycles * blocks} ||
-      regs.pc != first ||
+      core.state().events.latched != (masked ? 1U << event : 0U) || regs.pc != first ||
       regs.values[static_cast<std::size_t>(Register::r0)] != images.increments * blocks) {
     throw std::runtime_error("Unexpected native transfer result");
   }
@@ -101,13 +103,16 @@ int main(int argc, char **argv) {
     const auto args = std::span(argv, static_cast<std::size_t>(argc)).subspan(1);
     bool check = false;
     bool prefix = false;
+    bool masked = false;
     for (const auto *arg : args) {
       if (std::string_view(arg) == "--check") {
         check = true;
       } else if (std::string_view(arg) == "--prefix") {
         prefix = true;
+      } else if (std::string_view(arg) == "--masked") {
+        masked = true;
       } else {
-        throw std::runtime_error("Usage: blackfin-transfers [--check] [--prefix]");
+        throw std::runtime_error("Usage: blackfin-transfers [--check] [--prefix] [--masked]");
       }
     }
     // One or eight R0 += 1 instructions followed by JUMP.S to the other image.
@@ -126,7 +131,7 @@ int main(int argc, char **argv) {
     if (!check) {
       std::cout << "mode,blocks,seconds,host_instructions_per_block,host_cycles_per_block\n";
     }
-    for (const bool borrow : {false, true}) { measure(images, borrow, check); }
+    for (const bool borrow : {false, true}) { measure(images, borrow, check, masked); }
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

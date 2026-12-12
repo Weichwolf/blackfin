@@ -1076,6 +1076,23 @@ bool check_external_interrupt_before_resuming() {
   blackfin::Core core;
   core.reset(entry);
   core.install(*image, 0);
+  // IVG10 is masked at reset. STI unmasks it, but the reset handler
+  // still has priority until its RTI restores the user PC.
+  core.latch_interrupt(event);
+  constexpr auto before_rti = 9U;
+  constexpr auto rti_offset = 30U;
+  if (core.run(before_rti).progress.instructions != before_rti ||
+      core.state().events.latched != event_bit || (core.state().events.mask & event_bit) == 0 ||
+      core.registers().pc != entry + rti_offset) {
+    return false;
+  }
+  if (core.run(1).progress.instructions != 1 || core.registers().pc != handler_entry ||
+      core.state().events.latched != 0 ||
+      core.registers().values[static_cast<std::size_t>(Register::reti)] != interrupted - 2) {
+    return false;
+  }
+  core.reset(entry);
+  core.install(*image, 0);
   if (core.run(16).execution != ExecutionState::waiting || core.registers().pc != interrupted) {
     return false;
   }

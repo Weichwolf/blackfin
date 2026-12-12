@@ -87,3 +87,10 @@ before each jump. The two blocks begin at 0x1000 and 0x1020. Each
 executes eight increments of R0 and one short jump, retiring nine
 instructions in thirteen guest cycles. The check covers both image
 ownership modes and expects 40,000,000 increments in the full run.
+
+Use `blackfin-transfers --masked` to latch IVG10 with the reset
+interrupt mask before timing. Neither image enables it. Check that
+the bit is still latched at the end, in addition to the normal PC,
+register and progress checks. The option combines with `--prefix`
+and `--check`. Compare the same executable without `--masked` to
+measure transfers without a pending event.
