@@ -240,20 +240,30 @@ bool register_run_boundaries(const blackfin::NativeImage &image) {
 
   constexpr auto early_loop_bottom = register_run_entry + 2U;
   constexpr auto late_loop_bottom = register_run_entry + (2U * 9U);
+  // Expired loops leave their bottom addresses intact. An inactive
+  // first loop must still allow the second loop to redirect execution.
+  registers.values[static_cast<std::size_t>(Register::lb0)] = early_loop_bottom;
+  registers.values[static_cast<std::size_t>(Register::lb1)] = late_loop_bottom;
+  auto expected = core.state();
+  core.reset(register_run_entry);
+  core.set_registers(registers);
+  const auto inactive = core.run(16);
+  expected.registers.values[static_cast<std::size_t>(Register::lb0)] = early_loop_bottom;
+  expected.registers.values[static_cast<std::size_t>(Register::lb1)] = late_loop_bottom;
+  if (inactive.progress != run.progress || core.state() != expected) { return false; }
+
   constexpr auto early_loop_cycles = 17U;
   constexpr auto late_loop_cycles = 25U;
   constexpr auto late_loop_counter = 22U;
   constexpr auto early_product = 24U;
   constexpr auto late_product = 36U;
   constexpr auto loop_budget = 32U;
-  for (const auto [count, top, bottom] :
-       {std::array{Register::lc0, Register::lt0, Register::lb0},
-        std::array{Register::lc1, Register::lt1, Register::lb1}}) {
+  for (const auto [count, top] :
+       {std::array{Register::lc0, Register::lt0}, std::array{Register::lc1, Register::lt1}}) {
     const bool late = count == Register::lc1;
     auto loop = registers;
     loop.values[static_cast<std::size_t>(count)] = 2;
     loop.values[static_cast<std::size_t>(top)] = register_run_entry;
-    loop.values[static_cast<std::size_t>(bottom)] = late ? late_loop_bottom : early_loop_bottom;
     core.reset(register_run_entry);
     core.set_registers(loop);
     const auto result = core.run(loop_budget);
