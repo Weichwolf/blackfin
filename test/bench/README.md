@@ -61,3 +61,23 @@ The authored [assembly](kernels.s) is checked in alongside its generated
 ```sh
 python3 test/bench/encode.py bfin-elf-as bfin-elf-objcopy clang-format-19
 ```
+
+## Native transfers
+
+```sh
+cmake --build --preset release --target blackfin-transfers
+build/release/test/bench/blackfin-transfers
+```
+
+Run five million two-instruction blocks alternating between two
+separately prepared images. The first image is installed before timing.
+Every subsequent transfer goes through the public lookup callback.
+The CSV reports elapsed seconds and host counters per executed block
+for retaining each image and borrowing the images until return. Empty
+counter fields indicate that hardware counters were unavailable.
+Preparation and result checks are outside the timed interval.
+
+Both runs must reach the cycle deadline at the first PC with the expected
+R0 and retired instruction count. CTest uses `--check` to run 1,000
+blocks in each mode. See the [transfer measurements](../../doc/benchmarks.md#direct-entry-after-a-native-transfer)
+for the instruction bytes and comparison against direct entry.

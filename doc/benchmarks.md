@@ -1026,3 +1026,69 @@ Each run received all 28 MIDI events and needed zero preparation
 periods. JACK reported a memory lock warning. Missing attacks prevent
 a latency pass. Keep the existing branch. The candidate increased
 render p99 and missing periods in both live pairs under this load.
+
+### Direct entry after a native transfer
+
+Compare `955a4cb` with direct entry into the span returned by
+`select_target`. The caller still resolves each uncovered PC, including
+any board checks for changed code or pending events. If the resolver
+requests a yield, install its valid target and stop before executing it.
+The core test resumes with no resolver in both ownership modes.
+
+For a focused transfer measurement, prepare two separate single-variant
+images with variant ID zero. Place `R0 += 1` and a short jump to the other
+image at each address. The little-endian bytes are `08 64 07 20` at
+0x1000 and `08 64 f7 2f` at 0x1010. Reset at 0x1000 and install the first
+image. Select the image by exact PC in the lookup. Measure only
+`run_until(30000000, 15000000, lookup)` with the benchmark counters.
+Require 10 million retired instructions, 30 million cycles, R0 equal
+to 5 million and PC back at 0x1000. Divide by 5 million block executions
+(the first block is already installed). Run on CPU 2 in control,
+candidate, candidate, control order. Both repetitions give the same
+rounded host instruction counts.
+
+| Image lifetime | Control per block | Direct entry per block |
+| --- | ---: | ---: |
+| Retain each image | 231 | 224 |
+| Borrow until return | 205 | 195 |
+
+Run the six full release kernels on CPU 2. K1 through K5 reproduce
+the previous instruction counts per guest instruction to three decimals.
+K6 changes from 43.440 to 43.431. Native code sizes agree in all six.
+These kernels keep code in one image. The focused test exercises the
+consumer lookup path.
+
+Repeat the prepared pattern on CPU 0 with consumer `58d9b34`, firmware
+1.02 and 64-frame steps at 44.1 kHz. Alternate run order across four
+pairs. Check all 262,796 timed SPORT0 words and 133,509 stereo frames
+against the control. Require all 2,952 objects to load from cache with
+zero compilations. The first four metrics below are medians across runs.
+The final column sums late steps after startup.
+
+| Dispatch | Billion host instructions | Billion host cycles | Median ms | p99 ms | Late / 5,260 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control | 15.548 | 5.956 | 1.1745 | 1.885 | 376 |
+| Direct entry | 15.467 | 5.966 | 1.1775 | 1.944 | 408 |
+
+All eight comparisons match bit for bit. Direct entry retires 0.52%
+fewer host instructions. Render p99 and late counts rise in the first
+three pairs and fall in the fourth. The variation between runs exceeds
+the median difference.
+
+The separate twelve-strike replay matches all 748,628 timed words.
+Run the normal-clock probe on an isolated synchronous JACK dummy server
+at 44.1 kHz with 64-frame periods. Count attacks above 0.0001 within
+100 ms of each strike.
+
+| Run | Periods | Missing audio | XRuns | Render p99 µs | Attacks / 12 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control 1 | 4,882 | 3,234 | 55 | 2,314 | 11 |
+| Direct 1 | 4,863 | 3,818 | 49 | 3,438 | 6 |
+| Direct 2 | 4,913 | 3,471 | 137 | 2,666 | 8 |
+| Control 2 | 4,877 | 4,152 | 96 | 2,539 | 3 |
+
+Each run received all 28 MIDI events without drops or preparation
+periods. JACK reported a memory lock warning. Render p99 rose in both
+pairs. Missing periods and XRuns moved in opposite directions in each
+pair. Keep the original dispatch loop. The reduction in retired
+instructions did not translate into a repeatable timing improvement.

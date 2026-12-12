@@ -525,6 +525,45 @@ bool check_lookup_boundaries(blackfin::Core &core,
   return true;
 }
 
+bool check_lookup_yield(blackfin::Core &core,
+                        const blackfin::NativeImage &source,
+                        std::uint32_t destination,
+                        const blackfin::NativeImage &target) {
+  struct Resolver {
+    blackfin::Core &core;
+    const blackfin::NativeImage &target;
+  } resolver{.core = core, .target = target};
+
+  for (const bool borrow : {false, true}) {
+    const blackfin::NativeLookup lookup{.owner = &resolver,
+                                        .find =
+                                            [](void *owner, std::uint32_t) noexcept {
+                                              auto &r = *static_cast<Resolver *>(owner);
+                                              r.core.request_yield();
+                                              return blackfin::NativeTarget{.image = &r.target,
+                                                                            .variant = 4};
+                                            },
+                                        .images_stable_for_run = borrow};
+    core.reset(entry);
+    core.install(source, 0);
+    const auto stopped = core.run_until(20, 16, lookup);
+    if (stopped.execution != ExecutionState::yielded ||
+        stopped.progress != blackfin::Progress{.instructions = 2, .cycles = 6} ||
+        core.registers().pc != destination) {
+      return false;
+    }
+    // The target must already be installed when we resume without a lookup.
+    const auto resumed = core.run(1);
+    auto registers = core.registers();
+    if (resumed.execution != ExecutionState::yielded ||
+        resumed.progress != blackfin::Progress{.instructions = 1, .cycles = 1} ||
+        registers.pc != destination + 2 || reg(registers, Register::r0) != 2) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool check_native_transfer_lookup() {
   constexpr auto destination = entry + 0x10U;
   // R0 = 1; JUMP.S destination
@@ -586,6 +625,7 @@ bool check_native_transfer_lookup() {
     }
   }
   resolver.target.variant = 4;
+  if (!check_lookup_yield(core, *first_image, destination, *second_image)) { return false; }
   if (!check_lookup_boundaries(core, *first_image, lookup, destination)) { return false; }
   begin();
   const auto at_deadline = core.run_until(6, 16, lookup);
