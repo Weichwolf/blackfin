@@ -27,6 +27,7 @@ constexpr auto signbits_entry = 0x1800U;
 constexpr auto integer_mac_entry = 0x1900U;
 constexpr auto unsigned_integer_mac_entry = 0x1a00U;
 constexpr auto unsigned_truncated_entry = 0x1b00U;
+constexpr auto moves_entry = 0x1c00U;
 constexpr auto memory_address = 0x3f0400U;
 constexpr auto memory_word = 0x12345678U;
 constexpr std::array memory_bytes{
@@ -39,6 +40,24 @@ constexpr auto unsigned_truncated =
                                  0x9c, 0x00, 0xc3, 0xc0, 0x5c, 0x29, 0xd5, 0xc0, 0x5c, 0xd9});
 
 // GNU as 2.42, -mcpu=bf531, from accumulator.s, excluding the alignment NOP.
+constexpr auto moves = std::to_array<std::uint8_t>({
+    0x00,
+    0x38,
+    0x08,
+    0x31, // A0.X = R0, R1 = A0.X
+    0x19,
+    0x38,
+    0x13,
+    0x31, // A1.W = R1, R2 = A1.W
+    0x33,
+    0x38,
+    0x26,
+    0x31, // ASTAT = R3, R4 = ASTAT
+    0x3d,
+    0x38,
+    0x10,
+    0x00, // RETS = R5, RTS
+});
 constexpr auto code = std::to_array<std::uint8_t>(
     {0x08, 0xe1, 0x00, 0x04, 0x48, 0xe1, 0x3f, 0x00, 0x06, 0x60, 0x36, 0x38, 0xff, 0x63,
      0x09, 0xc4, 0x38, 0x40, 0x08, 0xcc, 0x00, 0x00, 0x06, 0x91, 0x00, 0x00, 0x80, 0xe1,
@@ -87,6 +106,77 @@ constexpr auto unsigned_integer_mac = std::to_array<std::uint8_t>({0x8b,
 
 std::uint32_t &reg(Registers &registers, Register name) noexcept {
   return registers.values[static_cast<std::size_t>(name)];
+}
+
+bool register_moves(const blackfin::NativeImage &image) {
+  constexpr auto target = 0x2000U;
+  constexpr auto negative = 0xffffff80U;
+  constexpr auto writable_status = 0x030f316fU;
+  constexpr auto count = 8U;
+  constexpr auto cycles = 12U;
+  constexpr auto instruction_bytes = 2U;
+  constexpr auto return_pc = moves_entry + moves.size() - instruction_bytes;
+  constexpr auto ccen = 2U;
+  constexpr auto input = 0x12345680U;
+  blackfin::Core core;
+  core.install(image, 0);
+  auto initial = Registers{.pc = moves_entry};
+  reg(initial, Register::r0) = input;
+  reg(initial, Register::syscfg) |= ccen;
+  reg(initial, Register::r3) = max_word;
+  reg(initial, Register::r5) = target;
+  auto expected = initial;
+  reg(expected, Register::a0x) = input & max_extension;
+  reg(expected, Register::cycles) = cycles;
+  reg(expected, Register::r1) = negative;
+  reg(expected, Register::a1w) = negative;
+  reg(expected, Register::r2) = negative;
+  reg(expected, Register::astat) = writable_status;
+  reg(expected, Register::r4) = writable_status;
+  reg(expected, Register::rets) = target;
+  expected.pc = target;
+  // Compare the whole run with every possible scalar prefix.
+  for (unsigned split = 0; split < count; ++split) {
+    core.reset(moves_entry);
+    core.set_registers(initial);
+    if (core.run_until(split, count).progress !=
+            blackfin::Progress{.instructions = split, .cycles = split} ||
+        core.registers().pc != moves_entry + instruction_bytes * split) {
+      return false;
+    }
+    const auto result = core.run(count - split);
+    if (result.execution != ExecutionState::yielded || core.registers() != expected ||
+        core.progress() != blackfin::Progress{.instructions = count, .cycles = cycles}) {
+      return false;
+    }
+  }
+
+  core.reset(moves_entry);
+  reg(initial, Register::lt0) = moves_entry;
+  reg(initial, Register::lb0) = moves_entry + 2U;
+  reg(initial, Register::lc0) = 2;
+  core.set_registers(initial);
+  reg(expected, Register::lt0) = moves_entry;
+  reg(expected, Register::lb0) = moves_entry + 2U;
+  reg(expected, Register::cycles) = cycles + 2U;
+  if (core.run(count + 2U).progress.cycles != cycles + 2U || core.registers() != expected) {
+    return false;
+  }
+
+  // An odd RETS faults at RTS after all seven moves have retired.
+  core.reset(moves_entry);
+  reg(initial, Register::lc0) = 0;
+  reg(initial, Register::r5) = target + 1U;
+  core.set_registers(initial);
+  reg(expected, Register::r5) = target + 1U;
+  reg(expected, Register::rets) = target + 1U;
+  reg(expected, Register::cycles) = count - 1U;
+  expected.pc = return_pc;
+  const auto fault = core.run(count);
+  return fault.fault == blackfin::Fault{.reason = blackfin::FaultReason::misaligned_target,
+                                        .address = return_pc} &&
+         fault.progress == blackfin::Progress{.instructions = count - 1U, .cycles = count - 1U} &&
+         core.registers() == expected;
 }
 
 bool fullword_writeback(const blackfin::NativeImage &image) {
@@ -576,6 +666,7 @@ bool check_unsigned_truncation(const blackfin::NativeImage &image) {
 
 int main() {
   const std::array spans{
+      blackfin::CodeSpan{.address = moves_entry, .bytes = std::as_bytes(std::span(moves))},
       blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(code))},
       blackfin::CodeSpan{.address = dual_entry, .bytes = std::as_bytes(std::span(dual))},
       blackfin::CodeSpan{.address = round_entry, .bytes = std::as_bytes(std::span(round))},
@@ -593,11 +684,12 @@ int main() {
                          .bytes = std::as_bytes(std::span(unsigned_truncated))}};
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
   const auto image = blackfin::Core::compile({.identity = "accumulator", .variants = variants});
-  if (!image || !fullword_writeback(*image) || !bundle_execution(*image) ||
-      !dual_and_limits(*image) || !parts_and_rounding(*image) || !mixed_arithmetic(*image) ||
-      !signed_accumulator_limits(*image) || !add_without_extraction(*image) ||
-      !redundant_sign_bits(*image) || !signed_integer_mac(*image) ||
-      !check_unsigned_integer_mac(*image) || !check_unsigned_truncation(*image)) {
+  if (!image || !register_moves(*image) || !fullword_writeback(*image) ||
+      !bundle_execution(*image) || !dual_and_limits(*image) || !parts_and_rounding(*image) ||
+      !mixed_arithmetic(*image) || !signed_accumulator_limits(*image) ||
+      !add_without_extraction(*image) || !redundant_sign_bits(*image) ||
+      !signed_integer_mac(*image) || !check_unsigned_integer_mac(*image) ||
+      !check_unsigned_truncation(*image)) {
     std::cerr << "Blackfin accumulator test failed\n";
     return EXIT_FAILURE;
   }

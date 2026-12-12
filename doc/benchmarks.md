@@ -1590,3 +1590,75 @@ Keep the reduction in host instructions with exact output. The change
 in timing depends on the executable, and even the best run exceeded
 the period budget on nine renders with the candidate. These measurements
 do not establish live JACK performance.
+
+### Grouped register moves in DSP runs
+
+Compare the release build at `fa24c25` with a build that groups moves
+to and from accumulator parts, ASTAT and RETS. Run the six full kernels
+on CPU 3 in three pairs, reversing the order for the middle pair.
+The table reports median retired host instructions per guest instruction
+with CCEN off. Both firmware caches were being populated on other
+cores, so omit wall time from this comparison. Check all six workloads
+again with CCEN enabled, including the 13,209 interrupts in K6.
+
+| Kernel | Control | Grouped | Change | Control native bytes | Grouped native bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| K1 | 33.801 | 33.782 | -0.06% | 22648 | 23240 |
+| K2 | 14.614 | 13.082 | -10.48% | 36712 | 36304 |
+| K3 | 16.654 | 16.192 | -2.77% | 28968 | 29016 |
+| K4 | 15.764 | 15.764 | +0.00% | 27752 | 27752 |
+| K5 | 34.332 | 34.332 | +0.00% | 7592 | 7592 |
+| K6 | 35.327 | 35.309 | -0.05% | 22648 | 23240 |
+
+K2 reads the accumulator word between a product and an addition
+in both sections of each biquad stage. K3 reads the imaginary
+component of a complex product before rounding. K1 and K6 read
+the accumulator just once per 64-tap sum. The two kernels grow
+by 592 native bytes for a small reduction in retired instructions.
+
+The accumulator fixture checks a negative extension, a full word,
+the status write mask and an immediate return through a newly written
+RETS. Repeat with a deadline before each instruction, a live hardware
+loop ending inside the sequence and an odd return address. Verify
+the counter on the faulting return includes only the preceding moves.
+
+Use the same prepared pattern procedure as for grouped packet stores,
+with the consumer at `fd78ee9` and its diagnostic image `3463a1eb`.
+Run four pairs on CPU 0 with host counters and cross-build output
+comparison. Alternate the order between pairs. All runs loaded 3,137
+objects with no compilation. Five ELF objects changed. Their combined
+effect reduced total ELF size from 36,989,456 to 36,987,560 bytes.
+The 262,796 timestamped SPORT0 words and 133,509 stereo frames matched
+exactly. Host instructions dropped by 0.80% and median cycles by 0.67%.
+The median p99 increased from 1.563 to 1.738 ms.
+
+| Run | Billion instructions | Billion cycles | Realtime factor | p99 ms | Over budget | Simulated misses | Peak delay ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| control1 | 15.2073 | 5.5851 | 1.281 | 1.396 | 7 | 9 | 0.339 |
+| candidate1 | 15.0857 | 5.6769 | 1.258 | 1.713 | 49 | 73 | 4.332 |
+| candidate2 | 15.0857 | 5.5884 | 1.278 | 1.992 | 36 | 77 | 7.999 |
+| control2 | 15.2073 | 5.6081 | 1.275 | 1.784 | 42 | 69 | 1.9 |
+| control3 | 15.2073 | 5.5878 | 1.278 | 1.592 | 20 | 28 | 1.189 |
+| candidate3 | 15.0857 | 5.5323 | 1.294 | 1.762 | 45 | 75 | 1.965 |
+| candidate4 | 15.0857 | 5.4873 | 1.304 | 1.376 | 8 | 8 | 0.216 |
+| control4 | 15.2073 | 5.6214 | 1.271 | 1.534 | 24 | 26 | 0.342 |
+
+Repeat with the unmodified consumer benchmark, starting with the
+candidate. Each invocation checks both passes internally.
+
+| Run | Realtime factor | p99 ms | Over budget | Simulated misses | Peak delay ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| candidate5 | 1.29 | 1.628 | 45 | 50 | 0.385 |
+| control5 | 1.279 | 1.751 | 53 | 75 | 4.06 |
+| control6 | 1.31 | 1.355 | 7 | 7 | 0.17 |
+| candidate6 | 1.281 | 1.686 | 52 | 65 | 2.598 |
+| candidate7 | 1.316 | 1.387 | 5 | 6 | 0.277 |
+| control7 | 1.284 | 1.763 | 53 | 89 | 2.177 |
+| control8 | 1.273 | 1.516 | 24 | 27 | 0.647 |
+| candidate8 | 1.314 | 1.446 | 11 | 16 | 1.561 |
+
+The median realtime factor rose from 1.282 to 1.302. The median p99
+fell from 1.634 to 1.537 ms. The direction of the p99 change depends
+on the executable. Keep the reduction in retired instructions for the
+filter and FFT kernels and the firmware. Even the best candidate run
+missed the render budget on five blocks. Live timing remains open.
