@@ -243,7 +243,6 @@ private:
   void
   instruction(std::uint32_t address, const Instruction &decoded, llvm::BasicBlock *entry = nullptr);
   std::uint32_t guarded_run(std::uint32_t address, std::span<const Instruction> decoded);
-  llvm::Value *guard_memory_reads(std::span<const Instruction> decoded, llvm::Value *safe);
   llvm::Value *location(Register reg);
   llvm::Value *read(Register reg);
   void write(Register reg, llvm::Value *value);
@@ -2289,25 +2288,6 @@ void Lowering::dispatch_next(llvm::Value &next_pc,
   probable_branch(builder_.CreateICmpEQ(&next_pc, builder_.getInt32(sequential)), next_, resume_);
 }
 
-llvm::Value *Lowering::guard_memory_reads(std::span<const Instruction> decoded, llvm::Value *safe) {
-  if (std::ranges::any_of(decoded,
-                          [](const Instruction &op) { return op.memory_slots.has_value(); })) {
-    // Scalar bundles check latched interrupts after either memory lane.
-    safe = builder_.CreateAnd(
-        safe,
-        builder_.CreateIsNull(builder_.CreateLoad(builder_.getInt32Ty(), latched_interrupts_)));
-  }
-  if (std::ranges::any_of(decoded, [](const Instruction &op) {
-        return std::holds_alternative<Load>(op.operation) || op.memory_slots.has_value();
-      })) {
-    auto *const end_offset = builder_.CreateInBoundsGEP(
-        builder_.getInt8Ty(), read_windows_, builder_.getInt64(offsetof(RamWindow, end_offsets)));
-    safe = builder_.CreateAnd(
-        safe, builder_.CreateIsNotNull(builder_.CreateLoad(builder_.getInt32Ty(), end_offset)));
-  }
-  return safe;
-}
-
 void Lowering::dispatch_group(llvm::Value &next_pc,
                               std::uint32_t sequential,
                               llvm::ConstantInt *target,
@@ -2383,7 +2363,15 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
   safe = builder_.CreateAnd(safe, builder_.CreateICmpUGT(final_cycle, elapsed));
   safe = builder_.CreateAnd(safe, builder_.CreateICmpULT(final_cycle, deadline));
   safe = builder_.CreateAnd(safe, within_cycles);
-  safe = guard_memory_reads(decoded, safe);
+  // Each grouped load checks its own RAM bounds and register view. On a
+  // miss the scalar path retries that access, even with no RAM installed.
+  if (std::ranges::any_of(decoded,
+                          [](const Instruction &op) { return op.memory_slots.has_value(); })) {
+    // Scalar bundles check latched interrupts after either memory lane.
+    safe = builder_.CreateAnd(
+        safe,
+        builder_.CreateIsNull(builder_.CreateLoad(builder_.getInt32Ty(), latched_interrupts_)));
+  }
   const bool has_store = std::ranges::any_of(
       decoded, [](const Instruction &op) { return std::holds_alternative<Store>(op.operation); });
   const auto last_address = pc - static_cast<std::uint32_t>(decoded.back().size_bytes);

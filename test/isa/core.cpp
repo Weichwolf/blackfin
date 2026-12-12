@@ -356,12 +356,57 @@ bool check_short_guards() {
   return true;
 }
 
-bool check_guarded_read_prefix() {
-  // R0 = [P0]; R0 += 1; R1 = [P1]; R2 += 1
-  constexpr auto code =
-      std::to_array<std::uint8_t>({0x00, 0xa0, 0x08, 0x64, 0x09, 0xa0, 0x0a, 0x64});
+// R0 = [P0]; R0 += 1; R1 = [P1]; R2 += 1
+constexpr auto read_pair =
+    std::to_array<std::uint8_t>({0x00, 0xa0, 0x08, 0x64, 0x09, 0xa0, 0x0a, 0x64});
+
+bool check_register_deadline_without_ram() {
   const std::array spans{
-      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(code))}};
+      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(read_pair))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image = blackfin::Core::compile({.identity = "register-only", .variants = variants});
+  if (!image) { return false; }
+
+  Peripheral peripheral;
+  constexpr auto snapshot = 7U;
+  std::uint64_t deadline = 2;
+  const blackfin::Io io{.owner = &peripheral,
+                        .read = Peripheral::read,
+                        .register_reads = {blackfin::RegisterRead{},
+                                           blackfin::RegisterRead{},
+                                           blackfin::RegisterRead{.address = io_address,
+                                                                  .value = &snapshot,
+                                                                  .valid_until = &deadline}}};
+  blackfin::Core core(blackfin::Memory::external(), &io);
+  peripheral.core = &core;
+  core.install(*image, 0);
+  for (const auto expiry : {2U, 3U}) {
+    peripheral.reads = 0;
+    deadline = expiry;
+    core.reset(entry);
+    auto registers = core.registers();
+    reg(registers, Register::p0) = io_address;
+    reg(registers, Register::p1) = io_address;
+    core.set_registers(registers);
+    const auto result = core.run(4);
+    const bool expired = expiry == 2;
+    const auto count = expired ? 3U : 4U;
+    registers = core.registers();
+    if (peripheral.reads != static_cast<unsigned>(expired) ||
+        result.execution != ExecutionState::yielded ||
+        result.progress != blackfin::Progress{.instructions = count, .cycles = count} ||
+        registers.pc != entry + 2 * count || reg(registers, Register::r0) != snapshot + 1 ||
+        reg(registers, Register::r1) != (expired ? io_value : snapshot) ||
+        reg(registers, Register::r2) != (expired ? 0U : 1U)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool check_guarded_read_prefix() {
+  const std::array spans{
+      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(read_pair))}};
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
   const auto image = blackfin::Core::compile({.identity = "guarded-reads", .variants = variants});
   if (!image) { return false; }
@@ -1084,8 +1129,9 @@ bool check_interrupt_latched_by_read() {
 int main() try {
   if (!run_images_after_compile_threads_exit() || !run_image() || !reject_invalid_memory() ||
       !check_memory_fault_and_rebind() || !check_fixed_reads_and_mapped_relocation() ||
-      !check_short_guards() || !check_guarded_read_prefix() ||
-      !check_intermediate_state_at_read() || !check_native_transfer_lookup() ||
+      !check_short_guards() || !check_register_deadline_without_ram() ||
+      !check_guarded_read_prefix() || !check_intermediate_state_at_read() ||
+      !check_native_transfer_lookup() ||
       !check_overlapping_lookup(blackfin::CodeSelection::complete_spans) ||
       !check_overlapping_lookup(blackfin::CodeSelection::basic_blocks) ||
       !check_overlapping_lookup(blackfin::CodeSelection::extended_blocks) ||
