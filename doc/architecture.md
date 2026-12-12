@@ -125,8 +125,10 @@ and cycle budgets, the timer deadline and active hardware
 loop bottoms. A run can retire an active loop bottom at its final
 instruction if the decoder found that bottom in a loop setup, the run
 contains a store or its final instruction is a MAC. Each grouped transfer
-checks alignment and its fixed RAM window. A grouped store also checks
-if the mapped write needs an observer.
+checks alignment and the bounds of the eligible RAM windows. A load
+can also read a register view until its exclusive deadline, even when
+there are no readable RAM windows. A grouped store checks whether the
+mapped write needs an observer.
 A transfer that needs scalar execution first retires the completed prefix.
 The scalar instruction then sees the exact guest PC and cycle count for I/O,
 a mapped-write notification or a fault.

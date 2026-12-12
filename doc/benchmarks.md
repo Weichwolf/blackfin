@@ -1310,3 +1310,76 @@ above 0.0001 within 100 ms. Latency only covers detected attacks.
 The second control capture was silent. The host had concurrent CPU
 load and both versions missed the live targets. Keep the existing
 dispatch loop and the new regression test for overlapping entries.
+
+### Per-access bounds for grouped loads
+
+The native code for a frequently executed six-instruction run checked
+the first readable RAM window twice. At group entry it required at least
+one readable byte. At the access it checked the offset for the actual
+width in each window, then tried the timed register view. Keep the
+per-access checks and the interrupt check for parallel bundles. Remove
+the byte test at group entry. A miss still retires the completed prefix
+before the scalar access.
+
+Exercise two reads of one external word with no mapped RAM. The first
+reads the snapshot at cycle 0. When the view expires at cycle 2 the
+second read calls the owner, whose yield stops the run after the third
+instruction. Extending the deadline to cycle 3 lets the run finish all
+four instructions without a callback.
+
+Two LLVM 19 trials inserted GVN after instruction combining. Default
+GVN increased host instructions per guest in K1 from 34.422 to 34.738.
+Disabling both ordinary and load partial redundancy elimination left
+all six instruction counts unchanged at three decimals. A separate trial
+promoted the elapsed cycle count to SSA with synchronization around
+callbacks. K1 rose to 37.267 and K5 rose from 34.998 to 38.331.
+Discard all three trials before measuring the per-access checks.
+
+Compare with `dcf8b0d` on the same host. Alternate four Release pairs on
+logical CPU 2 for the six reference kernels. Report medians of the run
+results. The full checks pass with CCEN both clear and set, including
+all 13,209 interrupt deliveries in K6.
+
+| Kernel | Host instructions / guest, before → after | Host cycles / guest, before → after | Native bytes, before → after |
+| --- | ---: | ---: | ---: |
+| K1 | 34.422 → 33.801 | 6.472 → 6.809 | 22,664 → 22,648 |
+| K2 | 14.841 → 14.614 | 3.0285 → 2.9745 | 36,872 → 36,712 |
+| K3 | 16.753 → 16.654 | 3.493 → 3.477 | 29,000 → 28,968 |
+| K4 | 15.880 → 15.764 | 3.033 → 3.069 | 27,768 → 27,752 |
+| K5 | 34.998 → 34.332 | 6.857 → 6.539 | 7,608 → 7,592 |
+| K6 | 35.940 → 35.327 | 7.2885 → 7.157 | 22,664 → 22,648 |
+
+Median total preparation time fell from 1.071 to 1.043 seconds. All
+kernels emitted fewer bytes and retired fewer instructions. Cycles per
+guest increased in K1 and K4.
+
+Of the 2,952 prepared firmware objects, 1,547 changed. Total ELF bytes
+fell from 33,627,328 to 33,563,560. Four alternating replay pairs on CPU
+0 compiled zero objects. Every replay reproduced all 262,796 timed SPORT0
+words and 133,509 stereo frames. The separate twelve-strike comparison
+matched 748,628 timed words.
+
+| Version | Median host instructions (G) | Median host cycles (G) | Median of run p99 (ms) | Late periods / 5,260 |
+| --- | ---: | ---: | ---: | ---: |
+| Control | 15.4699 | 5.9226 | 1.9615 | 528 |
+| Per access | 15.3601 | 5.8951 | 2.011 | 412 |
+
+The post-boot instruction count fell by 0.71%. Three pairs missed fewer
+64-frame deadlines at 44.1 kHz. The median of the run p99 values rose.
+
+The synchronous JACK dummy probe ran on an isolated server with the
+same rate and period. JACK warned that it could not lock memory. Each
+run preloaded 484 additional blocks, accepted all 28 MIDI events and
+used zero preparation periods. Count attacks above 0.0001 within 100 ms.
+Latency covers detected attacks on the logical timeline.
+
+| Run | Periods | Missing audio | XRuns | Render p99 µs | Attacks / 12 | Logical latency p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control 1 | 4,836 | 2,380 | 23 | 2,295 | 10 | 36.469 |
+| Per access 1 | 4,850 | 1,861 | 28 | 2,174 | 12 | 14.065 |
+| Per access 2 | 4,862 | 2,070 | 28 | 2,109 | 12 | 67.322 |
+| Control 2 | 4,875 | 1,877 | 50 | 2,113 | 12 | 12.464 |
+
+Keep the simpler per-access check for the consistent reduction in
+code size and executed instructions. Neither version meets the live
+render, XRun or latency requirements.
