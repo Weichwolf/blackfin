@@ -2062,13 +2062,15 @@ once and emit the loads or stores at constant offsets. Preserve
 the per-word path for faults, cross-window accesses and writes
 that can trigger a mapped notification.
 
-On the i5-1135G7, two alternating prototype runs of four million
-laps on CPU 3 take about 0.131 seconds with the original code and
-0.057 seconds with grouped access. With all stack writes watched,
-the prototype takes about 0.279 seconds and the original takes
-0.238 seconds. The latter case takes the per-word path and the
-added checks cost time. It still delivers all 56,000,000
-notifications in each run.
+On the i5-1135G7, compare the same benchmark and release flags
+against main in A B B A order on CPU 3. Four million laps take
+0.155–0.157 seconds with the original code and 0.060–0.070
+seconds with grouped access. The direct path retires 209 host
+instructions per lap, down from 536. With all stack writes
+watched, the respective wall times are 0.285–0.296 and
+0.250–0.258 seconds. The watched pushes take the per-word path
+while the corresponding pops use the grouped read path. Both
+runs deliver all 56,000,000 notifications in the same order.
 
 The SR-18's ten-second Rock01 trial matches every SPORT word.
 In a separate eight-second, 64-frame dense playback comparison
