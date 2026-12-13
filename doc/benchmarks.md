@@ -2090,6 +2090,9 @@ written and in guest order.
 Two Release runs of four million laps on logical CPU 1 used
 212.001 host instructions per lap outside the watch,
 202.000 with notifications disabled and 767.000 inside the watch.
+The preceding register-set implementation used 209.001 outside
+the watch and 722.000 inside it. The observed paths pay for the new
+region check. These comparisons use retired instruction counts.
 
 Compare the merged register-set path on dense Rock01 with the
 same path explicitly opting out for the SR-18 scratchpad and L1
