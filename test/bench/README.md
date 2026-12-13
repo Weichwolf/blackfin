@@ -108,3 +108,19 @@ an increment. It cannot reach the other image. This isolates the
 cost of lookup beyond the first variant and checks the same cycle
 deadline, PC and instruction count in both ownership modes. Combine
 with `--interior`, `--prefix` or `--masked` to exercise those paths.
+
+## Stack register sets
+
+```sh
+cmake --build --preset release --target blackfin-stack
+build/release/test/bench/blackfin-stack
+```
+
+Save and restore R7:R0 and P5:P0 in one guest instruction per
+direction. Increment R0 once per lap and execute four million laps.
+Run the same program with a disjoint watch range and with the
+entire stack watched. The CSV reports host instructions and
+cycles per lap. Verify the stack pointer, register values, stack
+words and notification counts after both runs. CTest uses 1,000
+laps, checks notification order and checks partial writes when
+a push crosses a mapped window boundary.

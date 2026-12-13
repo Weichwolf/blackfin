@@ -381,6 +381,7 @@ private:
       Register reg, llvm::Value *base, PointerUpdate action, MemoryWidth width, Register modifier);
   void stack_register(const StackRegister &operation);
   void stack_registers(const StackRegisters &operation);
+  void stack_registers_scalar(const StackRegisters &operation);
   void stack_frame(const StackFrame &operation);
   void interrupt_control(const InterruptControl &operation);
 
@@ -1595,8 +1596,10 @@ llvm::Value *Lowering::ram_position(llvm::Value *windows,
                                     llvm::BasicBlock &hit) {
   auto &context = builder_.getContext();
   auto *const bounds = builder_.getInt32Ty();
-  const auto limit_offset = offsetof(RamWindow, end_offsets) +
-                            (sizeof(std::uint32_t) * static_cast<unsigned>(std::countr_zero(size)));
+  const bool single = size <= 4U;
+  const auto limit_offset =
+      offsetof(RamWindow, end_offsets) +
+      (single ? sizeof(std::uint32_t) * static_cast<unsigned>(std::countr_zero(size)) : 0U);
   auto *const pointer = builder_.getPtrTy();
   llvm::IRBuilder<> join(&hit);
   constexpr auto window_count = RamWindows{}.size();
@@ -1611,7 +1614,12 @@ llvm::Value *Lowering::ram_position(llvm::Value *windows,
     auto *const limit = builder_.CreateLoad(bounds, member(limit_offset));
     // A wrapped offset is at least the largest possible window at this base.
     auto *const offset = builder_.CreateSub(address, first);
-    auto *const inside = builder_.CreateICmpULT(offset, limit);
+    auto *const inside =
+        single
+            ? builder_.CreateICmpULT(offset, limit)
+            : builder_.CreateAnd(builder_.CreateICmpUGE(limit, builder_.getInt32(size)),
+                                 builder_.CreateICmpULE(
+                                     offset, builder_.CreateSub(limit, builder_.getInt32(size))));
     auto *const matched = llvm::BasicBlock::Create(context, "ram.address", function_);
     auto *const next = llvm::BasicBlock::Create(context, "ram.check", function_);
     builder_.CreateCondBr(inside, matched, next);
@@ -1895,6 +1903,99 @@ void Lowering::stack_register(const StackRegister &operation) {
 }
 
 void Lowering::stack_registers(const StackRegisters &operation) {
+  if constexpr (std::endian::native != std::endian::little) {
+    stack_registers_scalar(operation);
+    return;
+  }
+  std::array<Register, 14> regs{};
+  std::size_t count{};
+  const auto data_end = static_cast<unsigned>(Register::p0);
+  const auto pointer_end = static_cast<unsigned>(Register::sp);
+  for (unsigned r = operation.first_data; r < data_end; ++r) {
+    regs[count++] = static_cast<Register>(r);
+  }
+  for (unsigned r = data_end + operation.first_pointer; r < pointer_end; ++r) {
+    regs[count++] = static_cast<Register>(r);
+  }
+  if (count < 2) {
+    stack_registers_scalar(operation);
+    return;
+  }
+
+  auto &context = builder_.getContext();
+  auto make = [&](const char *name) {
+    return llvm::BasicBlock::Create(context, name, function_, exit_);
+  };
+  const auto bytes = static_cast<std::uint32_t>(count * 4U);
+  auto *const sp = read(Register::sp);
+  auto *const first = operation.push ? builder_.CreateSub(sp, builder_.getInt32(bytes)) : sp;
+  auto *const fallback = make("stack.scalar");
+  auto *const lookup = make("stack.window");
+  auto *const checked = make("stack.checked");
+  auto *const access = operation.push ? make("stack.access") : checked;
+  auto *const done = make("stack.done");
+  builder_.CreateCondBr(builder_.CreateIsNull(builder_.CreateAnd(first, 3U)), lookup, fallback);
+  builder_.SetInsertPoint(lookup);
+  auto *windows = read_windows_;
+  if (operation.push) {
+    windows = builder_.CreateInBoundsGEP(
+        builder_.getInt8Ty(), native_writes_, builder_.getInt64(offsetof(NativeWrites, windows)));
+  }
+  auto *const memory = ram_position(windows, bytes, first, *checked);
+  builder_.CreateBr(fallback);
+  builder_.SetInsertPoint(checked);
+
+  // Keep device notifications and the exact partial effects on the scalar path.
+  if (operation.push) {
+    const auto field = [&](llvm::Value *ptr, std::size_t offset) {
+      return builder_.CreateInBoundsGEP(builder_.getInt8Ty(), ptr, builder_.getInt64(offset));
+    };
+    auto *const pointer = builder_.getPtrTy();
+    auto *const io =
+        builder_.CreateLoad(pointer, field(native_writes_, offsetof(NativeWrites, io)));
+    auto *const watch = make("stack.watch");
+    builder_.CreateCondBr(builder_.CreateIsNull(io), access, watch);
+    builder_.SetInsertPoint(watch);
+    auto *const range = builder_.CreateLoad(pointer, field(io, offsetof(Io, mapped_write_range)));
+    auto *const bounds = make("stack.bounds");
+    builder_.CreateCondBr(builder_.CreateIsNull(range), fallback, bounds);
+    builder_.SetInsertPoint(bounds);
+    auto *const wide = builder_.getInt64Ty();
+    auto *const start = builder_.CreateZExt(first, wide);
+    auto *const end = builder_.CreateLoad(wide, field(range, offsetof(MappedWriteRange, end)));
+    auto *const watched = builder_.CreateZExt(
+        builder_.CreateLoad(builder_.getInt32Ty(), field(range, offsetof(MappedWriteRange, first))),
+        wide);
+    auto *const overlaps = builder_.CreateAnd(
+        builder_.CreateICmpULT(start, end),
+        builder_.CreateAnd(
+            builder_.CreateICmpULT(watched, end),
+            builder_.CreateICmpULT(watched, builder_.CreateAdd(start, builder_.getInt64(bytes)))));
+    builder_.CreateCondBr(overlaps, fallback, access);
+    builder_.SetInsertPoint(access);
+  }
+
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto reg = regs[count - 1U - i];
+    auto *const word =
+        builder_.CreateInBoundsGEP(builder_.getInt8Ty(), memory, builder_.getInt64(i * 4U));
+    if (operation.push) {
+      builder_.CreateAlignedStore(read(reg), word, llvm::Align(1));
+    } else {
+      builder_.CreateStore(builder_.CreateAlignedLoad(builder_.getInt32Ty(), word, llvm::Align(1)),
+                           location(reg));
+    }
+  }
+  builder_.CreateStore(operation.push ? first : builder_.CreateAdd(sp, builder_.getInt32(bytes)),
+                       location(Register::sp));
+  builder_.CreateBr(done);
+  builder_.SetInsertPoint(fallback);
+  stack_registers_scalar(operation);
+  builder_.CreateBr(done);
+  builder_.SetInsertPoint(done);
+}
+
+void Lowering::stack_registers_scalar(const StackRegisters &operation) {
   auto *address = read(Register::sp);
   const auto data_begin = static_cast<unsigned>(operation.first_data);
   const auto pointer_begin = static_cast<unsigned>(Register::p0) + operation.first_pointer;
