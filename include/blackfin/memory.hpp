@@ -16,6 +16,8 @@ struct Ram {
   std::span<std::byte> bytes;
   bool readable{true};
   bool writable{true};
+  // Set to false for regions whose writes never need Io::on_mapped_write.
+  bool notify_writes{true};
 };
 
 class Memory {
@@ -25,8 +27,8 @@ public:
   [[nodiscard]] static Memory unified(std::span<std::byte> bytes);
   [[nodiscard]] static Memory window(Ram ram);
   [[nodiscard]] static Memory mapped(std::span<const Ram> regions);
-  // Fixed mappings lend descriptors whose addresses, spans and permissions stay fixed
-  // until the owner binds another Memory. The backing bytes remain writable as declared.
+  // Fixed mappings lend descriptors whose addresses, spans, permissions and write notification
+  // policy stay fixed until the owner binds another Memory.
   [[nodiscard]] static Memory fixed_mapped(std::span<const Ram> regions);
   [[nodiscard]] std::span<const Ram> regions() const noexcept;
 
@@ -72,7 +74,8 @@ struct Io {
   bool (*read)(void *, std::uint32_t, MemoryWidth, std::uint32_t &) noexcept {};
   bool (*write)(void *, std::uint32_t, MemoryWidth, std::uint32_t) noexcept {};
   bool (*synchronize)(void *, Synchronization) noexcept {};
-  // Runs after a successful mapped RAM write, with the new bytes in place.
+  // Runs after a successful mapped RAM write with Ram::notify_writes enabled,
+  // with the new bytes in place.
   void (*on_mapped_write)(void *, std::uint32_t, MemoryWidth) noexcept {};
   // One optional side-effect-free external read for each width, ordered by
   // byte, halfword and word. The value must equal the callback result before

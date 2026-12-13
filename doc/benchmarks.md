@@ -2078,3 +2078,24 @@ with background jobs paused, all four runs match guest progress,
 interrupt state and PCM. The control medians are 1.887–1.912 ms
 per period and the grouped access medians are 1.807–1.811 ms.
 The dense test still exceeds the 1.451 ms period budget.
+
+## Unobserved RAM writes
+
+The stack benchmark also binds an overlapping watch to a RAM
+region with `notify_writes` disabled. The same register saves,
+restores and partial-transfer checks run in all modes. The opted-out
+region delivers zero notifications. The observed case still delivers
+each word after it is written and in guest order.
+
+Two Release runs of four million laps on logical CPU 1 used
+212.001 host instructions per lap outside the watch,
+202.000 with notifications disabled and 767.000 inside the watch.
+
+Compare the merged register-set path on dense Rock01 with the
+same path explicitly opting out for the SR-18 scratchpad and L1
+data SRAM. Keep the SDRAM watch enabled. Two alternating pairs
+on logical CPU 1 use 5,512 periods each and compile zero new
+blocks. All PCM and guest progress match. Median render time
+falls from 1.868–1.871 ms to 1.685–1.696 ms. The 99th percentile
+ranges overlap at 2.894–3.228 ms and 2.693–3.074 ms respectively.
+The candidate still exceeds the 1.451 ms budget in most periods.
