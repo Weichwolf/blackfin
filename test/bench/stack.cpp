@@ -82,7 +82,7 @@ void check_partial_push(const NativeImage &image) {
   }
 }
 
-enum class Observation { outside_watch, unobserved, watched };
+enum class Observation : std::uint8_t { outside_watch, unobserved, watched };
 
 void measure(const NativeImage &image, Observation mode, bool check) {
   std::array<std::byte, stack_size> data{};
