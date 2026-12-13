@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <format>
 #include <iostream>
 #include <span>
@@ -20,6 +21,7 @@ constexpr std::uint32_t entry = 0x1000;
 constexpr std::uint32_t stack = 0x2000;
 constexpr std::size_t stack_size = 256;
 constexpr std::uint32_t initial_sp = stack + stack_size;
+constexpr std::uint32_t register_pattern = 0xfedc0000U;
 constexpr auto sp = static_cast<std::size_t>(Register::sp);
 constexpr std::size_t saved_registers = 14;
 constexpr std::uint64_t full_laps = 4'000'000;
@@ -63,7 +65,7 @@ void check_partial_push(const NativeImage &image) {
   auto registers = core.registers();
   registers.values[sp] = initial_sp;
   for (std::size_t index = 0; index < saved_registers; ++index) {
-    registers.values[index] = static_cast<std::uint32_t>(0xabc00000 + index);
+    registers.values[index] = static_cast<std::uint32_t>(register_pattern + index);
   }
   core.set_registers(registers);
   const auto result = core.run(1);
@@ -72,7 +74,7 @@ void check_partial_push(const NativeImage &image) {
     throw std::runtime_error("Crossing stack push did not fault after its writable prefix");
   }
   for (std::size_t index = 0; index < data.size() / 4; ++index) {
-    const auto offset = data.size() - 4 * (index + 1);
+    const auto offset = data.size() - (4 * (index + 1));
     const auto saved = read_word(std::span<const std::byte, 4>(data.data() + offset, 4));
     if (saved != registers.values[index]) {
       throw std::runtime_error("Crossing stack push lost a preceding write");
@@ -93,7 +95,7 @@ void measure(const NativeImage &image, bool watched, bool check) {
   auto registers = core.registers();
   registers.values[sp] = initial_sp;
   for (std::size_t index = 1; index < saved_registers; ++index) {
-    registers.values[index] = static_cast<std::uint32_t>(0xfedc0000 + index);
+    registers.values[index] = static_cast<std::uint32_t>(register_pattern + index);
   }
   core.set_registers(registers);
   const auto laps = check ? check_laps : full_laps;
@@ -114,7 +116,7 @@ void measure(const NativeImage &image, bool watched, bool check) {
     throw std::runtime_error("Unexpected stack transfer result");
   }
   for (std::size_t index = 0; index < saved_registers; ++index) {
-    const auto offset = stack_size - 4 * (index + 1);
+    const auto offset = stack_size - (4 * (index + 1));
     const auto saved = read_word(std::span<const std::byte, 4>(data.data() + offset, 4));
     const auto expected = index == 0 ? laps - 1 : registers.values[index];
     const auto final_value = index == 0 ? laps : registers.values[index];
