@@ -2053,3 +2053,26 @@ Discard the layout trial. Its mean render time decreased by 0.41%,
 but it added eleven instructions to interior transfers and showed
 no consistent reduction in deadline misses. These are offline render
 durations. The test does not measure JACK XRuns.
+
+### Mapped stack register transfers
+
+The packed push and pop instructions access contiguous words. For
+an aligned set within one mapped window, resolve the host address
+once and emit the loads or stores at constant offsets. Preserve
+the per-word path for faults, cross-window accesses and writes
+that can trigger a mapped notification.
+
+On the i5-1135G7, two alternating prototype runs of four million
+laps on CPU 3 take about 0.131 seconds with the original code and
+0.057 seconds with grouped access. With all stack writes watched,
+the prototype takes about 0.279 seconds and the original takes
+0.238 seconds. The latter case takes the per-word path and the
+added checks cost time. It still delivers all 56,000,000
+notifications in each run.
+
+The SR-18's ten-second Rock01 trial matches every SPORT word.
+In a separate eight-second, 64-frame dense playback comparison
+with background jobs paused, all four runs match guest progress,
+interrupt state and PCM. The control medians are 1.887–1.912 ms
+per period and the grouped access medians are 1.807–1.811 ms.
+The dense test still exceeds the 1.451 ms period budget.
