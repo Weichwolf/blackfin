@@ -1097,6 +1097,27 @@ bool check_mapped_write_range() {
       return false;
     }
   }
+  constexpr auto write_watch_end = ram_address + expected.size();
+  watched = {.first = ram_address, .end = write_watch_end};
+  auto unobserved = regions;
+  unobserved[0].notify_writes = false;
+  for (const auto memory :
+       {blackfin::Memory::mapped(unobserved), blackfin::Memory::fixed_mapped(unobserved)}) {
+    blackfin::Core core(memory, &io);
+    core.install(*image, 0);
+    core.reset(entry);
+    notification = {.core = &core};
+    backing.fill(std::byte{});
+    auto registers = core.registers();
+    reg(registers, Register::p0) = ram_address;
+    core.set_registers(registers);
+    const auto result = core.run(4);
+    if (result.execution != ExecutionState::transfer ||
+        result.progress != blackfin::Progress{.instructions = 3, .cycles = 3} ||
+        notification.count != 0 || backing != expected) {
+      return false;
+    }
+  }
   return true;
 }
 

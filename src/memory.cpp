@@ -112,7 +112,8 @@ void MemoryBus::set_memory(Memory memory) noexcept {
     const RamWindow window{
         .bytes = region.bytes.data(),
         .first = region.first,
-        .end_offsets = {length, length >= 2 ? length - 1 : 0, length >= 4 ? length - 3 : 0}};
+        .end_offsets = {length, length >= 2 ? length - 1 : 0, length >= 4 ? length - 3 : 0},
+        .notify_writes = region.notify_writes};
     if (region.readable && read_index < native_reads_.windows.size()) {
       native_reads_.windows[read_index++] = window;
     }
@@ -179,7 +180,7 @@ bool MemoryBus::write(MemoryWidth width,
     case MemoryWidth::halfword: store(destination, static_cast<std::uint16_t>(value)); break;
     case MemoryWidth::word: store(destination, value); break;
   }
-  if (io_ != nullptr && io_->on_mapped_write != nullptr &&
+  if (region->notify_writes && io_ != nullptr && io_->on_mapped_write != nullptr &&
       (io_->mapped_write_range == nullptr || io_->mapped_write_range->overlaps(address, width))) {
     io_->on_mapped_write(io_->owner, address, width);
   }

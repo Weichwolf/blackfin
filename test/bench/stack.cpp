@@ -82,10 +82,14 @@ void check_partial_push(const NativeImage &image) {
   }
 }
 
-void measure(const NativeImage &image, bool watched, bool check) {
+enum class Observation : std::uint8_t { outside_watch, unobserved, watched };
+
+void measure(const NativeImage &image, Observation mode, bool check) {
   std::array<std::byte, stack_size> data{};
-  const std::array regions{Ram{.first = stack, .bytes = data}};
-  const MappedWriteRange range{.first = stack, .end = watched ? initial_sp : 0};
+  const std::array regions{
+      Ram{.first = stack, .bytes = data, .notify_writes = mode != Observation::unobserved}};
+  const MappedWriteRange range{.first = stack,
+                               .end = mode == Observation::outside_watch ? 0 : initial_sp};
   Notifications trace{.verify_order = check};
   const Io io{
       .owner = &trace, .on_mapped_write = Notifications::receive, .mapped_write_range = &range};
@@ -106,7 +110,7 @@ void measure(const NativeImage &image, bool watched, bool check) {
   const auto duration = std::chrono::duration<double>(std::chrono::steady_clock::now() - start);
   const auto counts = counters.stop();
 
-  const auto expected_writes = watched ? saved_registers * laps : 0;
+  const auto expected_writes = mode == Observation::watched ? saved_registers * laps : 0;
   const auto observed = core.registers();
   if (result.execution != ExecutionState::yielded ||
       result.progress !=
@@ -125,7 +129,9 @@ void measure(const NativeImage &image, bool watched, bool check) {
     }
   }
   if (check) { return; }
-  std::cout << std::format("{},{},{:.6f},", watched ? "watched" : "direct", laps, duration.count());
+  constexpr std::array names{"direct", "unobserved", "watched"};
+  std::cout << std::format(
+      "{},{},{:.6f},", names[static_cast<std::size_t>(mode)], laps, duration.count());
   if (counts) {
     std::cout << std::format("{:.3f},{:.3f}",
                              counts->instructions / static_cast<double>(laps),
@@ -150,8 +156,10 @@ int main(int argc, char **argv) try {
   if (!image) { throw std::runtime_error(image.error().detail); }
   if (!check) { std::cout << "mode,laps,seconds,host_instructions_per_lap,host_cycles_per_lap\n"; }
   if (check) { check_partial_push(*image); }
-  measure(*image, false, check);
-  measure(*image, true, check);
+  for (const auto observation :
+       {Observation::outside_watch, Observation::unobserved, Observation::watched}) {
+    measure(*image, observation, check);
+  }
 } catch (const std::exception &error) {
 
   std::cerr << error.what() << '\n';

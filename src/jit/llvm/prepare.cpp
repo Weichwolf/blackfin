@@ -364,7 +364,8 @@ private:
   llvm::Value *ram_position(llvm::Value *windows,
                             std::uint32_t size,
                             llvm::Value *address,
-                            llvm::BasicBlock &hit);
+                            llvm::BasicBlock &hit,
+                            llvm::PHINode **notify = nullptr);
   llvm::Value *load_at(llvm::Value *address,
                        MemoryWidth width,
                        bool sign_extend = false,
@@ -1593,7 +1594,8 @@ RuntimeOperation write_operation(MemoryWidth width) noexcept {
 llvm::Value *Lowering::ram_position(llvm::Value *windows,
                                     std::uint32_t size,
                                     llvm::Value *address,
-                                    llvm::BasicBlock &hit) {
+                                    llvm::BasicBlock &hit,
+                                    llvm::PHINode **notify) {
   auto &context = builder_.getContext();
   auto *const bounds = builder_.getInt32Ty();
   const bool single = size <= 4U;
@@ -1604,6 +1606,7 @@ llvm::Value *Lowering::ram_position(llvm::Value *windows,
   llvm::IRBuilder<> join(&hit);
   constexpr auto window_count = RamWindows{}.size();
   auto *const selected = join.CreatePHI(pointer, window_count);
+  if (notify != nullptr) { *notify = join.CreatePHI(builder_.getInt8Ty(), window_count); }
   for (std::size_t index = 0; index < window_count; ++index) {
     const auto window_offset = sizeof(RamWindow) * index;
     const auto member = [this, windows, window_offset](std::size_t offset) {
@@ -1628,6 +1631,11 @@ llvm::Value *Lowering::ram_position(llvm::Value *windows,
     auto *const position = builder_.CreateGEP(
         builder_.getInt8Ty(), base, builder_.CreateZExt(offset, builder_.getInt64Ty()));
     selected->addIncoming(position, matched);
+    if (notify != nullptr) {
+      (*notify)->addIncoming(
+          builder_.CreateLoad(builder_.getInt8Ty(), member(offsetof(RamWindow, notify_writes))),
+          matched);
+    }
     builder_.CreateBr(&hit);
     builder_.SetInsertPoint(next);
   }
@@ -1657,8 +1665,9 @@ void Lowering::store_memory(llvm::Value *address,
     return builder_.CreateInBoundsGEP(
         builder_.getInt8Ty(), native_writes_, builder_.getInt64(offset));
   };
+  llvm::PHINode *observable{};
   auto *const position =
-      ram_position(member(offsetof(NativeWrites, windows)), size, address, *direct);
+      ram_position(member(offsetof(NativeWrites, windows)), size, address, *direct, &observable);
   if (retry == nullptr) {
     fallback();
     builder_.CreateBr(done);
@@ -1668,6 +1677,9 @@ void Lowering::store_memory(llvm::Value *address,
   builder_.SetInsertPoint(direct);
   const auto commit = [&] { builder_.CreateAlignedStore(written, position, llvm::Align(1)); };
   if (retry == nullptr) { commit(); }
+  auto *const io_entry = llvm::BasicBlock::Create(context, "ram.io", function_);
+  builder_.CreateCondBr(builder_.CreateIsNull(observable), done, io_entry);
+  builder_.SetInsertPoint(io_entry);
   auto *const pointer = builder_.getPtrTy();
   auto *const io = builder_.CreateLoad(pointer, member(offsetof(NativeWrites, io)));
   auto *const check_callback = llvm::BasicBlock::Create(context, "ram.check.notify", function_);
@@ -1941,12 +1953,17 @@ void Lowering::stack_registers(const StackRegisters &operation) {
     windows = builder_.CreateInBoundsGEP(
         builder_.getInt8Ty(), native_writes_, builder_.getInt64(offsetof(NativeWrites, windows)));
   }
-  auto *const memory = ram_position(windows, bytes, first, *checked);
+  llvm::PHINode *observable{};
+  auto *const memory =
+      ram_position(windows, bytes, first, *checked, operation.push ? &observable : nullptr);
   builder_.CreateBr(fallback);
   builder_.SetInsertPoint(checked);
 
   // Keep device notifications and the exact partial effects on the scalar path.
   if (operation.push) {
+    auto *const check_observer = make("stack.observer");
+    builder_.CreateCondBr(builder_.CreateIsNull(observable), access, check_observer);
+    builder_.SetInsertPoint(check_observer);
     const auto field = [&](llvm::Value *ptr, std::size_t offset) {
       return builder_.CreateInBoundsGEP(builder_.getInt8Ty(), ptr, builder_.getInt64(offset));
     };

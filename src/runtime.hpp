@@ -22,6 +22,7 @@ struct RamWindow {
   std::byte *bytes{};
   std::uint32_t first{};
   std::array<std::uint32_t, 3> end_offsets{};
+  bool notify_writes{};
 };
 
 using RamWindows = std::array<RamWindow, 3>;
