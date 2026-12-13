@@ -2082,10 +2082,10 @@ The dense test still exceeds the 1.451 ms period budget.
 ## Unobserved RAM writes
 
 The stack benchmark also binds an overlapping watch to a RAM
-region with `notify_writes` disabled. The same register saves,
-restores and partial-transfer checks run in all modes. The opted-out
-region delivers zero notifications. The observed case still delivers
-each word after it is written and in guest order.
+region with `notify_writes` disabled. Each mode checks the same
+register saves and restores. The opted-out region delivers zero
+notifications. The observed case delivers each word after it is
+written and in guest order.
 
 Two Release runs of four million laps on logical CPU 1 used
 212.001 host instructions per lap outside the watch,
