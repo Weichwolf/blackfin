@@ -2245,3 +2245,13 @@ MIDI events without loss, while the other receives 2,409. A second
 prototype that also encoded entry validity in the span table preserved
 all PCM and guest state but retired 2.0% more host instructions than the
 span-only index with essentially the same total render time.
+
+Rebuild with the source-generated compiler identity and a fresh AOT
+inventory. The first and second dense offline runs both match the
+reference PCM and all 7,722 state samples, with no native compilation
+during measurement. The second run uses 9.188 s of render time and a
+2.151 ms render p99. At real-time priority 1, the rebuilt JACK renderer
+receives all 61 events in the two-kit replay and records 38 XRuns, 472
+missing periods and a 1.947 ms render p99. The dense live replay receives
+2,410 of 2,413 events and records 49 XRuns, 905 missing periods and a
+2.096 ms render p99. Neither live replay compiles while JACK is active.
