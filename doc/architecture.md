@@ -205,7 +205,10 @@ core's usual transfer path. All spans share the same remaining instruction
 budget and cycle deadline. Each variant's linked function is stored as one
 native object in its artifact. A consumer that permits writes to executable
 guest RAM must request yield before the next instruction when any span in
-the active variant is invalidated.
+the active variant is invalidated. The core can index the containing span
+by guest halfword address when the secondary spans fit in at most two
+64 KiB ranges. Larger or more dispersed layouts use sorted span lookup.
+Both lookups use the same decoded instruction-start map.
 
 The guest counter advances on instruction retirement while `SYSCFG.CCEN` is
 set. A read of `CYCLES` latches the high word for the next `CYCLES2` read.
