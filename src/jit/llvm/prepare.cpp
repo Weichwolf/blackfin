@@ -1255,13 +1255,15 @@ llvm::Value *Lowering::multiply_halves(const std::array<llvm::Value *, 2> &halve
                                        MultiplyMode mode,
                                        bool mixed) {
   const bool signed_operands = signed_multiply(mode, mixed);
-  auto *const wide = builder_.getInt64Ty();
-  auto *const left = builder_.CreateIntCast(halves[0], wide, signed_operands);
-  auto *const right = builder_.CreateIntCast(halves[1], wide, signed_operands && !mixed);
+  auto *const word = builder_.getInt32Ty();
+  auto *const left = builder_.CreateIntCast(halves[0], word, signed_operands);
+  auto *const right = builder_.CreateIntCast(halves[1], word, signed_operands && !mixed);
   auto *const product = builder_.CreateMul(left, right);
+  auto *const wide = builder_.CreateIntCast(product, builder_.getInt64Ty(), signed_operands);
   const bool shift = signed_operands && !mixed && !integer_multiply(mode);
-  // The doubled positive boundary product fits in the 40-bit accumulator.
-  return shift ? builder_.CreateShl(product, 1U) : product;
+  // Mixed signed/unsigned halfwords fit a signed word product. A signed
+  // fractional product can reach 0x80000000 after widening and doubling.
+  return shift ? builder_.CreateShl(wide, 1U) : wide;
 }
 
 llvm::Value *Lowering::mac_accumulate(const MacLane &lane,
@@ -1281,7 +1283,10 @@ llvm::Value *Lowering::mac_accumulate(const MacLane &lane,
     sum = lane.operation == MacOperation::add ? builder_.CreateAdd(accumulator, product)
                                               : builder_.CreateSub(accumulator, product);
   }
-  const auto bounded = saturate(sum, accumulator_bits, signed_result);
+  // A halfword product needs at most 33 bits, including fractional scaling.
+  const auto bounded = lane.operation == MacOperation::assign
+                           ? SaturationResult{.value = sum, .overflow = builder_.getFalse()}
+                           : saturate(sum, accumulator_bits, signed_result);
   write_accumulator(index, bounded.value);
 
   const auto overflow = accumulator_0_overflow << (2U * index);
