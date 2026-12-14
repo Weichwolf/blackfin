@@ -65,6 +65,12 @@ public:
           std::vector<std::byte> *object_bytes = nullptr);
   [[nodiscard]] static std::expected<PreparedBlock, PreparationError>
   load(CodeSpan code, std::span<const std::byte> object);
+  [[nodiscard]] static std::expected<std::vector<PreparedBlock>, PreparationError>
+  prepare_region(std::span<const CodeSpan> spans,
+                 bool use_ram_page_table,
+                 std::vector<std::byte> *object_bytes);
+  [[nodiscard]] static std::expected<std::vector<PreparedBlock>, PreparationError>
+  load_region(std::span<const CodeSpan> spans, std::span<const std::byte> object);
   [[nodiscard]] static const std::expected<std::string, std::string> &artifact_target();
   [[nodiscard]] std::uint64_t native_size() const noexcept;
   [[nodiscard]] bool accepts_entry(std::uint32_t address) const noexcept;
@@ -79,6 +85,10 @@ private:
   link(std::uint32_t address,
        std::vector<std::uint64_t> instruction_starts,
        std::unique_ptr<llvm::MemoryBuffer> object);
+  [[nodiscard]] static std::expected<std::vector<PreparedBlock>, PreparationError>
+  link_region(std::span<const CodeSpan> spans,
+              std::vector<std::vector<std::uint64_t>> instruction_starts,
+              std::unique_ptr<llvm::MemoryBuffer> object);
 
   // The core has already checked that PC names a decoded instruction start.
   [[nodiscard, gnu::always_inline]] Stop

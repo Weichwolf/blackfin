@@ -286,6 +286,7 @@ class Lowering {
 public:
   Lowering(llvm::Module &module, std::uint32_t first_address, bool use_ram_page_table);
   void instructions(std::uint32_t address, std::span<const Instruction> decoded);
+  void next_span();
   void finish();
 
 private:
@@ -2940,6 +2941,13 @@ void Lowering::instructions(std::uint32_t address, std::span<const Instruction> 
   }
 }
 
+void Lowering::next_span() {
+  builder_.SetInsertPoint(next_);
+  builder_.CreateBr(resume_);
+  next_ = llvm::BasicBlock::Create(builder_.getContext(), "span", function_, exit_);
+  loop_edges_.clear();
+}
+
 void Lowering::finish() {
   for (const auto &[dispatch, address] : static_edges_) {
     const auto target = targets_->findCaseValue(address);
@@ -3043,10 +3051,69 @@ std::expected<DecodedBlock, PreparationError> decode_block(std::uint32_t address
   return block;
 }
 
+std::expected<std::vector<DecodedBlock>, PreparationError>
+decode_region(std::span<const CodeSpan> spans) {
+  std::vector<DecodedBlock> decoded;
+  decoded.reserve(spans.size());
+  for (const auto span : spans) {
+    auto block = decode_block(span.address, span.bytes);
+    if (!block) { return std::unexpected(std::move(block.error())); }
+    decoded.push_back(std::move(*block));
+  }
+  return decoded;
+}
+
+std::vector<std::vector<std::uint64_t>> take_entry_maps(std::span<DecodedBlock> decoded) {
+  std::vector<std::vector<std::uint64_t>> maps;
+  maps.reserve(decoded.size());
+  for (auto &block : decoded) { maps.push_back(std::move(block.starts)); }
+  return maps;
+}
+
+std::expected<std::unique_ptr<llvm::MemoryBuffer>, PreparationError>
+compile_native(std::span<const CodeSpan> spans,
+               std::span<const DecodedBlock> decoded,
+               bool use_ram_page_table) {
+  const auto address = spans.front().address;
+  const auto &host = host_code_generator();
+  if (!host) { return preparation_error(address, host.error()); }
+
+  llvm::LLVMContext context;
+  llvm::Module module("blackfin", context);
+  module.setTargetTriple(host->target.getTargetTriple().str());
+  module.setDataLayout(host->layout);
+  Lowering lowering(module, address, use_ram_page_table);
+  for (std::size_t index = 0; index < spans.size(); ++index) {
+    if (index != 0) { lowering.next_span(); }
+    lowering.instructions(spans[index].address, decoded[index].instructions);
+  }
+  lowering.finish();
+  optimize_block(module, *host->machine);
+
+  std::string diagnostic;
+  llvm::raw_string_ostream diagnostics(diagnostic);
+  if (llvm::verifyModule(module, &diagnostics)) { return preparation_error(address, diagnostic); }
+
+  auto object = llvm::orc::SimpleCompiler(*host->machine)(module);
+  if (!object) { return preparation_error(address, llvm::toString(object.takeError())); }
+  return std::move(*object);
+}
+
+void retain_object(const llvm::MemoryBuffer &object, std::vector<std::byte> *object_bytes) {
+  if (object_bytes == nullptr) { return; }
+  const auto contents = std::as_bytes(std::span(object.getBufferStart(), object.getBufferSize()));
+  object_bytes->assign(contents.begin(), contents.end());
+}
+
+std::unique_ptr<llvm::MemoryBuffer> copy_object(std::span<const std::byte> object) {
+  const llvm::StringRef data(reinterpret_cast<const char *>(object.data()), object.size());
+  return llvm::MemoryBuffer::getMemBufferCopy(data);
+}
+
 }
 
 struct PreparedBlock::Implementation {
-  std::unique_ptr<llvm::orc::LLJIT> loader;
+  std::shared_ptr<llvm::orc::LLJIT> loader;
   std::uint32_t first;
   std::vector<std::uint64_t> instruction_starts;
   std::uint64_t native_size;
@@ -3075,29 +3142,10 @@ PreparedBlock::prepare(std::uint32_t address,
                        std::vector<std::byte> *object_bytes) {
   auto decoded = decode_block(address, bytes);
   if (!decoded) { return std::unexpected(std::move(decoded.error())); }
-  const auto &host = host_code_generator();
-  if (!host) { return preparation_error(address, host.error()); }
-
-  llvm::LLVMContext context;
-  llvm::Module module("blackfin", context);
-  module.setTargetTriple(host->target.getTargetTriple().str());
-  module.setDataLayout(host->layout);
-  Lowering lowering(module, address, use_ram_page_table);
-  lowering.instructions(address, decoded->instructions);
-  lowering.finish();
-  optimize_block(module, *host->machine);
-
-  std::string diagnostic;
-  llvm::raw_string_ostream diagnostics(diagnostic);
-  if (llvm::verifyModule(module, &diagnostics)) { return preparation_error(address, diagnostic); }
-
-  auto object = llvm::orc::SimpleCompiler(*host->machine)(module);
-  if (!object) { return preparation_error(address, llvm::toString(object.takeError())); }
-  if (object_bytes != nullptr) {
-    const auto contents =
-        std::as_bytes(std::span((*object)->getBufferStart(), (*object)->getBufferSize()));
-    object_bytes->assign(contents.begin(), contents.end());
-  }
+  const std::array spans{CodeSpan{.address = address, .bytes = bytes}};
+  auto object = compile_native(spans, std::span(&*decoded, 1), use_ram_page_table);
+  if (!object) { return std::unexpected(std::move(object.error())); }
+  retain_object(**object, object_bytes);
   return link(address, std::move(decoded->starts), std::move(*object));
 }
 
@@ -3105,8 +3153,48 @@ std::expected<PreparedBlock, PreparationError>
 PreparedBlock::load(CodeSpan code, std::span<const std::byte> object) {
   auto decoded = decode_block(code.address, code.bytes);
   if (!decoded) { return std::unexpected(std::move(decoded.error())); }
-  const auto data = llvm::StringRef(reinterpret_cast<const char *>(object.data()), object.size());
-  return link(code.address, std::move(decoded->starts), llvm::MemoryBuffer::getMemBufferCopy(data));
+  return link(code.address, std::move(decoded->starts), copy_object(object));
+}
+
+std::expected<std::vector<PreparedBlock>, PreparationError>
+PreparedBlock::prepare_region(std::span<const CodeSpan> spans,
+                              bool use_ram_page_table,
+                              std::vector<std::byte> *object_bytes) {
+  auto decoded = decode_region(spans);
+  if (!decoded) { return std::unexpected(std::move(decoded.error())); }
+  auto object = compile_native(spans, *decoded, use_ram_page_table);
+  if (!object) { return std::unexpected(std::move(object.error())); }
+  retain_object(**object, object_bytes);
+  return link_region(spans, take_entry_maps(*decoded), std::move(*object));
+}
+
+std::expected<std::vector<PreparedBlock>, PreparationError>
+PreparedBlock::load_region(std::span<const CodeSpan> spans, std::span<const std::byte> object) {
+  auto decoded = decode_region(spans);
+  if (!decoded) { return std::unexpected(std::move(decoded.error())); }
+  return link_region(spans, take_entry_maps(*decoded), copy_object(object));
+}
+
+std::expected<std::vector<PreparedBlock>, PreparationError>
+PreparedBlock::link_region(std::span<const CodeSpan> spans,
+                           std::vector<std::vector<std::uint64_t>> instruction_starts,
+                           std::unique_ptr<llvm::MemoryBuffer> object) {
+  auto first =
+      link(spans.front().address, std::move(instruction_starts.front()), std::move(object));
+  if (!first) { return std::unexpected(std::move(first.error())); }
+  std::vector<PreparedBlock> blocks;
+  blocks.reserve(spans.size());
+  blocks.push_back(std::move(*first));
+  const auto &head = blocks.front();
+  for (std::size_t index = 1; index < spans.size(); ++index) {
+    auto implementation = std::make_unique<Implementation>(
+        Implementation{.loader = head.implementation_->loader,
+                       .first = spans[index].address,
+                       .instruction_starts = std::move(instruction_starts[index]),
+                       .native_size = 0});
+    blocks.push_back(PreparedBlock(std::move(implementation), head.entry_));
+  }
+  return blocks;
 }
 
 const std::expected<std::string, std::string> &PreparedBlock::artifact_target() {

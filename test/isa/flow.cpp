@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <optional>
 #include <span>
 
 namespace {
@@ -240,12 +241,14 @@ bool check_disabled_loop() {
          reg(state, Register::lc0) == 0 && reg(state, Register::lt0) == entry + 8;
 }
 
+// GNU as 2.42, -mcpu=bf531, from .text.pc_relative in flow.s. The final NOP
+// is outside the prepared code so the native runner reports its destination.
+constexpr auto relative_code =
+    std::to_array<std::uint8_t>({0x40, 0x68, 0x70, 0x00, 0x51, 0x68, 0x81, 0x00, 0x07, 0x20, 0x08,
+                                 0x64, 0x10, 0x00, 0xf8, 0x63, 0xb2, 0x6b, 0x82, 0x00, 0xf0, 0x63});
+
 bool check_pc_relative_register_branches() {
-  // GNU as 2.42, -mcpu=bf531, from .text.pc_relative in flow.s. The final NOP
-  // is outside the prepared span so the native runner reports its destination.
-  constexpr auto code = std::to_array<std::uint8_t>({0x40, 0x68, 0x70, 0x00, 0x51, 0x68, 0x81, 0x00,
-                                                     0x07, 0x20, 0x08, 0x64, 0x10, 0x00, 0xf8, 0x63,
-                                                     0xb2, 0x6b, 0x82, 0x00, 0xf0, 0x63});
+  constexpr const auto &code = relative_code;
   constexpr auto call_pc = entry + 2;
   constexpr auto expected_cycles = 29U;
   constexpr auto subroutine_pc = entry + 10;
@@ -297,12 +300,51 @@ bool check_pc_relative_register_branches() {
          state.registers.pc == call_pc && reg(state, Register::rets) == memory;
 }
 
+bool check_linked_spans() {
+  const auto code = std::as_bytes(std::span(relative_code));
+  const std::array spans{blackfin::CodeSpan{.address = entry + 16, .bytes = code.subspan(16, 4)},
+                         blackfin::CodeSpan{.address = entry, .bytes = code.first(10)},
+                         blackfin::CodeSpan{.address = entry + 10, .bytes = code.subspan(10, 4)}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const blackfin::CodeImage program{.identity = "linked-spans", .variants = variants};
+  const blackfin::CompileOptions options{
+      .stop_before = std::nullopt, .retain_artifact = true, .link_spans = true};
+  const auto linked = blackfin::Core::compile(program, options);
+  const auto unlinked = blackfin::Core::compile(program);
+  if (!linked || !unlinked || blackfin::Core::load(program, {}, linked->artifact())) {
+    return false;
+  }
+  const auto loaded = blackfin::Core::load(program, options, linked->artifact());
+  if (!loaded || loaded->accepts_entry({.variant = 0, .address = entry + 14}) ||
+      loaded->prepared_span_size({.variant = 0, .address = entry + 10}) != 4) {
+    return false;
+  }
+
+  blackfin::Core reference;
+  blackfin::Core candidate;
+  reference.install(*unlinked, 0);
+  candidate.install(*loaded, 0);
+  constexpr auto exit_cycles = 29U;
+  for (unsigned cycle = 1; cycle <= exit_cycles + 1; ++cycle) {
+    reference.reset(entry);
+    candidate.reset(entry);
+    const auto expected = reference.run_until(cycle);
+    const auto actual = candidate.run_until(cycle);
+    if (actual.execution != expected.execution || actual.progress != expected.progress ||
+        candidate.state() != reference.state()) {
+      return false;
+    }
+  }
+  return candidate.progress() == blackfin::Progress{.instructions = 9, .cycles = exit_cycles} &&
+         candidate.registers().pc == entry + code.size();
+}
+
 }
 
 int main() try {
   if (!check_nested_loops() || !check_rejected_loop_store() || !check_return_exit() ||
       !check_counted_loop() || !check_disabled_loop() || !check_linked_branch_cycle_boundary() ||
-      !check_pc_relative_register_branches()) {
+      !check_pc_relative_register_branches() || !check_linked_spans()) {
     std::cerr << "Incorrect loop, call, return or fault behavior\n";
     return EXIT_FAILURE;
   }

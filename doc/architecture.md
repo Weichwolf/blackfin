@@ -181,6 +181,16 @@ PC against the top from `LSETUP`. Matching PCs take a direct edge.
 Changing the loop registers or sharing the bottom can select another
 destination, which still goes through normal PC dispatch.
 
+With `CompileOptions::link_spans`, the compiler lowers the disjoint spans
+of each variant into one native function. Direct branches between spans
+can enter their target directly. Indirect branches use the function's
+decoded-PC dispatcher, and targets outside the variant return to the
+core's usual transfer path. All spans share the same remaining instruction
+budget and cycle deadline. Each variant's linked function is stored as one
+native object in its artifact. A consumer that permits writes to executable
+guest RAM must request yield before the next instruction when any span in
+the active variant is invalidated.
+
 The guest counter advances on instruction retirement while `SYSCFG.CCEN` is
 set. A read of `CYCLES` latches the high word for the next `CYCLES2` read.
 Guest writes to the counter leave `Progress::cycles` independent. Nominal
