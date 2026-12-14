@@ -61,6 +61,7 @@ public:
   [[nodiscard]] static std::expected<PreparedBlock, PreparationError>
   prepare(std::uint32_t address,
           std::span<const std::byte> bytes,
+          bool use_ram_page_table = false,
           std::vector<std::byte> *object_bytes = nullptr);
   [[nodiscard]] static std::expected<PreparedBlock, PreparationError>
   load(CodeSpan code, std::span<const std::byte> object);

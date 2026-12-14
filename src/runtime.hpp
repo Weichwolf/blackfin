@@ -29,14 +29,21 @@ struct RamWindow {
 using RamWindows = std::array<RamWindow, 3>;
 static_assert(sizeof(RamWindows) == (sizeof(RamWindow) * RamWindows{}.size()));
 
+constexpr auto native_page_shift = 16U;
+using NativePageOffsets = std::array<std::uint8_t, std::size_t{1} << (32 - native_page_shift)>;
+
 struct NativeReads {
   RamWindows windows{};
   std::array<RegisterRead, 3> registers{};
+  RamWindow disabled{};
+  NativePageOffsets page_offsets{};
 };
 
 struct NativeWrites {
   RamWindows windows{};
   const Io *io{};
+  RamWindow disabled{};
+  NativePageOffsets page_offsets{};
 };
 
 struct Bus {

@@ -313,12 +313,20 @@ bool check_memory_fault_and_rebind() {
   return core.run(1).execution == ExecutionState::yielded && peripheral.reads == 1;
 }
 
-bool check_fixed_reads_and_mapped_relocation() {
+bool check_fixed_reads_and_mapped_relocation(bool use_ram_page_table) {
   const std::array spans{
       blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(second)).first(2)}};
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
-  const auto image = blackfin::Core::compile({.identity = "fixed-reads", .variants = variants});
+  const blackfin::CodeImage code{.identity = "fixed-reads", .variants = variants};
+  blackfin::CompileOptions options{.stop_before = std::nullopt,
+                                   .retain_artifact = true,
+                                   .use_ram_page_table = use_ram_page_table};
+  const auto compiled = blackfin::Core::compile(code, options);
+  if (!compiled) { return false; }
+  const auto image = blackfin::Core::load(code, options, compiled->artifact());
   if (!image) { return false; }
+  options.use_ram_page_table = !use_ram_page_table;
+  if (blackfin::Core::load(code, options, compiled->artifact())) { return false; }
   constexpr auto second_window = ram_address + 0x40;
   constexpr auto third_window = ram_address + 0x80;
   constexpr auto fourth_window = ram_address + 0xc0;
@@ -1121,14 +1129,16 @@ bool check_mapped_write_range() {
   return true;
 }
 
-bool check_mapped_access_range() {
+bool check_mapped_access_range(bool use_ram_page_table) {
   // R0 = 1; [P0++] = R0; [P0] = R0; R1 = [P1];
   constexpr auto code =
       std::to_array<std::uint8_t>({0x08, 0x60, 0x00, 0x92, 0x00, 0x93, 0x09, 0xa0});
   const std::array spans{
       blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(code))}};
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
-  const auto image = blackfin::Core::compile({.identity = "mapped-access", .variants = variants});
+  const auto image = blackfin::Core::compile(
+      {.identity = "mapped-access", .variants = variants},
+      {.stop_before = std::nullopt, .use_ram_page_table = use_ram_page_table});
   if (!image) { return false; }
 
   struct Observation {
@@ -1404,7 +1414,8 @@ bool check_interrupt_latched_by_read() {
 int main() try {
   if (!run_images_after_compile_threads_exit() || !run_image() || !check_variant_selection() ||
       !check_sparse_variant() || !reject_invalid_memory() || !check_memory_fault_and_rebind() ||
-      !check_fixed_reads_and_mapped_relocation() || !check_short_guards() ||
+      !check_fixed_reads_and_mapped_relocation(false) ||
+      !check_fixed_reads_and_mapped_relocation(true) || !check_short_guards() ||
       !check_trailing_return() || !check_register_deadline_without_ram() ||
       !check_guarded_read_prefix() || !check_intermediate_state_at_read() ||
       !check_native_transfer_lookup() ||
@@ -1412,8 +1423,9 @@ int main() try {
       !check_overlapping_lookup(blackfin::CodeSelection::basic_blocks) ||
       !check_overlapping_lookup(blackfin::CodeSelection::extended_blocks) ||
       !check_fixed_write_notification() || !check_mapped_write_range() ||
-      !check_mapped_access_range() || !check_mixed_width_entries() ||
-      !check_external_interrupt_before_resuming() || !check_interrupt_latched_by_read()) {
+      !check_mapped_access_range(false) || !check_mapped_access_range(true) ||
+      !check_mixed_width_entries() || !check_external_interrupt_before_resuming() ||
+      !check_interrupt_latched_by_read()) {
     std::cerr << "Blackfin public Core or Memory contract failed\n";
     return EXIT_FAILURE;
   }

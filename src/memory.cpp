@@ -89,14 +89,25 @@ MemoryBus::MemoryBus(Memory memory, const Io *io) noexcept : memory_(memory), io
 }
 
 void MemoryBus::set_memory(Memory memory) noexcept {
+  constexpr auto unused_page = std::numeric_limits<std::uint8_t>::max();
+  constexpr auto read_miss = static_cast<std::uint8_t>(offsetof(NativeReads, disabled));
+  constexpr auto write_miss = static_cast<std::uint8_t>(offsetof(NativeWrites, disabled));
+  static_assert(offsetof(NativeReads, disabled) < unused_page);
+  static_assert(offsetof(NativeWrites, disabled) < unused_page);
+
   memory_ = memory;
-  native_reads_ = {};
+  native_reads_.windows = {};
+  native_reads_.registers = {};
   native_writes_.windows = {};
   if (!memory_.regions_.empty() && !memory_.fixed_regions_) {
+    native_reads_.page_offsets.fill(read_miss);
+    native_writes_.page_offsets.fill(write_miss);
     first_mapped_ = 0;
     end_mapped_ = address_space;
     return;
   }
+  native_reads_.page_offsets.fill(unused_page);
+  native_writes_.page_offsets.fill(unused_page);
   first_mapped_ = std::numeric_limits<std::uint32_t>::max();
   end_mapped_ = 0;
   // Core registers take precedence over consumer RAM in the architecture's MMR window.
@@ -108,7 +119,8 @@ void MemoryBus::set_memory(Memory memory) noexcept {
     first_mapped_ = std::min(first_mapped_, region.first);
     end_mapped_ = std::max(end_mapped_, end);
     if (region.first >= first_core_mmr) { continue; }
-    const auto length = static_cast<std::uint32_t>(std::min(end, first_core_mmr) - region.first);
+    const auto native_end = std::min(end, first_core_mmr);
+    const auto length = static_cast<std::uint32_t>(native_end - region.first);
     const RamWindow window{
         .bytes = region.bytes.data(),
         .access_range =
@@ -116,13 +128,26 @@ void MemoryBus::set_memory(Memory memory) noexcept {
         .first = region.first,
         .end_offsets = {length, length >= 2 ? length - 1 : 0, length >= 4 ? length - 3 : 0},
         .notify_writes = region.notify_writes};
+    const auto index_pages = [&](NativePageOffsets &pages, std::size_t slot, std::uint8_t miss) {
+      const auto first = region.first >> native_page_shift;
+      const auto last = (native_end - 1) >> native_page_shift;
+      const auto offset = static_cast<std::uint8_t>(slot * sizeof(RamWindow));
+      for (std::size_t page = first; page <= last; ++page) {
+        auto &entry = pages[page];
+        entry = entry == unused_page ? offset : miss;
+      }
+    };
     if (region.readable && read_index < native_reads_.windows.size()) {
+      index_pages(native_reads_.page_offsets, read_index, read_miss);
       native_reads_.windows[read_index++] = window;
     }
     if (region.writable && write_index < native_writes_.windows.size()) {
+      index_pages(native_writes_.page_offsets, write_index, write_miss);
       native_writes_.windows[write_index++] = window;
     }
   }
+  std::ranges::replace(native_reads_.page_offsets, unused_page, read_miss);
+  std::ranges::replace(native_writes_.page_offsets, unused_page, write_miss);
   if (io_ == nullptr || io_->read == nullptr) { return; }
   constexpr std::array widths{MemoryWidth::byte, MemoryWidth::halfword, MemoryWidth::word};
   for (std::size_t i = 0; i < widths.size(); ++i) {

@@ -10,6 +10,7 @@
 #include <exception>
 #include <format>
 #include <iostream>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -148,11 +149,22 @@ void measure(const NativeImage &image, Observation mode, bool check) {
 int main(int argc, char **argv) try {
   using namespace blackfin;
   using namespace blackfin::bench;
-  const bool check = argc == 2 && std::string_view(argv[1]) == "--check";
-  if (argc != 1 && !check) { throw std::runtime_error("Usage: blackfin-stack [--check]"); }
+  bool check{};
+  bool use_ram_page_table{};
+  for (const auto *arg : std::span(argv, static_cast<std::size_t>(argc)).subspan(1)) {
+    if (std::string_view(arg) == "--check") {
+      check = true;
+    } else if (std::string_view(arg) == "--paged") {
+      use_ram_page_table = true;
+    } else {
+      throw std::runtime_error("Usage: blackfin-stack [--check] [--paged]");
+    }
+  }
   const std::array spans{CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(program))}};
   const std::array variants{CodeVariant{.id = 0, .spans = spans}};
-  const auto image = Core::compile({.identity = "stack-save-restore", .variants = variants});
+  const auto image =
+      Core::compile({.identity = "stack-save-restore", .variants = variants},
+                    {.stop_before = std::nullopt, .use_ram_page_table = use_ram_page_table});
   if (!image) { throw std::runtime_error(image.error().detail); }
   if (!check) { std::cout << "mode,laps,seconds,host_instructions_per_lap,host_cycles_per_lap\n"; }
   if (check) { check_partial_push(*image); }

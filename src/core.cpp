@@ -319,10 +319,10 @@ std::expected<NativeImage, PreparationError> Core::compile(const CodeImage &imag
     artifact = begin_artifact(image, options, *target);
   }
   auto variants = prepare_variants(image, options, [&](std::uint32_t address, auto bytes) {
-    if (!options.retain_artifact) { return PreparedBlock::prepare(address, bytes); }
     std::vector<std::byte> object;
-    auto block = PreparedBlock::prepare(address, bytes, &object);
-    if (block) { append_artifact_object(artifact, object); }
+    auto block = PreparedBlock::prepare(
+        address, bytes, options.use_ram_page_table, options.retain_artifact ? &object : nullptr);
+    if (block && options.retain_artifact) { append_artifact_object(artifact, object); }
     return block;
   });
   if (!variants) { return std::unexpected(std::move(variants.error())); }

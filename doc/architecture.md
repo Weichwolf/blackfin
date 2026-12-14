@@ -222,6 +222,13 @@ transfer wholly outside the mapped address bounds goes straight to `Io`.
 Each native view records an exclusive offset bound for each access width.
 One unsigned comparison checks the offset from the start of the view. A
 bound of zero rejects a width that cannot fit in that view.
+
+`CompileOptions::use_ram_page_table` selects a RAM view by the high 16
+bits of the guest address. Empty pages and pages shared by multiple
+eligible views use the ordinary memory bus. Unique pages still check
+alignment, access width and observers. Native artifacts include this
+option in their fingerprint.
+
 The direct views end below the core MMR range, where the timer and event registers have priority
 over RAM. A native store commits the bytes before notifying the owner, who
 can request a yield at retirement. Rebinding Memory updates the views used

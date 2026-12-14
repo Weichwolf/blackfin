@@ -255,7 +255,7 @@ bool accumulator_extension(Register reg) noexcept {
 
 class Lowering {
 public:
-  Lowering(llvm::Module &module, std::uint32_t first_address);
+  Lowering(llvm::Module &module, std::uint32_t first_address, bool use_ram_page_table);
   void instructions(std::uint32_t address, std::span<const Instruction> decoded);
   void finish();
 
@@ -427,6 +427,7 @@ private:
   // Architectural writes are emitted after both memory slots have executed.
   std::optional<std::vector<std::pair<Register, llvm::Value *>>> pending_writes_;
   llvm::IRBuilder<> builder_;
+  const bool use_ram_page_table_;
   llvm::FunctionType *dispatch_type_;
   llvm::Function *function_;
   llvm::Value *registers_;
@@ -454,8 +455,8 @@ private:
   std::vector<std::pair<llvm::SwitchInst *, llvm::ConstantInt *>> static_edges_;
 };
 
-Lowering::Lowering(llvm::Module &module, std::uint32_t first_address)
-    : builder_(module.getContext()) {
+Lowering::Lowering(llvm::Module &module, std::uint32_t first_address, bool use_ram_page_table)
+    : builder_(module.getContext()), use_ram_page_table_(use_ram_page_table) {
   auto *const pointer = builder_.getPtrTy();
   auto *const word = builder_.getInt32Ty();
   dispatch_type_ =
@@ -1604,15 +1605,28 @@ llvm::Value *Lowering::ram_position(llvm::Value *windows,
       (single ? sizeof(std::uint32_t) * static_cast<unsigned>(std::countr_zero(size)) : 0U);
   auto *const pointer = builder_.getPtrTy();
   llvm::IRBuilder<> join(&hit);
-  constexpr auto window_count = RamWindows{}.size();
+  const auto window_count = use_ram_page_table_ ? 1U : static_cast<unsigned>(RamWindows{}.size());
   auto *const selected = join.CreatePHI(pointer, window_count);
   if (notify != nullptr) { *notify = join.CreatePHI(builder_.getInt8Ty(), window_count); }
   auto *const miss = llvm::BasicBlock::Create(context, "ram.miss", function_);
   for (std::size_t index = 0; index < window_count; ++index) {
-    const auto window_offset = sizeof(RamWindow) * index;
+    llvm::Value *window_offset = builder_.getInt64(sizeof(RamWindow) * index);
+    if (use_ram_page_table_) {
+      static_assert(offsetof(NativeReads, windows) == 0 && offsetof(NativeWrites, windows) == 0);
+      const auto table_offset = notify == nullptr ? offsetof(NativeReads, page_offsets)
+                                                  : offsetof(NativeWrites, page_offsets);
+      auto *const page = builder_.CreateZExt(builder_.CreateLShr(address, native_page_shift),
+                                             builder_.getInt64Ty());
+      auto *const table_index = builder_.CreateAdd(page, builder_.getInt64(table_offset));
+      auto *const entry = builder_.CreateInBoundsGEP(builder_.getInt8Ty(), windows, table_index);
+      window_offset = builder_.CreateZExt(builder_.CreateLoad(builder_.getInt8Ty(), entry),
+                                          builder_.getInt64Ty());
+    }
     const auto member = [this, windows, window_offset](std::size_t offset) {
       return builder_.CreateInBoundsGEP(
-          builder_.getInt8Ty(), windows, builder_.getInt64(window_offset + offset));
+          builder_.getInt8Ty(),
+          windows,
+          builder_.CreateAdd(window_offset, builder_.getInt64(offset)));
     };
     auto *const first = builder_.CreateLoad(bounds, member(offsetof(RamWindow, first)));
     auto *const limit = builder_.CreateLoad(bounds, member(limit_offset));
@@ -2808,8 +2822,11 @@ PreparedBlock::PreparedBlock(PreparedBlock &&) noexcept = default;
 PreparedBlock &PreparedBlock::operator=(PreparedBlock &&) noexcept = default;
 PreparedBlock::~PreparedBlock() = default;
 
-std::expected<PreparedBlock, PreparationError> PreparedBlock::prepare(
-    std::uint32_t address, std::span<const std::byte> bytes, std::vector<std::byte> *object_bytes) {
+std::expected<PreparedBlock, PreparationError>
+PreparedBlock::prepare(std::uint32_t address,
+                       std::span<const std::byte> bytes,
+                       bool use_ram_page_table,
+                       std::vector<std::byte> *object_bytes) {
   auto decoded = decode_block(address, bytes);
   if (!decoded) { return std::unexpected(std::move(decoded.error())); }
   const auto &host = host_code_generator();
@@ -2819,7 +2836,7 @@ std::expected<PreparedBlock, PreparationError> PreparedBlock::prepare(
   llvm::Module module("blackfin", context);
   module.setTargetTriple(host->target.getTargetTriple().str());
   module.setDataLayout(host->layout);
-  Lowering lowering(module, address);
+  Lowering lowering(module, address, use_ram_page_table);
   lowering.instructions(address, decoded->instructions);
   lowering.finish();
   optimize_block(module, *host->machine);
