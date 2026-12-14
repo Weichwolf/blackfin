@@ -384,6 +384,9 @@ private:
   void stack_registers(const StackRegisters &operation);
   void stack_registers_scalar(const StackRegisters &operation);
   void stack_frame(const StackFrame &operation);
+  void stack_frame_scalar(const StackFrame &operation);
+  llvm::Value *
+  mapped_stack(llvm::Value *first, std::uint32_t bytes, bool push, llvm::BasicBlock *fallback);
   void interrupt_control(const InterruptControl &operation);
 
   struct LoopEdge {
@@ -1980,32 +1983,58 @@ void Lowering::stack_registers(const StackRegisters &operation) {
   }
 
   auto &context = builder_.getContext();
-  auto make = [&](const char *name) {
-    return llvm::BasicBlock::Create(context, name, function_, exit_);
-  };
+  auto *const done = llvm::BasicBlock::Create(context, "stack.done", function_, exit_);
+  auto *const fallback = llvm::BasicBlock::Create(context, "stack.scalar", function_, exit_);
   const auto bytes = static_cast<std::uint32_t>(count * 4U);
   auto *const sp = read(Register::sp);
   auto *const first = operation.push ? builder_.CreateSub(sp, builder_.getInt32(bytes)) : sp;
-  auto *const fallback = make("stack.scalar");
+  auto *const memory = mapped_stack(first, bytes, operation.push, fallback);
+
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto reg = regs[count - 1U - i];
+    auto *const word =
+        builder_.CreateInBoundsGEP(builder_.getInt8Ty(), memory, builder_.getInt64(i * 4U));
+    if (operation.push) {
+      builder_.CreateAlignedStore(read(reg), word, llvm::Align(1));
+    } else {
+      builder_.CreateStore(builder_.CreateAlignedLoad(builder_.getInt32Ty(), word, llvm::Align(1)),
+                           location(reg));
+    }
+  }
+  builder_.CreateStore(operation.push ? first : builder_.CreateAdd(sp, builder_.getInt32(bytes)),
+                       location(Register::sp));
+  builder_.CreateBr(done);
+  builder_.SetInsertPoint(fallback);
+  stack_registers_scalar(operation);
+  builder_.CreateBr(done);
+  builder_.SetInsertPoint(done);
+}
+
+llvm::Value *Lowering::mapped_stack(llvm::Value *first,
+                                    std::uint32_t bytes,
+                                    bool push,
+                                    llvm::BasicBlock *fallback) {
+  auto &context = builder_.getContext();
+  auto make = [&](const char *name) {
+    return llvm::BasicBlock::Create(context, name, function_, exit_);
+  };
   auto *const lookup = make("stack.window");
   auto *const checked = make("stack.checked");
-  auto *const access = operation.push ? make("stack.access") : checked;
-  auto *const done = make("stack.done");
+  auto *const access = push ? make("stack.access") : checked;
   builder_.CreateCondBr(builder_.CreateIsNull(builder_.CreateAnd(first, 3U)), lookup, fallback);
   builder_.SetInsertPoint(lookup);
   auto *windows = read_windows_;
-  if (operation.push) {
+  if (push) {
     windows = builder_.CreateInBoundsGEP(
         builder_.getInt8Ty(), native_writes_, builder_.getInt64(offsetof(NativeWrites, windows)));
   }
   llvm::PHINode *observable{};
-  auto *const memory =
-      ram_position(windows, bytes, first, *checked, operation.push ? &observable : nullptr);
+  auto *const memory = ram_position(windows, bytes, first, *checked, push ? &observable : nullptr);
   builder_.CreateBr(fallback);
   builder_.SetInsertPoint(checked);
 
   // Keep device notifications and the exact partial effects on the scalar path.
-  if (operation.push) {
+  if (push) {
     auto *const check_observer = make("stack.observer");
     builder_.CreateCondBr(builder_.CreateIsNull(observable), access, check_observer);
     builder_.SetInsertPoint(check_observer);
@@ -2037,24 +2066,7 @@ void Lowering::stack_registers(const StackRegisters &operation) {
     builder_.SetInsertPoint(access);
   }
 
-  for (std::size_t i = 0; i < count; ++i) {
-    const auto reg = regs[count - 1U - i];
-    auto *const word =
-        builder_.CreateInBoundsGEP(builder_.getInt8Ty(), memory, builder_.getInt64(i * 4U));
-    if (operation.push) {
-      builder_.CreateAlignedStore(read(reg), word, llvm::Align(1));
-    } else {
-      builder_.CreateStore(builder_.CreateAlignedLoad(builder_.getInt32Ty(), word, llvm::Align(1)),
-                           location(reg));
-    }
-  }
-  builder_.CreateStore(operation.push ? first : builder_.CreateAdd(sp, builder_.getInt32(bytes)),
-                       location(Register::sp));
-  builder_.CreateBr(done);
-  builder_.SetInsertPoint(fallback);
-  stack_registers_scalar(operation);
-  builder_.CreateBr(done);
-  builder_.SetInsertPoint(done);
+  return memory;
 }
 
 void Lowering::stack_registers_scalar(const StackRegisters &operation) {
@@ -2088,6 +2100,41 @@ void Lowering::stack_registers_scalar(const StackRegisters &operation) {
 }
 
 void Lowering::stack_frame(const StackFrame &operation) {
+  if constexpr (std::endian::native != std::endian::little) {
+    stack_frame_scalar(operation);
+    return;
+  }
+
+  auto &context = builder_.getContext();
+  auto *const fallback = llvm::BasicBlock::Create(context, "frame.scalar", function_, exit_);
+  auto *const done = llvm::BasicBlock::Create(context, "frame.done", function_, exit_);
+  auto *const word = builder_.getInt32Ty();
+  auto *const frame = operation.link ? builder_.CreateSub(read(Register::sp), builder_.getInt32(8))
+                                     : read(Register::fp);
+  auto *const saved_frame = mapped_stack(frame, 8, operation.link, fallback);
+  auto *const saved_return =
+      builder_.CreateInBoundsGEP(builder_.getInt8Ty(), saved_frame, builder_.getInt64(4));
+  if (operation.link) {
+    builder_.CreateAlignedStore(read(Register::rets), saved_return, llvm::Align(1));
+    builder_.CreateAlignedStore(read(Register::fp), saved_frame, llvm::Align(1));
+    builder_.CreateStore(frame, location(Register::fp));
+    builder_.CreateStore(builder_.CreateSub(frame, builder_.getInt32(operation.size)),
+                         location(Register::sp));
+  } else {
+    builder_.CreateStore(builder_.CreateAlignedLoad(word, saved_frame, llvm::Align(1)),
+                         location(Register::fp));
+    builder_.CreateStore(builder_.CreateAlignedLoad(word, saved_return, llvm::Align(1)),
+                         location(Register::rets));
+    builder_.CreateStore(builder_.CreateAdd(frame, builder_.getInt32(8)), location(Register::sp));
+  }
+  builder_.CreateBr(done);
+  builder_.SetInsertPoint(fallback);
+  stack_frame_scalar(operation);
+  builder_.CreateBr(done);
+  builder_.SetInsertPoint(done);
+}
+
+void Lowering::stack_frame_scalar(const StackFrame &operation) {
   if (operation.link) {
     auto *const stack = read(Register::sp);
     auto *const saved_return = builder_.CreateSub(stack, builder_.getInt32(4));

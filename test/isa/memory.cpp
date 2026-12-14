@@ -6,6 +6,7 @@
 #include "memory_bus.hpp"
 #include "runtime.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -195,24 +196,74 @@ bool pointer_modified_transfers() {
 bool stack_frames() {
   auto block = blackfin::PreparedBlock::prepare(entry, std::as_bytes(std::span(frames)));
   if (!block) { return false; }
-  State state{.registers = {.pc = entry}};
-  Memory memory;
+  State initial{.registers = {.pc = entry}};
   constexpr auto stack = 0x8280U;
   constexpr auto saved_frame = 0x8290U;
   constexpr auto saved_return = 0x2000U;
-  reg(state, Register::sp) = stack;
-  reg(state, Register::fp) = saved_frame;
-  reg(state, Register::rets) = saved_return;
-  reg(state, Register::r6) = 0x1020;
-  reg(state, Register::r7) = 0x3040;
-  reg(state, Register::p4) = 0x8090;
-  reg(state, Register::p5) = 0x8094;
-  return block->run(state, memory.bus()) == Stop::completed &&
-         state.registers.pc == entry + frames.size() && memory.reads == 6 &&
-         reg(state, Register::sp) == stack && reg(state, Register::fp) == saved_frame &&
-         reg(state, Register::rets) == saved_return && reg(state, Register::r6) == 0x1020 &&
-         reg(state, Register::r7) == 0x3040 && reg(state, Register::p4) == 0x8090 &&
-         reg(state, Register::p5) == 0x8094;
+  constexpr auto saved_r6 = 0x1020U;
+  constexpr auto saved_r7 = 0x3040U;
+  constexpr auto saved_p4 = 0x8090U;
+  constexpr auto saved_p5 = 0x8094U;
+  reg(initial, Register::sp) = stack;
+  reg(initial, Register::fp) = saved_frame;
+  reg(initial, Register::rets) = saved_return;
+  reg(initial, Register::r6) = saved_r6;
+  reg(initial, Register::r7) = saved_r7;
+  reg(initial, Register::p4) = saved_p4;
+  reg(initial, Register::p5) = saved_p5;
+  auto expected = initial.registers;
+  expected.pc += static_cast<std::uint32_t>(frames.size());
+
+  auto state = initial;
+  Memory memory;
+  if (block->run(state, memory.bus()) != Stop::completed || state.registers != expected ||
+      memory.reads != 6) {
+    return false;
+  }
+
+  std::array<std::byte, 0x400> storage{};
+  blackfin::MemoryBus mapped(blackfin::Memory::window({.first = base, .bytes = storage}), nullptr);
+  state = initial;
+  return block->run(state, mapped.bindings()) == Stop::completed && state.registers == expected &&
+         std::ranges::equal(std::as_bytes(std::span(memory.bytes)), storage);
+}
+
+bool stack_frame_partial_faults() {
+  const auto code_bytes = std::as_bytes(std::span(frames));
+  constexpr auto word_bytes = std::uint32_t{sizeof(std::uint32_t)};
+  constexpr auto original_frame = 0x8290U;
+  constexpr auto original_return = 0x12345678U;
+  constexpr auto original_stack = base + (2 * word_bytes);
+  constexpr auto mapped_address = base + word_bytes;
+  constexpr auto unlink_offset = 12U;
+  const auto link = blackfin::PreparedBlock::prepare(entry, code_bytes.first<word_bytes>());
+  const auto unlink =
+      blackfin::PreparedBlock::prepare(entry, code_bytes.subspan<unlink_offset, word_bytes>());
+  if (!link || !unlink) { return false; }
+
+  std::array<std::byte, word_bytes> storage{};
+  blackfin::MemoryBus mapped(blackfin::Memory::window({.first = mapped_address, .bytes = storage}),
+                             nullptr);
+  const auto bus = mapped.bindings();
+  State state{.registers = {.pc = entry}};
+  reg(state, Register::sp) = original_stack;
+  reg(state, Register::fp) = original_frame;
+  reg(state, Register::rets) = original_return;
+  const auto before = state.registers;
+  std::uint32_t stored{};
+  if (link->run(state, bus) != Stop::bus_fault || state.registers != before ||
+      state.progress.cycles != 0 ||
+      !bus.read(bus.context, MemoryWidth::word, mapped_address, stored) ||
+      stored != original_return) {
+    return false;
+  }
+
+  state = {.registers = before};
+  reg(state, Register::fp) = mapped_address;
+  auto after = before;
+  after.values[static_cast<std::size_t>(Register::fp)] = original_return;
+  return unlink->run(state, bus) == Stop::bus_fault && state.registers == after &&
+         state.progress.cycles == 0;
 }
 
 bool mapped_transfer_widths() {
@@ -341,8 +392,8 @@ bool mapped_bounds() {
 
 int main() try {
   if (!scalar_transfers() || !load_faults() || !pointer_modified_transfers() || !stack_frames() ||
-      !mapped_transfer_widths() || !mapped_write_notification() || !mapped_window_rebind() ||
-      !mapped_bounds()) {
+      !stack_frame_partial_faults() || !mapped_transfer_widths() || !mapped_write_notification() ||
+      !mapped_window_rebind() || !mapped_bounds()) {
     std::cerr << "Incorrect memory transfer, scalar branch or stack-frame behavior\n";
     return EXIT_FAILURE;
   }
