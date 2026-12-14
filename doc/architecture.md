@@ -163,12 +163,11 @@ instruction retirement.
 Lowering starts a new run at hardware loop tops and at destinations of
 backward conditional branches in the decoded span. A returning iteration
 can enter that run directly. Runs end at decoded hardware loop bottoms.
-For a straight-line hardware loop of up to 64 eligible instructions, the
-native entry can admit several complete turns with one check of the live
-loop registers, interrupt state, instruction budget and cycle deadlines.
-Direct RAM accesses still check their addresses. An observed or unmapped
-access retires the completed turns and preceding instructions before
-retrying at the exact guest PC.
+For a straight-line hardware loop, the native entry can admit several
+complete turns with one check of the live loop registers, interrupt state,
+instruction budget and cycle deadlines. Direct RAM accesses still check
+their addresses. An observed or unmapped access retires the completed
+turns and preceding instructions before retrying at the exact guest PC.
 When the allowance runs out, the ordinary guarded run can execute the
 remaining instructions up to the next deadline.
 

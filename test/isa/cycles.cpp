@@ -2,7 +2,6 @@
 #include "blackfin/core.hpp"
 #include "blackfin/memory.hpp"
 
-#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -27,7 +26,6 @@ constexpr auto guarded_dsp_entry = 0x1b00U;
 constexpr auto loop_grant_entry = 0x1d00U;
 constexpr auto mac_reduction_entry = 0x1e00U;
 constexpr auto signed_halfword_max = 0x7fffU;
-constexpr std::size_t long_loop_padding = 32;
 
 // GNU as 2.42, -mcpu=bf531, from cycles.s. Omit the alignment NOP.
 constexpr auto code = std::to_array<std::uint8_t>(
@@ -616,31 +614,19 @@ bool resumed_loop_bottom(const blackfin::NativeImage &image) {
   return true;
 }
 
-template <std::size_t Padding> bool admitted_loop_progress(bool paged = false) {
+bool admitted_loop_progress() {
   // GNU as 2.42, -mcpu=bf531, section .text.loop_grant in cycles.s.
-  // Insert aligned NOPs before the load and advance the LSETUP bottom by the same amount.
-  constexpr auto setup = std::to_array<std::uint8_t>({0xa2, 0xe0, 0x04, 0x00, 0x08, 0x64});
-  constexpr auto tail = std::to_array<std::uint8_t>({0x09, 0x90, 0x8a, 0x50, 0x00, 0x00});
-  std::array<std::uint8_t, setup.size() + (2U * Padding) + tail.size()> loop{};
-  std::ranges::copy(setup, loop.begin());
-  constexpr auto load_offset = setup.size() + (2U * Padding);
-  std::ranges::copy(tail, loop.begin() + static_cast<std::ptrdiff_t>(load_offset));
-  loop[2] += static_cast<std::uint8_t>(Padding);
+  constexpr auto loop = std::to_array<std::uint8_t>(
+      {0xa2, 0xe0, 0x04, 0x00, 0x08, 0x64, 0x09, 0x90, 0x8a, 0x50, 0x00, 0x00});
   constexpr auto data_address = 0x8000U;
-  constexpr auto load_address = loop_grant_entry + static_cast<std::uint32_t>(load_offset);
+  constexpr auto load_address = loop_grant_entry + 6U;
   constexpr auto mapped_words = 4U;
   constexpr auto word_bytes = sizeof(std::uint32_t);
-  constexpr auto turn = 3U + Padding;
-  constexpr auto complete = 1U + (mapped_words * turn) + 1U;
-  constexpr auto partial = 1U + (2U * turn) + 1U + Padding;
-  constexpr auto fault_at = 1U + (mapped_words * turn) + 1U + Padding;
 
   const std::array spans{
       blackfin::CodeSpan{.address = loop_grant_entry, .bytes = std::as_bytes(std::span(loop))}};
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
-  const auto image =
-      blackfin::Core::compile({.identity = "loop-grant", .variants = variants},
-                              {.stop_before = std::nullopt, .use_ram_page_table = paged});
+  const auto image = blackfin::Core::compile({.identity = "loop-grant", .variants = variants});
   if (!image) { return false; }
 
   std::array<std::byte, mapped_words * word_bytes> data{};
@@ -657,29 +643,29 @@ template <std::size_t Padding> bool admitted_loop_progress(bool paged = false) {
   };
 
   start(mapped_words);
-  if (core.run(complete + 1U).execution != ExecutionState::transfer ||
-      core.progress() != blackfin::Progress{.instructions = complete, .cycles = complete} ||
+  if (core.run(64).execution != ExecutionState::transfer ||
+      core.progress() != blackfin::Progress{.instructions = 14, .cycles = 14} ||
       reg(core.registers(), Register::r2) != mapped_words ||
       reg(core.registers(), Register::lc0) != 0) {
     return false;
   }
 
   start(7);
-  const auto bounded = core.run_until(partial);
+  const auto bounded = core.run_until(8);
   if (bounded.execution != ExecutionState::yielded ||
-      bounded.progress != blackfin::Progress{.instructions = partial, .cycles = partial} ||
+      bounded.progress != blackfin::Progress{.instructions = 8, .cycles = 8} ||
       core.registers().pc != load_address || reg(core.registers(), Register::lc0) != 5 ||
       reg(core.registers(), Register::r0) != 3 || reg(core.registers(), Register::r2) != 2) {
     return false;
   }
 
   // The next grant completes another turn, then the ordinary load reports the fault.
-  const auto fault = core.run(complete + 1U);
+  const auto fault = core.run(64);
   const auto registers = core.registers();
   return fault.execution == ExecutionState::fault &&
          fault.fault ==
              blackfin::Fault{.reason = blackfin::FaultReason::memory, .address = load_address} &&
-         core.progress() == blackfin::Progress{.instructions = fault_at, .cycles = fault_at} &&
+         core.progress() == blackfin::Progress{.instructions = 14, .cycles = 14} &&
          registers.pc == load_address && reg(registers, Register::lc0) == 3 &&
          reg(registers, Register::r0) == 5 && reg(registers, Register::r2) == mapped_words &&
          reg(registers, Register::p1) == data_address + data.size();
@@ -1069,11 +1055,9 @@ int main() {
       !counter_resume(*image) || !conditional_join(*image) || !extended_timing() ||
       !cycle_deadlines(*image, guarded_dsp_entry, signed_halfword_max) ||
       !guarded_dsp_loop(*image) || !guarded_call() || !guarded_direct_branches() ||
-      !store_pair_boundaries() || !guarded_loop_edge() || !admitted_loop_progress<0>() ||
-      !admitted_loop_progress<long_loop_padding>() ||
-      !admitted_loop_progress<long_loop_padding>(true) || !admitted_mac_reduction(false) ||
-      !admitted_mac_reduction(true) || !local_jump_boundaries() || !local_jumps() ||
-      !indirect_transfers() || !forward_targets()) {
+      !store_pair_boundaries() || !guarded_loop_edge() || !admitted_loop_progress() ||
+      !admitted_mac_reduction(false) || !admitted_mac_reduction(true) || !local_jump_boundaries() ||
+      !local_jumps() || !indirect_transfers() || !forward_targets()) {
     std::cerr << "Blackfin cycle-counter test failed\n";
     return EXIT_FAILURE;
   }

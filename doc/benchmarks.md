@@ -2171,11 +2171,12 @@ The candidate still exceeds the 1.451 ms budget in most periods.
 
 ## Longer hardware loop grants
 
-The four-stage K2 biquad uses a 50-instruction hardware loop. Allow
-up to 64 eligible instructions per straight-line turn and apply the
-existing instruction, cycle, interrupt and RAM checks. The cycle test
-also exercises a 35-instruction turn, a deadline that stops before its
-load and a later load fault with both RAM lookup modes.
+The four-stage K2 biquad uses a 50-instruction hardware loop. The test
+build increased the limit from 32 to 64 eligible instructions per
+straight-line turn with the existing instruction, cycle, interrupt and
+RAM checks. A test fixture exercised a 35-instruction turn, a deadline
+that stopped before its load and a later load fault with both RAM lookup
+modes.
 
 Compare Release builds against `9018f4c` on logical CPU 3 with the same
 host and compiler as above. Use two alternating pairs and report the
@@ -2209,4 +2210,5 @@ In two live pairs with the matched cache inventories, the control uses
 1.937–1.942 ms at p99 and misses 1,444–1,608 periods. The revised build
 uses 2.066–2.141 ms at p99 and misses 2,232–2,569 periods. Both builds
 have JACK XRuns and one capture per build receives fewer than the 2,413
-sent MIDI messages. Leave this change in review pending a live follow-up.
+sent MIDI messages. Keep the 32-instruction limit because the longer
+grants cause more missed periods in both live comparisons.

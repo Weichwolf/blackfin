@@ -210,7 +210,7 @@ std::size_t guarded_run_size(std::span<const Instruction> decoded, std::size_t l
 std::span<const Instruction> loop_body(std::uint32_t address,
                                        std::span<const Instruction> decoded,
                                        std::uint32_t bottom) noexcept {
-  constexpr std::size_t max_body = 64;
+  constexpr std::size_t max_body = 32;
   auto pc = address;
   std::size_t count{};
   for (const auto &op : decoded.first(std::min(decoded.size(), max_body))) {
