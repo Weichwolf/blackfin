@@ -267,15 +267,11 @@ bool stack_frame_partial_faults() {
          state.progress.cycles == 0;
 }
 
-bool grouped_stack_frame_fault() {
-  // R0 = 1; LINK 12; R0 = 2;
-  constexpr auto bytes =
-      std::to_array<std::uint8_t>({0x08, 0x60, 0x00, 0xe8, 0x03, 0x00, 0x10, 0x60});
-  const std::array spans{
-      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(bytes))}};
+bool grouped_stack_push_fault(std::span<const std::uint8_t> bytes, Register saved) {
+  const std::array spans{blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(bytes)}};
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
   const auto image =
-      blackfin::Core::compile({.identity = "stack-frame-prefix", .variants = variants},
+      blackfin::Core::compile({.identity = "stack-push-prefix", .variants = variants},
                               {.stop_before = std::nullopt, .use_ram_page_table = true});
   if (!image) { return false; }
 
@@ -294,29 +290,70 @@ bool grouped_stack_frame_fault() {
                           ++write.count;
                         }};
   constexpr auto word_bytes = std::uint32_t{sizeof(std::uint32_t)};
-  constexpr auto link_address = entry + 2U;
+  constexpr auto transfer_address = entry + 2U;
   constexpr auto original_stack = base + (2U * word_bytes);
-  std::array<std::byte, word_bytes> saved_return{};
-  blackfin::Core core(blackfin::Memory::window({.first = base + word_bytes, .bytes = saved_return}),
+  std::array<std::byte, word_bytes> spilled{};
+  blackfin::Core core(blackfin::Memory::window({.first = base + word_bytes, .bytes = spilled}),
                       &io);
   observed.core = &core;
   State state{.registers = {.pc = entry}};
   reg(state, Register::sp) = original_stack;
   reg(state, Register::fp) = base;
-  constexpr auto return_address = 0x12345678U;
-  reg(state, Register::rets) = return_address;
+  constexpr auto value = 0x12345678U;
+  reg(state, saved) = value;
   core.set_registers(state.registers);
   core.install(*image, 0);
   const auto result = core.run(3);
-  state.registers.pc = link_address;
+  state.registers.pc = transfer_address;
   reg(state, Register::r0) = 1;
   constexpr auto expected_bytes = std::to_array<std::byte>(
       {std::byte{0x78}, std::byte{0x56}, std::byte{0x34}, std::byte{0x12}});
-  return result.fault ==
-             blackfin::Fault{.reason = blackfin::FaultReason::memory, .address = link_address} &&
+  return result.fault == blackfin::Fault{.reason = blackfin::FaultReason::memory,
+                                         .address = transfer_address} &&
          result.progress == blackfin::Progress{.instructions = 1, .cycles = 1} &&
-         core.registers() == state.registers && saved_return == expected_bytes &&
-         observed.count == 1 && observed.pc == link_address && observed.cycles == 1;
+         core.registers() == state.registers && spilled == expected_bytes && observed.count == 1 &&
+         observed.pc == transfer_address && observed.cycles == 1;
+}
+
+bool grouped_stack_push_faults() {
+  // R0 = 1; LINK 12; R0 = 2;
+  constexpr auto frame =
+      std::to_array<std::uint8_t>({0x08, 0x60, 0x00, 0xe8, 0x03, 0x00, 0x10, 0x60});
+  // R0 = 1; [--SP] = (R7:6); R0 = 2;
+  constexpr auto registers = std::to_array<std::uint8_t>({0x08, 0x60, 0x70, 0x05, 0x10, 0x60});
+  return grouped_stack_push_fault(frame, Register::rets) &&
+         grouped_stack_push_fault(registers, Register::r6);
+}
+
+bool grouped_stack_pop_register_deadline() {
+  // R0 = 1; ASTAT = [SP++]; R0 = 2;
+  constexpr auto bytes = std::to_array<std::uint8_t>({0x08, 0x60, 0x26, 0x01, 0x10, 0x60});
+  const auto block = blackfin::PreparedBlock::prepare(entry, std::as_bytes(std::span(bytes)));
+  if (!block) { return false; }
+
+  constexpr auto condition = 1U << 5U;
+  constexpr auto snapshot = 0U;
+  constexpr auto deadline = std::uint64_t{1};
+  State state{.registers = {.pc = entry}};
+  reg(state, Register::sp) = base;
+  const blackfin::Io io{
+      .owner = &state,
+      .read =
+          [](void *owner, std::uint32_t address, MemoryWidth width, std::uint32_t &value) noexcept {
+            const auto &current = *static_cast<State *>(owner);
+            if (address != base || width != MemoryWidth::word ||
+                current.progress.cycles != deadline || current.registers.pc != entry + 2U) {
+              return false;
+            }
+            value = condition;
+            return true;
+          },
+      .register_reads = {
+          {{}, {}, {.address = base, .value = &snapshot, .valid_until = &deadline}}}};
+  blackfin::MemoryBus memory(blackfin::Memory::external(), &io);
+  return block->run(state, memory.bindings()) == Stop::completed &&
+         reg(state, Register::astat) == condition && reg(state, Register::r0) == 2 &&
+         reg(state, Register::sp) == base + sizeof(std::uint32_t);
 }
 
 bool mapped_transfer_widths() {
@@ -445,7 +482,8 @@ bool mapped_bounds() {
 
 int main() try {
   if (!scalar_transfers() || !load_faults() || !pointer_modified_transfers() || !stack_frames() ||
-      !stack_frame_partial_faults() || !grouped_stack_frame_fault() || !mapped_transfer_widths() ||
+      !stack_frame_partial_faults() || !grouped_stack_push_faults() ||
+      !grouped_stack_pop_register_deadline() || !mapped_transfer_widths() ||
       !mapped_write_notification() || !mapped_window_rebind() || !mapped_bounds()) {
     std::cerr << "Incorrect memory transfer, scalar branch or stack-frame behavior\n";
     return EXIT_FAILURE;

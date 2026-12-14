@@ -125,6 +125,12 @@ bool groupable_move_register(Register reg) noexcept {
          (reg >= Register::a0x && reg <= Register::a1w);
 }
 
+bool is_stack_transfer(const Instruction &decoded) noexcept {
+  return std::holds_alternative<StackRegister>(decoded.operation) ||
+         std::holds_alternative<StackRegisters>(decoded.operation) ||
+         std::holds_alternative<StackFrame>(decoded.operation);
+}
+
 bool can_group(const Instruction &decoded) noexcept {
   if (decoded.memory_slots) {
     // A retry replays the whole packet. A store must be its last memory access.
@@ -150,7 +156,10 @@ bool can_group(const Instruction &decoded) noexcept {
     return std::endian::native == std::endian::little && plain_register(store->source) &&
            (plain_register(address) || (address >= Register::i0 && address <= Register::i3));
   }
-  if (std::holds_alternative<StackFrame>(op)) { return std::endian::native == std::endian::little; }
+  if (const auto *stack = std::get_if<StackRegister>(&op)) {
+    return std::endian::native == std::endian::little && groupable_move_register(stack->reg);
+  }
+  if (is_stack_transfer(decoded)) { return std::endian::native == std::endian::little; }
   if (const auto *move = std::get_if<RegisterMove>(&op)) {
     return groupable_move_register(move->source) && groupable_move_register(move->destination);
   }
@@ -291,7 +300,9 @@ private:
   bool move(const RegisterMove &operation);
   void write_register_move(Register destination, llvm::Value *value);
   bool control_effects(Control operation);
-  bool stack_effects(const Instruction &decoded);
+  bool stack_effects(const Instruction &decoded,
+                     llvm::BasicBlock *retry = nullptr,
+                     std::uint32_t prefix_cycles = 0);
   bool dsp_effects(const Instruction &decoded);
   void compare(const Compare &operation);
   void add(const DataAdd &operation);
@@ -381,8 +392,10 @@ private:
   llvm::Value *modified_index(Register reg, llvm::Value *position, llvm::Value *delta);
   void update_pointer(
       Register reg, llvm::Value *base, PointerUpdate action, MemoryWidth width, Register modifier);
-  void stack_register(const StackRegister &operation);
-  void stack_registers(const StackRegisters &operation);
+  void stack_register(const StackRegister &operation,
+                      llvm::BasicBlock *retry = nullptr,
+                      std::uint32_t prefix_cycles = 0);
+  void stack_registers(const StackRegisters &operation, llvm::BasicBlock *retry = nullptr);
   void stack_registers_scalar(const StackRegisters &operation);
   void stack_frame(const StackFrame &operation, llvm::BasicBlock *retry = nullptr);
   void stack_frame_scalar(const StackFrame &operation);
@@ -1945,25 +1958,27 @@ void Lowering::load(const Load &operation, llvm::BasicBlock *retry, std::uint32_
   update_pointer(operation.address, base, operation.update, operation.width, operation.modifier);
 }
 
-void Lowering::stack_register(const StackRegister &operation) {
+void Lowering::stack_register(const StackRegister &operation,
+                              llvm::BasicBlock *retry,
+                              std::uint32_t prefix_cycles) {
   const auto reg = operation.reg;
   if (requires_supervisor(reg)) { runtime_call(RuntimeOperation::require_supervisor); }
   auto *const sp = read(Register::sp);
   auto *const word = builder_.getInt32(4);
   if (operation.push) {
     auto *const destination = builder_.CreateSub(sp, word);
-    store_at(destination, read(reg), StorePart::word);
+    store_at(destination, read(reg), StorePart::word, retry);
     latch_cycle_high(reg);
     write(Register::sp, destination);
     if (reg == Register::reti) { runtime_call(RuntimeOperation::unmask_after_push); }
   } else {
-    write_register_move(reg, load_at(sp, MemoryWidth::word));
+    write_register_move(reg, load_at(sp, MemoryWidth::word, false, retry, prefix_cycles));
     write(Register::sp, builder_.CreateAdd(sp, word));
     if (reg == Register::reti) { runtime_call(RuntimeOperation::mask_after_pop); }
   }
 }
 
-void Lowering::stack_registers(const StackRegisters &operation) {
+void Lowering::stack_registers(const StackRegisters &operation, llvm::BasicBlock *retry) {
   if constexpr (std::endian::native != std::endian::little) {
     stack_registers_scalar(operation);
     return;
@@ -1978,14 +1993,16 @@ void Lowering::stack_registers(const StackRegisters &operation) {
   for (unsigned r = data_end + operation.first_pointer; r < pointer_end; ++r) {
     regs[count++] = static_cast<Register>(r);
   }
-  if (count < 2) {
+  if (count == 0) { return; }
+  if (count == 1 && retry == nullptr) {
     stack_registers_scalar(operation);
     return;
   }
 
   auto &context = builder_.getContext();
-  auto *const done = llvm::BasicBlock::Create(context, "stack.done", function_, exit_);
-  auto *const fallback = llvm::BasicBlock::Create(context, "stack.scalar", function_, exit_);
+  auto *const fallback = retry == nullptr
+                             ? llvm::BasicBlock::Create(context, "stack.scalar", function_, exit_)
+                             : retry;
   const auto bytes = static_cast<std::uint32_t>(count * 4U);
   auto *const sp = read(Register::sp);
   auto *const first = operation.push ? builder_.CreateSub(sp, builder_.getInt32(bytes)) : sp;
@@ -2004,6 +2021,8 @@ void Lowering::stack_registers(const StackRegisters &operation) {
   }
   builder_.CreateStore(operation.push ? first : builder_.CreateAdd(sp, builder_.getInt32(bytes)),
                        location(Register::sp));
+  if (retry != nullptr) { return; }
+  auto *const done = llvm::BasicBlock::Create(context, "stack.done", function_, exit_);
   builder_.CreateBr(done);
   builder_.SetInsertPoint(fallback);
   stack_registers_scalar(operation);
@@ -2296,14 +2315,16 @@ bool Lowering::control_effects(Control operation) {
   }
 }
 
-bool Lowering::stack_effects(const Instruction &decoded) {
+bool Lowering::stack_effects(const Instruction &decoded,
+                             llvm::BasicBlock *retry,
+                             std::uint32_t prefix_cycles) {
   const auto &operation = decoded.operation;
   if (const auto *stack = std::get_if<StackRegister>(&operation)) {
-    stack_register(*stack);
+    stack_register(*stack, retry, prefix_cycles);
   } else if (const auto *registers = std::get_if<StackRegisters>(&operation)) {
-    stack_registers(*registers);
+    stack_registers(*registers, retry);
   } else if (const auto *frame = std::get_if<StackFrame>(&operation)) {
-    stack_frame(*frame);
+    stack_frame(*frame, retry);
   } else {
     return false;
   }
@@ -2633,7 +2654,7 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
   // Each grouped load checks its own RAM bounds and register view. On a
   // miss the scalar path retries that access, even with no RAM installed.
   if (std::ranges::any_of(decoded, [](const Instruction &op) {
-        return op.memory_slots.has_value() || std::holds_alternative<StackFrame>(op.operation);
+        return op.memory_slots.has_value() || is_stack_transfer(op);
       })) {
     // A scalar stack or bundle transfer can poll unmasked interrupts.
     safe = builder_.CreateAnd(safe, builder_.CreateIsNull(unmasked_interrupts()));
@@ -2662,8 +2683,7 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
     const auto &op = prefix[index];
     const auto *const read = std::get_if<Load>(&op.operation);
     const auto *const write = std::get_if<Store>(&op.operation);
-    const auto *const frame = std::get_if<StackFrame>(&op.operation);
-    if (read != nullptr || write != nullptr || frame != nullptr || op.memory_slots) {
+    if (read != nullptr || write != nullptr || op.memory_slots || is_stack_transfer(op)) {
       auto *const fast = builder_.GetInsertBlock();
       auto *const retry = llvm::BasicBlock::Create(context, "ram.retry", function_, exit_);
       builder_.SetInsertPoint(retry);
@@ -2676,10 +2696,10 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
         parallel(current, op, *op.memory_slots, retry, retired_cycles);
       } else if (read != nullptr) {
         load(*read, retry, retired_cycles);
-      } else if (frame != nullptr) {
-        stack_frame(*frame, retry);
-      } else {
+      } else if (write != nullptr) {
         store(*write, retry);
+      } else {
+        stack_effects(op, retry, retired_cycles);
       }
     } else {
       effects(current, op);
