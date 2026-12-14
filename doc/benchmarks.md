@@ -2212,3 +2212,46 @@ uses 2.066–2.141 ms at p99 and misses 2,232–2,569 periods. Both builds
 have JACK XRuns and one capture per build receives fewer than the 2,413
 sent MIDI messages. Keep the 32-instruction limit because the longer
 grants cause more missed periods in both live comparisons.
+
+## Linked native span lookup
+
+Replay the same dense 2,413-message SR-18 firmware 1.02 capture twice per
+build in alternating order on logical CPU 3. Prepare the same 12 linked
+regions and reuse the same warmed artifact inventory for this prototype
+comparison. All 494,208 stereo frames match after aligning the 20- and
+28-frame presentation leads, and all 7,722 guest state samples match
+exactly. No blocks compile during the measured interval.
+
+| Measurement | Sorted lookup | Indexed lookup |
+| --- | ---: | ---: |
+| Total render time | 9.328–9.363 s | 9.009–9.196 s |
+| Render p99 | 2.096–2.331 ms | 1.925–1.942 ms |
+| Host instructions per run | 211.744 billion | 209.736 billion |
+
+Repeat at 44.1 kHz and 64 frames with the JACK MIDI source and stereo
+capture. Match the artifact inventory, renderer priority and CPU placement
+across all four runs. The host period budget is 1.451 ms.
+
+| Live measurement | Sorted lookup | Indexed lookup |
+| --- | ---: | ---: |
+| Renders over budget | 916–923 | 527–752 |
+| Missing audio periods | 956–1,064 | 454–1,039 |
+| Render p99 | 2.031–2.101 ms | 1.943–2.191 ms |
+| JACK XRuns | 37–79 | 26–33 |
+
+Both indexed runs finish fewer renders over budget. The live p99 ranges
+overlap, and every run has XRuns. One indexed capture receives all 2,413
+MIDI events without loss, while the other receives 2,409. A second
+prototype that also encoded entry validity in the span table preserved
+all PCM and guest state but retired 2.0% more host instructions than the
+span-only index with essentially the same total render time.
+
+Rebuild with the source-generated compiler identity and a fresh AOT
+inventory. The first and second dense offline runs both match the
+reference PCM and all 7,722 state samples, with no native compilation
+during measurement. The second run uses 9.188 s of render time and a
+2.151 ms render p99. At real-time priority 1, the rebuilt JACK renderer
+receives all 61 events in the two-kit replay and records 38 XRuns, 472
+missing periods and a 1.947 ms render p99. The dense live replay receives
+2,410 of 2,413 events and records 49 XRuns, 905 missing periods and a
+2.096 ms render p99. Neither live replay compiles while JACK is active.

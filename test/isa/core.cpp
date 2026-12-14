@@ -67,34 +67,60 @@ std::uint32_t &reg(blackfin::Registers &registers, Register name) noexcept {
   return registers.values[static_cast<std::size_t>(name)];
 }
 
-bool check_sparse_variant() {
-  // Exercise both sides of the inline span boundary and gaps in the sorted tail.
+enum class SpanLayout : std::uint8_t { independent, linked, widely_separated };
+
+bool check_sparse_variant(SpanLayout layout) {
+  // The linked layouts exercise two dense address bands and the sparse fallback.
   constexpr auto adjacent = entry + 2U;
   constexpr auto middle = entry + 0x100U;
+  constexpr auto isolated = 0x80000000U;
   constexpr auto high = 0xfffffffcU;
   const auto code = std::as_bytes(std::span(infinite));
-  const std::array spans{blackfin::CodeSpan{.address = high, .bytes = code},
-                         blackfin::CodeSpan{.address = middle, .bytes = code},
+  const auto wide_instruction = std::as_bytes(std::span(external_event).first<4>());
+  const std::array spans{blackfin::CodeSpan{.address = isolated, .bytes = code},
+                         blackfin::CodeSpan{.address = high, .bytes = code},
+                         blackfin::CodeSpan{.address = middle, .bytes = wide_instruction},
                          blackfin::CodeSpan{.address = adjacent, .bytes = code},
                          blackfin::CodeSpan{.address = entry, .bytes = code}};
-  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto active = std::span(spans).subspan(layout == SpanLayout::widely_separated ? 0 : 1);
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = active}};
   const blackfin::CodeImage input{.identity = "sparse", .variants = variants};
-  const auto original =
-      blackfin::Core::compile(input, {.stop_before = std::nullopt, .retain_artifact = true});
+  const blackfin::CompileOptions options{.stop_before = std::nullopt,
+                                         .retain_artifact = true,
+                                         .link_spans = layout != SpanLayout::independent};
+  const auto original = blackfin::Core::compile(input, options);
   if (!original) { return false; }
-  const auto loaded = blackfin::Core::load(input, {}, original->artifact());
+  const auto loaded = blackfin::Core::load(input, options, original->artifact());
   if (!loaded) { return false; }
+
+  blackfin::Core core;
   for (const auto *image : {&*original, &*loaded}) {
-    for (const auto address : {entry, adjacent, middle, high}) {
-      const blackfin::CodeLocation location{.variant = 0, .address = address};
-      if (!image->accepts_entry(location) || image->prepared_span_size(location) != code.size()) {
+    core.install(*image, 0);
+    for (const auto &span : active) {
+      const blackfin::CodeLocation location{.variant = 0, .address = span.address};
+      core.reset(span.address);
+      if (!image->accepts_entry(location) ||
+          image->prepared_span_size(location) != span.bytes.size() ||
+          core.run(1).progress.instructions != 1) {
         return false;
       }
     }
     for (const auto address :
-         {0U, entry - 2, adjacent + 2, middle - 2, middle + 2, high - 2, high + 2}) {
+         {0U, entry - 2, adjacent + 2, middle - 2, middle + 4, high - 2, high + 2}) {
       const blackfin::CodeLocation location{.variant = 0, .address = address};
-      if (image->accepts_entry(location) || image->prepared_span_size(location) != 0) {
+      core.reset(address);
+      if (image->accepts_entry(location) || image->prepared_span_size(location) != 0 ||
+          core.run(1).execution != ExecutionState::transfer) {
+        return false;
+      }
+    }
+    for (const auto address : {middle + 1, middle + 2, high + 1}) {
+      const blackfin::CodeLocation location{.variant = 0, .address = address};
+      core.reset(address);
+      const blackfin::Fault expected{.reason = blackfin::FaultReason::unprepared_entry,
+                                     .address = address};
+      if (image->accepts_entry(location) || image->prepared_span_size(location) != 0 ||
+          core.run(1).fault != expected) {
         return false;
       }
     }
@@ -1413,8 +1439,9 @@ bool check_interrupt_latched_by_read() {
 
 int main() try {
   if (!run_images_after_compile_threads_exit() || !run_image() || !check_variant_selection() ||
-      !check_sparse_variant() || !reject_invalid_memory() || !check_memory_fault_and_rebind() ||
-      !check_fixed_reads_and_mapped_relocation(false) ||
+      !check_sparse_variant(SpanLayout::independent) || !check_sparse_variant(SpanLayout::linked) ||
+      !check_sparse_variant(SpanLayout::widely_separated) || !reject_invalid_memory() ||
+      !check_memory_fault_and_rebind() || !check_fixed_reads_and_mapped_relocation(false) ||
       !check_fixed_reads_and_mapped_relocation(true) || !check_short_guards() ||
       !check_trailing_return() || !check_register_deadline_without_ram() ||
       !check_guarded_read_prefix() || !check_intermediate_state_at_read() ||

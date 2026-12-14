@@ -10,6 +10,7 @@
 #include "runtime.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -143,6 +144,60 @@ struct NativeSpan {
   }
 };
 
+// Linked spans often cluster in two guest memory areas. Index each halfword
+// within those areas and keep the sorted lookup for sparse layouts.
+struct NativeSpanIndex {
+  struct Band {
+    std::uint32_t first{};
+    std::uint32_t bytes{};
+    std::vector<std::uint8_t> spans;
+  };
+
+  std::array<Band, 2> bands;
+
+  [[nodiscard]] static std::unique_ptr<NativeSpanIndex> create(std::span<const NativeSpan> rest) {
+    constexpr auto maximum_extent = 0x10000U;
+    if (rest.size() < 2 || rest.size() > std::numeric_limits<std::uint8_t>::max()) { return {}; }
+    auto split = rest.size();
+    if (rest.back().end - rest.front().first > maximum_extent) {
+      std::uint32_t largest_gap{};
+      for (std::size_t i = 1; i < rest.size(); ++i) {
+        const auto gap = rest[i].first - rest[i - 1].end;
+        if (gap > largest_gap) {
+          split = i;
+          largest_gap = gap;
+        }
+      }
+    }
+    const std::array groups{rest.first(split), rest.subspan(split)};
+    auto index = std::make_unique<NativeSpanIndex>();
+    std::size_t ordinal{};
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+      const auto group = groups[i];
+      if (group.empty()) { continue; }
+      auto &band = index->bands[i];
+      band.first = group.front().first;
+      band.bytes = group.back().end - band.first;
+      if (band.bytes > maximum_extent) { return {}; }
+      band.spans.resize(band.bytes / 2U);
+      for (const auto &span : group) {
+        const auto start = (span.first - band.first) / 2U;
+        const auto length = (span.end - span.first) / 2U;
+        std::ranges::fill(std::span(band.spans).subspan(start, length),
+                          static_cast<std::uint8_t>(++ordinal));
+      }
+    }
+    return index;
+  }
+
+  [[nodiscard]] std::uint8_t span_at(std::uint32_t address) const noexcept {
+    const auto first_offset = address - bands[0].first;
+    if (first_offset < bands[0].bytes) { return bands[0].spans[first_offset / 2U]; }
+    const auto second_offset = address - bands[1].first;
+    return second_offset < bands[1].bytes ? bands[1].spans[second_offset / 2U] : 0;
+  }
+};
+
 struct NativeVariant {
   std::uint32_t id;
   CodeSelection selection;
@@ -150,10 +205,15 @@ struct NativeVariant {
   NativeSpan primary;
   std::uint32_t end;
   std::vector<NativeSpan> rest;
+  std::unique_ptr<NativeSpanIndex> index;
 
   [[nodiscard]] const NativeSpan *find(std::uint32_t address) const noexcept {
     if (address < primary.first || address >= end) { return nullptr; }
     if (address < primary.end) { return &primary; }
+    if (index != nullptr) {
+      const auto ordinal = index->span_at(address);
+      return ordinal == 0 ? nullptr : &rest[ordinal - 1U];
+    }
     const auto position = std::ranges::partition_point(
         rest, [address](const NativeSpan &span) { return span.first <= address; });
     if (position == rest.begin()) { return nullptr; }
@@ -233,6 +293,7 @@ std::expected<NativeVariant, PreparationError> prepare_linked_variant(
   for (std::size_t index = 1; index < spans.size(); ++index) {
     variant.rest.push_back(make_span(index));
   }
+  variant.index = NativeSpanIndex::create(variant.rest);
   return variant;
 }
 
