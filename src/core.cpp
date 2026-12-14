@@ -197,9 +197,51 @@ prepare_variant(const CodeVariant &specification, const CompileOptions &options,
   return std::move(*variant);
 }
 
-template <typename Prepare>
+template <typename PrepareRegion>
+std::expected<NativeVariant, PreparationError> prepare_linked_variant(
+    const CodeVariant &specification, const CompileOptions &options, PrepareRegion &prepare) {
+  auto spans = std::vector(specification.spans.begin(), specification.spans.end());
+  std::ranges::sort(spans, {}, &CodeSpan::address);
+  std::uint32_t end{};
+  for (auto &span : spans) {
+    if (options.selection != CodeSelection::complete_spans) {
+      const auto selected = select_block(span, options);
+      if (!selected) { return std::unexpected(selected.error()); }
+      span = *selected;
+    }
+    if (span.address < end) {
+      return std::unexpected(
+          PreparationError{.address = span.address, .detail = "Blackfin code spans overlap"});
+    }
+    if (span.bytes.size() > std::numeric_limits<std::uint32_t>::max() - span.address) {
+      return std::unexpected(PreparationError{
+          .address = span.address, .detail = "Blackfin code span exceeds address space"});
+    }
+    end = span.address + static_cast<std::uint32_t>(span.bytes.size());
+  }
+  auto blocks = prepare(spans);
+  if (!blocks) { return std::unexpected(std::move(blocks.error())); }
+
+  const auto make_span = [&](std::size_t index) {
+    const auto span = spans[index];
+    return NativeSpan{.first = span.address,
+                      .end = span.address + static_cast<std::uint32_t>(span.bytes.size()),
+                      .block = std::move((*blocks)[index])};
+  };
+  NativeVariant variant(specification.id, options.selection, make_span(0), end);
+  variant.rest.reserve(spans.size() - 1);
+  for (std::size_t index = 1; index < spans.size(); ++index) {
+    variant.rest.push_back(make_span(index));
+  }
+  return variant;
+}
+
+template <typename Prepare, typename PrepareRegion>
 std::expected<std::vector<NativeVariant>, PreparationError>
-prepare_variants(const CodeImage &image, const CompileOptions &options, Prepare prepare) {
+prepare_variants(const CodeImage &image,
+                 const CompileOptions &options,
+                 Prepare prepare,
+                 PrepareRegion prepare_region) {
   if (image.variants.empty()) {
     return std::unexpected(
         PreparationError{.address = 0, .detail = "Blackfin code image requires a variant"});
@@ -211,7 +253,9 @@ prepare_variants(const CodeImage &image, const CompileOptions &options, Prepare 
       return std::unexpected(
           PreparationError{.address = 0, .detail = "Duplicate Blackfin code variant"});
     }
-    auto variant = prepare_variant(specification, options, prepare);
+    auto variant = options.link_spans && specification.spans.size() > 1
+                       ? prepare_linked_variant(specification, options, prepare_region)
+                       : prepare_variant(specification, options, prepare);
     if (!variant) { return std::unexpected(std::move(variant.error())); }
     variants.push_back(std::move(*variant));
   }
@@ -318,13 +362,25 @@ std::expected<NativeImage, PreparationError> Core::compile(const CodeImage &imag
     }
     artifact = begin_artifact(image, options, *target);
   }
-  auto variants = prepare_variants(image, options, [&](std::uint32_t address, auto bytes) {
-    if (!options.retain_artifact) { return PreparedBlock::prepare(address, bytes); }
-    std::vector<std::byte> object;
-    auto block = PreparedBlock::prepare(address, bytes, &object);
-    if (block) { append_artifact_object(artifact, object); }
-    return block;
-  });
+  auto variants = prepare_variants(
+      image,
+      options,
+      [&](std::uint32_t address, auto bytes) {
+        std::vector<std::byte> object;
+        auto block = PreparedBlock::prepare(address,
+                                            bytes,
+                                            options.use_ram_page_table,
+                                            options.retain_artifact ? &object : nullptr);
+        if (block && options.retain_artifact) { append_artifact_object(artifact, object); }
+        return block;
+      },
+      [&](std::span<const CodeSpan> spans) {
+        std::vector<std::byte> object;
+        auto blocks = PreparedBlock::prepare_region(
+            spans, options.use_ram_page_table, options.retain_artifact ? &object : nullptr);
+        if (blocks && options.retain_artifact) { append_artifact_object(artifact, object); }
+        return blocks;
+      });
   if (!variants) { return std::unexpected(std::move(variants.error())); }
   if (options.retain_artifact) { finish_artifact(artifact); }
 
@@ -354,6 +410,15 @@ std::expected<NativeImage, PreparationError> Core::load(const CodeImage &image,
               PreparationError{.address = address, .detail = "Missing Blackfin native object"});
         }
         return PreparedBlock::load({.address = address, .bytes = bytes}, *object);
+      },
+      [&](std::span<const CodeSpan> spans)
+          -> std::expected<std::vector<PreparedBlock>, PreparationError> {
+        const auto object = take_artifact_object(*payload);
+        if (!object) {
+          return std::unexpected(PreparationError{.address = spans.front().address,
+                                                  .detail = "Missing Blackfin native region"});
+        }
+        return PreparedBlock::load_region(spans, *object);
       });
   if (!variants) { return std::unexpected(std::move(variants.error())); }
   if (!payload->empty()) {
@@ -483,12 +548,15 @@ RunResult Core::run_with_limit(std::uint64_t instruction_budget,
          state.progress.cycles - initial_cycles < cycle_budget) {
     const auto address = state.registers.pc;
     const auto *span = core.installed == nullptr ? nullptr : core.installed->find(address);
-    if (span == nullptr || !span->accepts_entry(address)) {
+    const bool preinstalled = span != nullptr && span->accepts_entry(address);
+    if (!preinstalled) {
       if (!core.resolve_entry(address, lookup, span)) { break; }
       if (span == nullptr) { continue; } // An interrupt redirected the PC.
     }
     const auto cycles_left = cycle_budget - (state.progress.cycles - initial_cycles);
-    const auto stop = span->block.run_entered(execution, remaining, core.yield, cycles_left);
+    // Resolving an uncovered entry already checks events at this boundary.
+    const auto stop =
+        span->block.run_entered(execution, remaining, core.yield, cycles_left, preinstalled);
     if (stop == Stop::completed) { continue; }
     if (stop == Stop::idle) {
       state.execution = ExecutionState::waiting;

@@ -123,4 +123,5 @@ entire stack watched. The CSV reports host instructions and
 cycles per lap. Verify the stack pointer, register values, stack
 words and notification counts after both runs. CTest uses 1,000
 laps, checks notification order and checks partial writes when
-a push crosses a mapped window boundary.
+a push crosses a mapped window boundary. Pass `--paged` to measure
+the same workload with the RAM page table enabled.

@@ -61,9 +61,16 @@ public:
   [[nodiscard]] static std::expected<PreparedBlock, PreparationError>
   prepare(std::uint32_t address,
           std::span<const std::byte> bytes,
+          bool use_ram_page_table = false,
           std::vector<std::byte> *object_bytes = nullptr);
   [[nodiscard]] static std::expected<PreparedBlock, PreparationError>
   load(CodeSpan code, std::span<const std::byte> object);
+  [[nodiscard]] static std::expected<std::vector<PreparedBlock>, PreparationError>
+  prepare_region(std::span<const CodeSpan> spans,
+                 bool use_ram_page_table,
+                 std::vector<std::byte> *object_bytes);
+  [[nodiscard]] static std::expected<std::vector<PreparedBlock>, PreparationError>
+  load_region(std::span<const CodeSpan> spans, std::span<const std::byte> object);
   [[nodiscard]] static const std::expected<std::string, std::string> &artifact_target();
   [[nodiscard]] std::uint64_t native_size() const noexcept;
   [[nodiscard]] bool accepts_entry(std::uint32_t address) const noexcept;
@@ -78,15 +85,21 @@ private:
   link(std::uint32_t address,
        std::vector<std::uint64_t> instruction_starts,
        std::unique_ptr<llvm::MemoryBuffer> object);
+  [[nodiscard]] static std::expected<std::vector<PreparedBlock>, PreparationError>
+  link_region(std::span<const CodeSpan> spans,
+              std::vector<std::vector<std::uint64_t>> instruction_starts,
+              std::unique_ptr<llvm::MemoryBuffer> object);
 
   // The core has already checked that PC names a decoded instruction start.
-  [[nodiscard, gnu::always_inline]] Stop run_entered(NativeExecution &execution,
-                                                     std::uint64_t &remaining,
-                                                     const std::uint8_t &yield,
-                                                     std::uint64_t cycle_budget) const noexcept {
+  [[nodiscard, gnu::always_inline]] Stop
+  run_entered(NativeExecution &execution,
+              std::uint64_t &remaining,
+              const std::uint8_t &yield,
+              std::uint64_t cycle_budget,
+              bool check_entry_events = true) const noexcept {
     auto &state = execution.runtime.state;
-    const auto address = state.registers.pc;
-    if (interrupt_service_due(state)) {
+    if (check_entry_events && interrupt_service_due(state)) {
+      const auto address = state.registers.pc;
       const auto pending = service_interrupts(state);
       if (pending != Stop::completed || state.registers.pc != address) { return pending; }
     }

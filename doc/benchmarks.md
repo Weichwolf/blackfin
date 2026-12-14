@@ -21,6 +21,72 @@ K6 includes deadline calls and all 13,209 checked IVG10 deliveries. The
 measurements describe standalone core workloads on this host. Firmware and
 audio deadlines use consumer-specific tests.
 
+## Hardware loop grants
+
+Compare with `7b3f1c1` in two alternating Release pairs on logical CPU 3.
+Each time is the mean of the two runs' three-execution medians. Host
+instructions per guest instruction agree across both runs to the precision
+shown. The benchmark uses the same inputs and guest code in both builds.
+
+| Kernel | Before (ms) | With loop grants (ms) | Host instructions / guest before | Host instructions / guest with loop grants |
+| --- | ---: | ---: | ---: | ---: |
+| K1 FIR | 86.14 | 65.54 | 33.354 | 24.024 |
+| K2 biquads | 35.46 | 36.13 | 12.285 | 12.285 |
+| K3 FFT | 13.75 | 10.86 | 15.810 | 11.602 |
+| K4 indirect control | 17.10 | 17.18 | 12.803 | 12.803 |
+| K5 checked copy | 21.05 | 14.65 | 34.664 | 23.006 |
+| K6 FIR with deadlines and interrupts | 94.84 | 72.54 | 34.635 | 25.717 |
+
+The normal and cycle-counter-enabled full checks reproduce each kernel's
+output, instruction and cycle totals, and all 13,209 K6 interrupts. The new
+cycle fixture also checks a partial turn at a deadline and a load fault
+after several completed turns. The generated FFT grows from 33,248 to
+40,352 native bytes. K2 and K4 retain their host instruction counts and
+native sizes.
+
+## Shared kernels across cores
+
+Build Blackfin `ef7ffd4`, CPU12 `5f909df` and DSP56300 `2380498` with
+Clang/LLVM 19.1.7 in Release mode. Use logical CPU 3 on the same host and
+report the median over three alternating passes. Each column gives native
+execution time followed by the ratio to that core's separately compiled
+C++ reference.
+
+| Kernel | Blackfin | CPU12 | DSP56300 |
+| --- | ---: | ---: | ---: |
+| K1 FIR | 63.77 ms · 8.90× | 94.50 ms · 10.19× | 15.15 ms · 1.63× |
+| K2 biquads | 35.26 ms · 4.07× | 130.75 ms · 20.40× | 12.54 ms · 0.71× |
+| K6 FIR with deadlines and interrupts | 72.20 ms · 10.04× | 169.62 ms · 17.43× | 27.77 ms · 2.98× |
+
+Each filter processes 262,144 samples. Blackfin and CPU12 use Q1.15.
+DSP56300 uses Q1.23 with direct memory bindings and numeric mode-zero
+regions. K6 schedules bounds and interrupts in the guest core's cycle
+domain, so the count and cost of those events vary by architecture.
+
+## Vector MAC reduction and accumulator bounds
+
+Compare against `ee6a5d0` on the same i5-1135G7 and logical CPU 3 using
+two alternating Release pairs. Each time is the mean of two three-run
+medians. The core reduces 16 eligible signed integer MAC turns together.
+Within guarded groups it also uses bounds from preceding DSP operations
+to avoid redundant accumulator saturation checks.
+
+| Kernel | Before (ms) | Revised (ms) | Host instructions / guest before | Host instructions / guest revised |
+| --- | ---: | ---: | ---: | ---: |
+| K1 FIR | 65.39 | 14.32 | 24.024 | 4.461 |
+| K2 biquads | 36.19 | 35.52 | 12.285 | 11.879 |
+| K3 FFT | 10.83 | 9.87 | 11.602 | 9.935 |
+| K4 indirect control | 17.52 | 17.99 | 12.803 | 12.803 |
+| K5 checked copy | 14.65 | 15.72 | 23.006 | 23.006 |
+| K6 FIR with deadlines and interrupts | 75.97 | 35.81 | 25.717 | 9.939 |
+
+K1 and K6 native text grows from 27,432 to 28,896 bytes. The full
+kernel checks preserve outputs, architectural progress and all 13,209
+K6 interrupts with the architectural cycle counter disabled and enabled.
+The cycle fixture compares the vector path against single stepping for
+deadline tails, watched and cross-window reads, overflows and memory faults
+with both memory lookup modes.
+
 ## Guarded RAM loads
 
 Two alternating Release pairs on the same host and logical CPU 0

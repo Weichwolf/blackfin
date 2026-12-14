@@ -161,8 +161,16 @@ Entry inside the run and a guard that fails both use individual
 instruction retirement.
 
 Lowering starts a new run at hardware loop tops and at destinations of
-backward conditional branches in the decoded span. This lets a returning
-iteration use the guard again. Runs end at decoded hardware loop bottoms.
+backward conditional branches in the decoded span. A returning iteration
+can enter that run directly. Runs end at decoded hardware loop bottoms.
+For a straight-line hardware loop, the native entry can admit several
+complete turns with one check of the live loop registers, interrupt state,
+instruction budget and cycle deadlines. Direct RAM accesses still check
+their addresses. An observed or unmapped access retires the completed
+turns and preceding instructions before retrying at the exact guest PC.
+When the allowance runs out, the ordinary guarded run can execute the
+remaining instructions up to the next deadline.
+
 At a decoded bottom, the first matching `LSETUP` predicts the loop
 index. If the live bottom matches the PC and its count exceeds one,
 loop 1 can repeat immediately. Loop 0 can do so only when `LB1` differs
@@ -172,6 +180,32 @@ Both grouped retirement and scalar fallthrough check the actual next
 PC against the top from `LSETUP`. Matching PCs take a direct edge.
 Changing the loop registers or sharing the bottom can select another
 destination, which still goes through normal PC dispatch.
+
+The compiler tracks signed accumulator widths within guarded instruction
+runs and within a single loop turn. A bound from a narrow producer can
+eliminate a saturation comparison. Direct writes to an accumulator part
+and memory stores discard the affected bounds. An interior entry starts
+with the architectural 40-bit bounds.
+
+When a hardware loop reads two linear word streams and feeds those
+operands to one signed integer MAC, the compiler can reduce 16 complete
+turns as a vector. Both spans must be aligned, directly readable and
+free of overlapping access observers. The current accumulator must have
+enough headroom for the largest possible intermediate sum. After the
+reduction the core publishes the last loaded registers, updated pointers,
+accumulator and overflow state with the exact instruction and cycle counts.
+Other cases execute the ordinary checked loop, including its exact tail
+at a deadline. [Blackfin programming reference, multiply accumulators](https://www.analog.com/media/en/dsp-documentation/processor-manuals/Blackfin_pgr_rev2.2.pdf#page=95)
+
+With `CompileOptions::link_spans`, the compiler lowers the disjoint spans
+of each variant into one native function. Direct branches between spans
+can enter their target directly. Indirect branches use the function's
+decoded-PC dispatcher, and targets outside the variant return to the
+core's usual transfer path. All spans share the same remaining instruction
+budget and cycle deadline. Each variant's linked function is stored as one
+native object in its artifact. A consumer that permits writes to executable
+guest RAM must request yield before the next instruction when any span in
+the active variant is invalidated.
 
 The guest counter advances on instruction retirement while `SYSCFG.CCEN` is
 set. A read of `CYCLES` latches the high word for the next `CYCLES2` read.
@@ -206,6 +240,13 @@ half-open guest byte range. Both write paths read the current bounds on the
 core thread. The range can follow the active prepared span and include the
 last byte of the guest address space.
 
+The owner can give a RAM window a live `Ram::access_range` for
+`Io::before_mapped_access`. The callback runs before each valid read or write
+that overlaps the range, with the core at the instruction's access cycle.
+The owner can update backing bytes and range bounds from the callback.
+Native instruction groups retire their prefix before retrying a watched
+access individually.
+
 The core can lower a load or store to a native memory instruction when its
 complete width fits in one of the first three eligible RAM views. The views
 select readable and writable regions separately. A single borrowed window or
@@ -215,6 +256,13 @@ transfer wholly outside the mapped address bounds goes straight to `Io`.
 Each native view records an exclusive offset bound for each access width.
 One unsigned comparison checks the offset from the start of the view. A
 bound of zero rejects a width that cannot fit in that view.
+
+`CompileOptions::use_ram_page_table` selects a RAM view by the high 16
+bits of the guest address. Empty pages and pages shared by multiple
+eligible views use the ordinary memory bus. Unique pages still check
+alignment, access width and observers. Native artifacts include this
+option in their fingerprint.
+
 The direct views end below the core MMR range, where the timer and event registers have priority
 over RAM. A native store commits the bytes before notifying the owner, who
 can request a yield at retirement. Rebinding Memory updates the views used

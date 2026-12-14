@@ -49,6 +49,8 @@ auto fingerprint(const CodeImage &image, const CompileOptions &options, std::str
   hash_bytes(hash, encode(options.block_instruction_limit));
   hash_bytes(hash, encode(static_cast<std::uint64_t>(options.stop_before.has_value())));
   hash_bytes(hash, encode(options.stop_before.value_or(0)));
+  hash_bytes(hash, encode(static_cast<std::uint64_t>(options.use_ram_page_table)));
+  hash_bytes(hash, encode(static_cast<std::uint64_t>(options.link_spans)));
   hash_bytes(hash, encode(image.variants.size()));
   for (const auto &variant : image.variants) {
     hash_bytes(hash, encode(variant.id));

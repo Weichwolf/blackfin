@@ -25,6 +25,7 @@
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
+#include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/IRBuilder.h>
@@ -125,6 +126,12 @@ bool groupable_move_register(Register reg) noexcept {
          (reg >= Register::a0x && reg <= Register::a1w);
 }
 
+bool is_stack_transfer(const Instruction &decoded) noexcept {
+  return std::holds_alternative<StackRegister>(decoded.operation) ||
+         std::holds_alternative<StackRegisters>(decoded.operation) ||
+         std::holds_alternative<StackFrame>(decoded.operation);
+}
+
 bool can_group(const Instruction &decoded) noexcept {
   if (decoded.memory_slots) {
     // A retry replays the whole packet. A store must be its last memory access.
@@ -150,6 +157,10 @@ bool can_group(const Instruction &decoded) noexcept {
     return std::endian::native == std::endian::little && plain_register(store->source) &&
            (plain_register(address) || (address >= Register::i0 && address <= Register::i3));
   }
+  if (const auto *stack = std::get_if<StackRegister>(&op)) {
+    return std::endian::native == std::endian::little && groupable_move_register(stack->reg);
+  }
+  if (is_stack_transfer(decoded)) { return std::endian::native == std::endian::little; }
   if (const auto *move = std::get_if<RegisterMove>(&op)) {
     return groupable_move_register(move->source) && groupable_move_register(move->destination);
   }
@@ -196,6 +207,25 @@ std::size_t guarded_run_size(std::span<const Instruction> decoded, std::size_t l
   return branch != nullptr && branch->displacement > 0 ? count : limit;
 }
 
+std::span<const Instruction> loop_body(std::uint32_t address,
+                                       std::span<const Instruction> decoded,
+                                       std::uint32_t bottom) noexcept {
+  constexpr std::size_t max_body = 32;
+  auto pc = address;
+  std::size_t count{};
+  for (const auto &op : decoded.first(std::min(decoded.size(), max_body))) {
+    if (pc > bottom || !can_group(op) || is_stack_transfer(op)) { return {}; }
+    if (op.memory_slots && std::holds_alternative<Store>((*op.memory_slots)[0]) &&
+        !std::holds_alternative<std::monostate>((*op.memory_slots)[1])) {
+      return {};
+    }
+    ++count;
+    if (pc == bottom) { return decoded.first(count); }
+    pc += static_cast<std::uint32_t>(op.size_bytes);
+  }
+  return {};
+}
+
 std::uint32_t guard_cycle_bound(std::span<const Instruction> decoded) noexcept {
   // The condition can depend on earlier effects in the run. Guard both paths.
   const bool conditional = std::holds_alternative<ConditionalBranch>(decoded.back().operation);
@@ -212,6 +242,56 @@ std::uint32_t sign_extend(std::uint16_t immediate) noexcept {
 
 Register loop_register(Register first, unsigned index) noexcept {
   return static_cast<Register>(static_cast<unsigned>(first) + index);
+}
+
+constexpr auto reduction_turns = 16U;
+constexpr auto reduction_word_bytes = static_cast<unsigned>(MemoryWidth::word);
+constexpr auto reduction_span = reduction_turns * reduction_word_bytes;
+
+struct MacReduction {
+  std::array<Load, 2> streams;
+  unsigned index;
+  MacLane lane;
+};
+
+struct ReductionStream {
+  llvm::Value *position;
+  llvm::Value *cursor;
+};
+
+std::optional<MacReduction> mac_reduction(std::span<const Instruction> body) {
+  if (body.size() != 3 || std::ranges::any_of(body, [](const Instruction &instruction) {
+        return instruction.memory_slots.has_value();
+      })) {
+    return {};
+  }
+  const auto *const first = std::get_if<Load>(&body[0].operation);
+  const auto *const second = std::get_if<Load>(&body[1].operation);
+  const auto *const mac = std::get_if<DspMac>(&body[2].operation);
+  const auto linear = [](const Load *load) {
+    return load != nullptr && load->address >= Register::p0 && load->address <= Register::fp &&
+           load->destination <= Register::r7 && load->displacement == 0 &&
+           load->width == MemoryWidth::word && load->part == LoadPart::word &&
+           (load->update == PointerUpdate::increment || load->update == PointerUpdate::decrement);
+  };
+  if (!linear(first) || !linear(second) || mac == nullptr || first->address == second->address ||
+      first->destination == second->destination) {
+    return {};
+  }
+  const bool ordered = mac->left == first->destination && mac->right == second->destination;
+  const bool reversed = mac->left == second->destination && mac->right == first->destination;
+  if (!ordered && !reversed) { return {}; }
+  for (unsigned index = 0; index < mac->lanes.size(); ++index) {
+    auto lane = mac->lanes[index];
+    const auto &other = mac->lanes[1U - index];
+    if (lane.operation != MacOperation::add || lane.mode != MultiplyMode::signed_integer ||
+        lane.mixed || lane.writeback || other.operation != MacOperation::read || other.writeback) {
+      continue;
+    }
+    if (reversed) { std::swap(lane.left_high, lane.right_high); }
+    return MacReduction{.streams = {*first, *second}, .index = index, .lane = lane};
+  }
+  return {};
 }
 
 struct ArithmeticResult {
@@ -249,20 +329,29 @@ constexpr bool signed_multiply(MultiplyMode mode, bool mixed) noexcept {
 constexpr std::array accumulator_words{Register::a0w, Register::a1w};
 constexpr std::array accumulator_extensions{Register::a0x, Register::a1x};
 
+// Signed widths include the sign bit even when the product is unsigned.
+unsigned signed_product_width(MultiplyMode mode, bool mixed) noexcept {
+  if (mixed) { return word_bits; }
+  return signed_multiply(mode, false) && integer_multiply(mode) ? word_bits : word_bits + 1U;
+}
+
 bool accumulator_extension(Register reg) noexcept {
   return reg == Register::a0x || reg == Register::a1x;
 }
 
 class Lowering {
 public:
-  Lowering(llvm::Module &module, std::uint32_t first_address);
+  Lowering(llvm::Module &module, std::uint32_t first_address, bool use_ram_page_table);
   void instructions(std::uint32_t address, std::span<const Instruction> decoded);
+  void next_span();
   void finish();
 
 private:
   void
   instruction(std::uint32_t address, const Instruction &decoded, llvm::BasicBlock *entry = nullptr);
-  std::uint32_t guarded_run(std::uint32_t address, std::span<const Instruction> decoded);
+  std::uint32_t guarded_run(std::uint32_t address,
+                            std::span<const Instruction> decoded,
+                            llvm::BasicBlock *entry_override = nullptr);
   void guard_loop_bottom(unsigned index,
                          std::uint32_t address,
                          std::uint32_t length,
@@ -290,7 +379,9 @@ private:
   bool move(const RegisterMove &operation);
   void write_register_move(Register destination, llvm::Value *value);
   bool control_effects(Control operation);
-  bool stack_effects(const Instruction &decoded);
+  bool stack_effects(const Instruction &decoded,
+                     llvm::BasicBlock *retry = nullptr,
+                     std::uint32_t prefix_cycles = 0);
   bool dsp_effects(const Instruction &decoded);
   void compare(const Compare &operation);
   void add(const DataAdd &operation);
@@ -322,8 +413,9 @@ private:
   void clear_accumulators(const AccumulatorClear &operation);
   void load_accumulator(const AccumulatorLoad &operation);
   llvm::Value *read_accumulator(unsigned index);
-  void write_accumulator(unsigned index, llvm::Value *value);
-  SaturationResult saturate(llvm::Value *value, unsigned bits, bool signed_result);
+  void write_accumulator(unsigned index, llvm::Value *value, unsigned bits = accumulator_bits);
+  SaturationResult
+  saturate(llvm::Value *value, unsigned result_bits, bool signed_result, unsigned source_width = 0);
   void shift_accumulator(const AccumulatorShift &operation);
   void add_accumulators(const AccumulatorAdd &operation);
   llvm::Value *
@@ -380,10 +472,15 @@ private:
   llvm::Value *modified_index(Register reg, llvm::Value *position, llvm::Value *delta);
   void update_pointer(
       Register reg, llvm::Value *base, PointerUpdate action, MemoryWidth width, Register modifier);
-  void stack_register(const StackRegister &operation);
-  void stack_registers(const StackRegisters &operation);
+  void stack_register(const StackRegister &operation,
+                      llvm::BasicBlock *retry = nullptr,
+                      std::uint32_t prefix_cycles = 0);
+  void stack_registers(const StackRegisters &operation, llvm::BasicBlock *retry = nullptr);
   void stack_registers_scalar(const StackRegisters &operation);
-  void stack_frame(const StackFrame &operation);
+  void stack_frame(const StackFrame &operation, llvm::BasicBlock *retry = nullptr);
+  void stack_frame_scalar(const StackFrame &operation);
+  llvm::Value *
+  mapped_stack(llvm::Value *first, std::uint32_t bytes, bool push, llvm::BasicBlock *fallback);
   void interrupt_control(const InterruptControl &operation);
 
   struct LoopEdge {
@@ -392,6 +489,19 @@ private:
     unsigned index;
   };
 
+  struct LoopBudget {
+    llvm::Value *instructions;
+    llvm::Value *cycles;
+    llvm::Value *timer;
+    llvm::Value *turns;
+  };
+
+  llvm::BasicBlock *loop_grant(std::uint32_t address, std::span<const Instruction> decoded);
+  llvm::Value *active_loop(const LoopEdge &edge, std::uint32_t next, llvm::Value *count);
+  llvm::Value *
+  turn_quota(LoopBudget budget, std::span<const Instruction> body, std::uint32_t cycles);
+  ReductionStream reduction_stream(const Load &stream, llvm::BasicBlock *retry);
+  void reduce_mac(const MacReduction &reduction, llvm::BasicBlock *retry);
   const LoopEdge *loop_edge(std::uint32_t address) const;
   llvm::ConstantInt *loop_target(std::uint32_t address);
   void setup_loop(std::uint32_t address, const LoopSetup &operation);
@@ -427,6 +537,7 @@ private:
   // Architectural writes are emitted after both memory slots have executed.
   std::optional<std::vector<std::pair<Register, llvm::Value *>>> pending_writes_;
   llvm::IRBuilder<> builder_;
+  const bool use_ram_page_table_;
   llvm::FunctionType *dispatch_type_;
   llvm::Function *function_;
   llvm::Value *registers_;
@@ -451,11 +562,14 @@ private:
   llvm::BasicBlock *next_;
   llvm::SwitchInst *targets_;
   std::vector<LoopEdge> loop_edges_;
+  // Bounds hold within one guarded instruction run or one loop turn.
+  std::array<unsigned, 2> accumulator_widths_{accumulator_bits, accumulator_bits};
+  bool loop_ram_only_{};
   std::vector<std::pair<llvm::SwitchInst *, llvm::ConstantInt *>> static_edges_;
 };
 
-Lowering::Lowering(llvm::Module &module, std::uint32_t first_address)
-    : builder_(module.getContext()) {
+Lowering::Lowering(llvm::Module &module, std::uint32_t first_address, bool use_ram_page_table)
+    : builder_(module.getContext()), use_ram_page_table_(use_ram_page_table) {
   auto *const pointer = builder_.getPtrTy();
   auto *const word = builder_.getInt32Ty();
   dispatch_type_ =
@@ -530,6 +644,11 @@ llvm::Value *Lowering::read(Register reg) {
 
 void Lowering::write(Register reg, llvm::Value *value) {
   if (accumulator_extension(reg)) { value = builder_.CreateAnd(value, byte_mask); }
+  for (unsigned i = 0; i < accumulator_widths_.size(); ++i) {
+    if (reg == accumulator_words[i] || reg == accumulator_extensions[i]) {
+      accumulator_widths_[i] = accumulator_bits;
+    }
+  }
   if (pending_writes_) {
     pending_writes_->emplace_back(reg, value);
   } else {
@@ -1162,8 +1281,7 @@ void Lowering::quad(const QuadArithmetic &operation) {
 void Lowering::clear_accumulators(const AccumulatorClear &operation) {
   for (unsigned index = 0; index < accumulator_words.size(); ++index) {
     if ((operation.mask & (1U << index)) == 0) { continue; }
-    write(accumulator_words[index], builder_.getInt32(0));
-    write(accumulator_extensions[index], builder_.getInt32(0));
+    write_accumulator(index, builder_.getInt64(0), 1);
   }
 }
 
@@ -1182,6 +1300,7 @@ void Lowering::load_accumulator(const AccumulatorLoad &operation) {
     case AccumulatorPart::sign_extended_word:
       write(word, value);
       write(extension, builder_.CreateAShr(value, word_bits - 1U));
+      accumulator_widths_[operation.index] = word_bits;
       break;
   }
 }
@@ -1194,14 +1313,21 @@ llvm::Value *Lowering::read_accumulator(unsigned index) {
   return builder_.CreateOr(builder_.CreateShl(high, word_bits), word);
 }
 
-void Lowering::write_accumulator(unsigned index, llvm::Value *value) {
+void Lowering::write_accumulator(unsigned index, llvm::Value *value, unsigned bits) {
   write(accumulator_words[index], builder_.CreateTrunc(value, builder_.getInt32Ty()));
   write(accumulator_extensions[index],
         builder_.CreateTrunc(builder_.CreateLShr(value, word_bits), builder_.getInt32Ty()));
+  accumulator_widths_[index] = std::min(bits, accumulator_bits);
 }
 
-SaturationResult Lowering::saturate(llvm::Value *value, unsigned bits, bool signed_result) {
-  const auto bound = std::uint64_t{1} << (bits - static_cast<unsigned>(signed_result));
+SaturationResult Lowering::saturate(llvm::Value *value,
+                                    unsigned result_bits,
+                                    bool signed_result,
+                                    unsigned source_width) {
+  if (signed_result && source_width != 0 && source_width <= result_bits) {
+    return {.value = value, .overflow = builder_.getFalse()};
+  }
+  const auto bound = std::uint64_t{1} << (result_bits - static_cast<unsigned>(signed_result));
   auto *const maximum = builder_.getInt64(bound - 1U);
   auto *const minimum = builder_.getInt64(signed_result ? 0U - bound : 0U);
   auto *const above = builder_.CreateICmpSGT(value, maximum);
@@ -1220,7 +1346,15 @@ void Lowering::shift_accumulator(const AccumulatorShift &operation) {
       operation.signed_right ? llvm::Instruction::AShr : llvm::Instruction::LShr;
   const auto opcode = operation.amount < 0 ? right_shift : llvm::Instruction::Shl;
   auto *const result = builder_.CreateBinOp(opcode, initial, count);
-  write_accumulator(operation.index, builder_.CreateZExt(result, builder_.getInt64Ty()));
+  auto bits = accumulator_widths_[operation.index];
+  if (operation.amount > 0) {
+    bits += magnitude;
+  } else if (operation.amount < 0) {
+    // A logical shift of a negative value shifts in zero at bit 39.
+    const auto unshifted = operation.signed_right ? bits : accumulator_bits + 1U;
+    bits = unshifted > magnitude ? unshifted - magnitude : 1U;
+  }
+  write_accumulator(operation.index, builder_.CreateZExt(result, builder_.getInt64Ty()), bits);
   const auto overflow = accumulator_0_overflow << (2U * operation.index);
   update_status(zero_flag | negative_flag | overflow, nz(result));
 }
@@ -1232,14 +1366,15 @@ void Lowering::add_accumulators(const AccumulatorAdd &operation) {
   auto *const sum =
       builder_.CreateAdd(builder_.CreateSExt(left, wide), builder_.CreateSExt(right, wide));
   auto *const carry = builder_.CreateICmpULT(builder_.CreateTrunc(sum, left->getType()), left);
-  const auto accumulator = saturate(sum, accumulator_bits, true);
-  write_accumulator(0, accumulator.value);
+  const auto sum_width = std::max(accumulator_widths_[0], accumulator_widths_[1]) + 1U;
+  const auto accumulator = saturate(sum, accumulator_bits, true, sum_width);
+  write_accumulator(0, accumulator.value, sum_width);
   auto *const acc_flags =
       flag(accumulator.overflow, accumulator_0_overflow | (accumulator_0_overflow << 1U));
   auto *const flags = builder_.CreateOr(flag(carry, carry_flags), acc_flags);
   constexpr auto base_mask = zero_flag | negative_flag | carry_flags | accumulator_0_overflow;
   if (operation.destination) {
-    const auto output = saturate(accumulator.value, word_bits, true);
+    const auto output = saturate(accumulator.value, word_bits, true, sum_width);
     auto *const result = builder_.CreateTrunc(output.value, builder_.getInt32Ty());
     write(*operation.destination, result);
     auto *const out_flags = flag(output.overflow, overflow_flags | overflow_sticky);
@@ -1254,13 +1389,15 @@ llvm::Value *Lowering::multiply_halves(const std::array<llvm::Value *, 2> &halve
                                        MultiplyMode mode,
                                        bool mixed) {
   const bool signed_operands = signed_multiply(mode, mixed);
-  auto *const wide = builder_.getInt64Ty();
-  auto *const left = builder_.CreateIntCast(halves[0], wide, signed_operands);
-  auto *const right = builder_.CreateIntCast(halves[1], wide, signed_operands && !mixed);
+  auto *const word = builder_.getInt32Ty();
+  auto *const left = builder_.CreateIntCast(halves[0], word, signed_operands);
+  auto *const right = builder_.CreateIntCast(halves[1], word, signed_operands && !mixed);
   auto *const product = builder_.CreateMul(left, right);
+  auto *const wide = builder_.CreateIntCast(product, builder_.getInt64Ty(), signed_operands);
   const bool shift = signed_operands && !mixed && !integer_multiply(mode);
-  // The doubled positive boundary product fits in the 40-bit accumulator.
-  return shift ? builder_.CreateShl(product, 1U) : product;
+  // Mixed signed/unsigned halfwords fit a signed word product. A signed
+  // fractional product can reach 0x80000000 after widening and doubling.
+  return shift ? builder_.CreateShl(wide, 1U) : wide;
 }
 
 llvm::Value *Lowering::mac_accumulate(const MacLane &lane,
@@ -1276,12 +1413,18 @@ llvm::Value *Lowering::mac_accumulate(const MacLane &lane,
   const std::array halves{half(sources[0], lane.left_high), half(sources[1], lane.right_high)};
   auto *const product = multiply_halves(halves, lane.mode, lane.mixed);
   auto *sum = product;
+  auto sum_width = signed_product_width(lane.mode, lane.mixed);
   if (lane.operation != MacOperation::assign) {
     sum = lane.operation == MacOperation::add ? builder_.CreateAdd(accumulator, product)
                                               : builder_.CreateSub(accumulator, product);
+    sum_width = signed_result ? std::max(accumulator_widths_[index], sum_width) + 1U
+                              : accumulator_bits + 1U;
   }
-  const auto bounded = saturate(sum, accumulator_bits, signed_result);
-  write_accumulator(index, bounded.value);
+  // A halfword product needs at most 33 bits, including fractional scaling.
+  const auto bounded = lane.operation == MacOperation::assign
+                           ? SaturationResult{.value = sum, .overflow = builder_.getFalse()}
+                           : saturate(sum, accumulator_bits, signed_result, sum_width);
+  write_accumulator(index, bounded.value, sum_width);
 
   const auto overflow = accumulator_0_overflow << (2U * index);
   status.mask |= overflow;
@@ -1604,14 +1747,28 @@ llvm::Value *Lowering::ram_position(llvm::Value *windows,
       (single ? sizeof(std::uint32_t) * static_cast<unsigned>(std::countr_zero(size)) : 0U);
   auto *const pointer = builder_.getPtrTy();
   llvm::IRBuilder<> join(&hit);
-  constexpr auto window_count = RamWindows{}.size();
+  const auto window_count = use_ram_page_table_ ? 1U : static_cast<unsigned>(RamWindows{}.size());
   auto *const selected = join.CreatePHI(pointer, window_count);
   if (notify != nullptr) { *notify = join.CreatePHI(builder_.getInt8Ty(), window_count); }
+  auto *const miss = llvm::BasicBlock::Create(context, "ram.miss", function_);
   for (std::size_t index = 0; index < window_count; ++index) {
-    const auto window_offset = sizeof(RamWindow) * index;
+    llvm::Value *window_offset = builder_.getInt64(sizeof(RamWindow) * index);
+    if (use_ram_page_table_) {
+      static_assert(offsetof(NativeReads, windows) == 0 && offsetof(NativeWrites, windows) == 0);
+      const auto table_offset = notify == nullptr ? offsetof(NativeReads, page_offsets)
+                                                  : offsetof(NativeWrites, page_offsets);
+      auto *const page = builder_.CreateZExt(builder_.CreateLShr(address, native_page_shift),
+                                             builder_.getInt64Ty());
+      auto *const table_index = builder_.CreateAdd(page, builder_.getInt64(table_offset));
+      auto *const entry = builder_.CreateInBoundsGEP(builder_.getInt8Ty(), windows, table_index);
+      window_offset = builder_.CreateZExt(builder_.CreateLoad(builder_.getInt8Ty(), entry),
+                                          builder_.getInt64Ty());
+    }
     const auto member = [this, windows, window_offset](std::size_t offset) {
       return builder_.CreateInBoundsGEP(
-          builder_.getInt8Ty(), windows, builder_.getInt64(window_offset + offset));
+          builder_.getInt8Ty(),
+          windows,
+          builder_.CreateAdd(window_offset, builder_.getInt64(offset)));
     };
     auto *const first = builder_.CreateLoad(bounds, member(offsetof(RamWindow, first)));
     auto *const limit = builder_.CreateLoad(bounds, member(limit_offset));
@@ -1623,18 +1780,47 @@ llvm::Value *Lowering::ram_position(llvm::Value *windows,
             : builder_.CreateAnd(builder_.CreateICmpUGE(limit, builder_.getInt32(size)),
                                  builder_.CreateICmpULE(
                                      offset, builder_.CreateSub(limit, builder_.getInt32(size))));
-    auto *const matched = llvm::BasicBlock::Create(context, "ram.address", function_);
-    auto *const next = llvm::BasicBlock::Create(context, "ram.check", function_);
-    builder_.CreateCondBr(inside, matched, next);
+    auto *const matched = llvm::BasicBlock::Create(context, "ram.matched", function_);
+    auto *const next = index + 1 == window_count
+                           ? miss
+                           : llvm::BasicBlock::Create(context, "ram.check", function_);
+    auto *const watch = llvm::BasicBlock::Create(context, "ram.watch.access", function_);
+    auto *const check_first = llvm::BasicBlock::Create(context, "ram.access.first", function_);
+    auto *const direct = llvm::BasicBlock::Create(context, "ram.address", function_);
+    if (use_ram_page_table_) {
+      probable_branch(inside, matched, next);
+    } else {
+      builder_.CreateCondBr(inside, matched, next);
+    }
     builder_.SetInsertPoint(matched);
+    auto *const range = builder_.CreateLoad(pointer, member(offsetof(RamWindow, access_range)));
+    builder_.CreateCondBr(builder_.CreateIsNull(range), direct, watch);
+    const auto field = [this, range](std::size_t member_offset) {
+      return builder_.CreateInBoundsGEP(
+          builder_.getInt8Ty(), range, builder_.getInt64(member_offset));
+    };
+    builder_.SetInsertPoint(watch);
+    auto *const wide = builder_.getInt64Ty();
+    auto *const start = builder_.CreateZExt(address, wide);
+    auto *const end = builder_.CreateLoad(wide, field(offsetof(MappedRange, end)));
+    probable_branch(builder_.CreateICmpUGE(start, end), direct, check_first);
+    builder_.SetInsertPoint(check_first);
+    auto *const watch_start =
+        builder_.CreateZExt(builder_.CreateLoad(bounds, field(offsetof(MappedRange, first))), wide);
+    auto *const overlaps = builder_.CreateAnd(
+        builder_.CreateICmpULT(watch_start, end),
+        builder_.CreateICmpULT(watch_start, builder_.CreateAdd(start, builder_.getInt64(size))));
+    // A grouped instruction can retry on the scalar path at the access cycle.
+    probable_branch(builder_.CreateNot(overlaps), direct, miss);
+    builder_.SetInsertPoint(direct);
     auto *const base = builder_.CreateLoad(pointer, member(offsetof(RamWindow, bytes)));
     auto *const position = builder_.CreateGEP(
         builder_.getInt8Ty(), base, builder_.CreateZExt(offset, builder_.getInt64Ty()));
-    selected->addIncoming(position, matched);
+    selected->addIncoming(position, direct);
     if (notify != nullptr) {
       (*notify)->addIncoming(
           builder_.CreateLoad(builder_.getInt8Ty(), member(offsetof(RamWindow, notify_writes))),
-          matched);
+          direct);
     }
     builder_.CreateBr(&hit);
     builder_.SetInsertPoint(next);
@@ -1700,14 +1886,14 @@ void Lowering::store_memory(llvm::Value *address,
   auto *const start = builder_.CreateZExt(address, wide);
   auto *const end = builder_.CreateLoad(wide, bounds(offsetof(MappedWriteRange, end)));
   auto *const check_first = llvm::BasicBlock::Create(context, "ram.watch.first", function_);
-  builder_.CreateCondBr(builder_.CreateICmpULT(start, end), check_first, done);
+  probable_branch(builder_.CreateICmpUGE(start, end), done, check_first);
   builder_.SetInsertPoint(check_first);
   auto *const first = builder_.CreateZExt(
       builder_.CreateLoad(word, bounds(offsetof(MappedWriteRange, first))), wide);
   auto *const write_end = builder_.CreateAdd(start, builder_.getInt64(size));
   auto *const overlaps = builder_.CreateAnd(builder_.CreateICmpULT(first, end),
                                             builder_.CreateICmpULT(first, write_end));
-  builder_.CreateCondBr(overlaps, check_callback, done);
+  probable_branch(builder_.CreateNot(overlaps), done, check_callback);
   builder_.SetInsertPoint(check_callback);
   auto *const callback = builder_.CreateLoad(pointer, binding(offsetof(Io, on_mapped_write)));
   builder_.CreateCondBr(builder_.CreateIsNotNull(callback), notify, done);
@@ -1787,6 +1973,16 @@ llvm::Value *Lowering::load_memory(llvm::Value *address,
   const auto size = static_cast<std::uint32_t>(width);
   auto &context = builder_.getContext();
   auto *const direct = llvm::BasicBlock::Create(context, "ram.read", function_);
+  // A granted turn delays the cycle counter. Device reads need the exact
+  // cycle, so only an unobserved mapped load can stay in that turn.
+  if (loop_ram_only_) {
+    auto *const position = ram_position(read_windows_, size, address, *direct);
+    builder_.CreateBr(retry);
+    builder_.SetInsertPoint(direct);
+    auto *const loaded =
+        builder_.CreateAlignedLoad(builder_.getIntNTy(size * 8), position, llvm::Align(1));
+    return builder_.CreateZExtOrTrunc(loaded, word);
+  }
   auto *const register_hit = llvm::BasicBlock::Create(context, "register.read", function_);
   auto *const slow = llvm::BasicBlock::Create(context, "read.slow", function_);
   auto *const done = llvm::BasicBlock::Create(context, "read.done", function_);
@@ -1878,6 +2074,7 @@ void Lowering::store(const Store &operation, llvm::BasicBlock *retry) {
   store_at(address, read(operation.source), operation.part, retry);
   update_pointer(
       operation.address, base, operation.update, store_width(operation.part), operation.modifier);
+  accumulator_widths_.fill(accumulator_bits);
 }
 
 void Lowering::load(const Load &operation, llvm::BasicBlock *retry, std::uint32_t prefix_cycles) {
@@ -1896,25 +2093,27 @@ void Lowering::load(const Load &operation, llvm::BasicBlock *retry, std::uint32_
   update_pointer(operation.address, base, operation.update, operation.width, operation.modifier);
 }
 
-void Lowering::stack_register(const StackRegister &operation) {
+void Lowering::stack_register(const StackRegister &operation,
+                              llvm::BasicBlock *retry,
+                              std::uint32_t prefix_cycles) {
   const auto reg = operation.reg;
   if (requires_supervisor(reg)) { runtime_call(RuntimeOperation::require_supervisor); }
   auto *const sp = read(Register::sp);
   auto *const word = builder_.getInt32(4);
   if (operation.push) {
     auto *const destination = builder_.CreateSub(sp, word);
-    store_at(destination, read(reg), StorePart::word);
+    store_at(destination, read(reg), StorePart::word, retry);
     latch_cycle_high(reg);
     write(Register::sp, destination);
     if (reg == Register::reti) { runtime_call(RuntimeOperation::unmask_after_push); }
   } else {
-    write_register_move(reg, load_at(sp, MemoryWidth::word));
+    write_register_move(reg, load_at(sp, MemoryWidth::word, false, retry, prefix_cycles));
     write(Register::sp, builder_.CreateAdd(sp, word));
     if (reg == Register::reti) { runtime_call(RuntimeOperation::mask_after_pop); }
   }
 }
 
-void Lowering::stack_registers(const StackRegisters &operation) {
+void Lowering::stack_registers(const StackRegisters &operation, llvm::BasicBlock *retry) {
   if constexpr (std::endian::native != std::endian::little) {
     stack_registers_scalar(operation);
     return;
@@ -1929,38 +2128,68 @@ void Lowering::stack_registers(const StackRegisters &operation) {
   for (unsigned r = data_end + operation.first_pointer; r < pointer_end; ++r) {
     regs[count++] = static_cast<Register>(r);
   }
-  if (count < 2) {
+  if (count == 0) { return; }
+  if (count == 1 && retry == nullptr) {
     stack_registers_scalar(operation);
     return;
   }
 
   auto &context = builder_.getContext();
-  auto make = [&](const char *name) {
-    return llvm::BasicBlock::Create(context, name, function_, exit_);
-  };
+  auto *const fallback = retry == nullptr
+                             ? llvm::BasicBlock::Create(context, "stack.scalar", function_, exit_)
+                             : retry;
   const auto bytes = static_cast<std::uint32_t>(count * 4U);
   auto *const sp = read(Register::sp);
   auto *const first = operation.push ? builder_.CreateSub(sp, builder_.getInt32(bytes)) : sp;
-  auto *const fallback = make("stack.scalar");
+  auto *const memory = mapped_stack(first, bytes, operation.push, fallback);
+
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto reg = regs[count - 1U - i];
+    auto *const word =
+        builder_.CreateInBoundsGEP(builder_.getInt8Ty(), memory, builder_.getInt64(i * 4U));
+    if (operation.push) {
+      builder_.CreateAlignedStore(read(reg), word, llvm::Align(1));
+    } else {
+      builder_.CreateStore(builder_.CreateAlignedLoad(builder_.getInt32Ty(), word, llvm::Align(1)),
+                           location(reg));
+    }
+  }
+  builder_.CreateStore(operation.push ? first : builder_.CreateAdd(sp, builder_.getInt32(bytes)),
+                       location(Register::sp));
+  if (retry != nullptr) { return; }
+  auto *const done = llvm::BasicBlock::Create(context, "stack.done", function_, exit_);
+  builder_.CreateBr(done);
+  builder_.SetInsertPoint(fallback);
+  stack_registers_scalar(operation);
+  builder_.CreateBr(done);
+  builder_.SetInsertPoint(done);
+}
+
+llvm::Value *Lowering::mapped_stack(llvm::Value *first,
+                                    std::uint32_t bytes,
+                                    bool push,
+                                    llvm::BasicBlock *fallback) {
+  auto &context = builder_.getContext();
+  auto make = [&](const char *name) {
+    return llvm::BasicBlock::Create(context, name, function_, exit_);
+  };
   auto *const lookup = make("stack.window");
   auto *const checked = make("stack.checked");
-  auto *const access = operation.push ? make("stack.access") : checked;
-  auto *const done = make("stack.done");
+  auto *const access = push ? make("stack.access") : checked;
   builder_.CreateCondBr(builder_.CreateIsNull(builder_.CreateAnd(first, 3U)), lookup, fallback);
   builder_.SetInsertPoint(lookup);
   auto *windows = read_windows_;
-  if (operation.push) {
+  if (push) {
     windows = builder_.CreateInBoundsGEP(
         builder_.getInt8Ty(), native_writes_, builder_.getInt64(offsetof(NativeWrites, windows)));
   }
   llvm::PHINode *observable{};
-  auto *const memory =
-      ram_position(windows, bytes, first, *checked, operation.push ? &observable : nullptr);
+  auto *const memory = ram_position(windows, bytes, first, *checked, push ? &observable : nullptr);
   builder_.CreateBr(fallback);
   builder_.SetInsertPoint(checked);
 
   // Keep device notifications and the exact partial effects on the scalar path.
-  if (operation.push) {
+  if (push) {
     auto *const check_observer = make("stack.observer");
     builder_.CreateCondBr(builder_.CreateIsNull(observable), access, check_observer);
     builder_.SetInsertPoint(check_observer);
@@ -1992,24 +2221,7 @@ void Lowering::stack_registers(const StackRegisters &operation) {
     builder_.SetInsertPoint(access);
   }
 
-  for (std::size_t i = 0; i < count; ++i) {
-    const auto reg = regs[count - 1U - i];
-    auto *const word =
-        builder_.CreateInBoundsGEP(builder_.getInt8Ty(), memory, builder_.getInt64(i * 4U));
-    if (operation.push) {
-      builder_.CreateAlignedStore(read(reg), word, llvm::Align(1));
-    } else {
-      builder_.CreateStore(builder_.CreateAlignedLoad(builder_.getInt32Ty(), word, llvm::Align(1)),
-                           location(reg));
-    }
-  }
-  builder_.CreateStore(operation.push ? first : builder_.CreateAdd(sp, builder_.getInt32(bytes)),
-                       location(Register::sp));
-  builder_.CreateBr(done);
-  builder_.SetInsertPoint(fallback);
-  stack_registers_scalar(operation);
-  builder_.CreateBr(done);
-  builder_.SetInsertPoint(done);
+  return memory;
 }
 
 void Lowering::stack_registers_scalar(const StackRegisters &operation) {
@@ -2042,7 +2254,45 @@ void Lowering::stack_registers_scalar(const StackRegisters &operation) {
   builder_.CreateStore(address, location(Register::sp));
 }
 
-void Lowering::stack_frame(const StackFrame &operation) {
+void Lowering::stack_frame(const StackFrame &operation, llvm::BasicBlock *retry) {
+  if constexpr (std::endian::native != std::endian::little) {
+    stack_frame_scalar(operation);
+    return;
+  }
+
+  auto &context = builder_.getContext();
+  auto *const fallback = retry == nullptr
+                             ? llvm::BasicBlock::Create(context, "frame.scalar", function_, exit_)
+                             : retry;
+  auto *const word = builder_.getInt32Ty();
+  auto *const frame = operation.link ? builder_.CreateSub(read(Register::sp), builder_.getInt32(8))
+                                     : read(Register::fp);
+  auto *const saved_frame = mapped_stack(frame, 8, operation.link, fallback);
+  auto *const saved_return =
+      builder_.CreateInBoundsGEP(builder_.getInt8Ty(), saved_frame, builder_.getInt64(4));
+  if (operation.link) {
+    builder_.CreateAlignedStore(read(Register::rets), saved_return, llvm::Align(1));
+    builder_.CreateAlignedStore(read(Register::fp), saved_frame, llvm::Align(1));
+    builder_.CreateStore(frame, location(Register::fp));
+    builder_.CreateStore(builder_.CreateSub(frame, builder_.getInt32(operation.size)),
+                         location(Register::sp));
+  } else {
+    builder_.CreateStore(builder_.CreateAlignedLoad(word, saved_frame, llvm::Align(1)),
+                         location(Register::fp));
+    builder_.CreateStore(builder_.CreateAlignedLoad(word, saved_return, llvm::Align(1)),
+                         location(Register::rets));
+    builder_.CreateStore(builder_.CreateAdd(frame, builder_.getInt32(8)), location(Register::sp));
+  }
+  if (retry != nullptr) { return; }
+  auto *const done = llvm::BasicBlock::Create(context, "frame.done", function_, exit_);
+  builder_.CreateBr(done);
+  builder_.SetInsertPoint(fallback);
+  stack_frame_scalar(operation);
+  builder_.CreateBr(done);
+  builder_.SetInsertPoint(done);
+}
+
+void Lowering::stack_frame_scalar(const StackFrame &operation) {
   if (operation.link) {
     auto *const stack = read(Register::sp);
     auto *const saved_return = builder_.CreateSub(stack, builder_.getInt32(4));
@@ -2200,17 +2450,20 @@ bool Lowering::control_effects(Control operation) {
   }
 }
 
-bool Lowering::stack_effects(const Instruction &decoded) {
+bool Lowering::stack_effects(const Instruction &decoded,
+                             llvm::BasicBlock *retry,
+                             std::uint32_t prefix_cycles) {
   const auto &operation = decoded.operation;
   if (const auto *stack = std::get_if<StackRegister>(&operation)) {
-    stack_register(*stack);
+    stack_register(*stack, retry, prefix_cycles);
   } else if (const auto *registers = std::get_if<StackRegisters>(&operation)) {
-    stack_registers(*registers);
+    stack_registers(*registers, retry);
   } else if (const auto *frame = std::get_if<StackFrame>(&operation)) {
-    stack_frame(*frame);
+    stack_frame(*frame, retry);
   } else {
     return false;
   }
+  accumulator_widths_.fill(accumulator_bits);
   return true;
 }
 
@@ -2349,6 +2602,7 @@ bool Lowering::parallel(std::uint32_t address,
 void Lowering::instruction(std::uint32_t address,
                            const Instruction &decoded,
                            llvm::BasicBlock *entry) {
+  accumulator_widths_.fill(accumulator_bits);
   targets_->addCase(builder_.getInt32(address), entry == nullptr ? next_ : entry);
   builder_.SetInsertPoint(next_);
   next_ = llvm::BasicBlock::Create(builder_.getContext(), "guest", function_, exit_);
@@ -2502,7 +2756,9 @@ void Lowering::guard_loop_bottom(unsigned index,
   builder_.CreateCondBr(inactive, next, scalar);
 }
 
-std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instruction> decoded) {
+std::uint32_t Lowering::guarded_run(std::uint32_t address,
+                                    std::span<const Instruction> decoded,
+                                    llvm::BasicBlock *entry_override) {
   auto &context = builder_.getContext();
   auto *const guard = next_;
   auto *const scalar = llvm::BasicBlock::Create(context, "scalar", function_, exit_);
@@ -2515,9 +2771,11 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
   const auto *const branch = std::get_if<ConditionalBranch>(&decoded.back().operation);
   const auto *const transfer = std::get_if<Branch>(&decoded.back().operation);
   const auto prefix = can_end_group(decoded.back()) ? decoded.first(decoded.size() - 1) : decoded;
+  auto *first_entry = entry_override == nullptr ? guard : entry_override;
   for (const auto &op : decoded) {
     *entry++ = next_;
-    instruction(pc, op, pc == address ? guard : nullptr);
+    instruction(pc, op, first_entry);
+    first_entry = nullptr;
     pc += static_cast<std::uint32_t>(op.size_bytes);
   }
 
@@ -2536,9 +2794,10 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
   safe = builder_.CreateAnd(safe, within_cycles);
   // Each grouped load checks its own RAM bounds and register view. On a
   // miss the scalar path retries that access, even with no RAM installed.
-  if (std::ranges::any_of(decoded,
-                          [](const Instruction &op) { return op.memory_slots.has_value(); })) {
-    // Scalar bundles poll unmasked interrupts after either memory lane.
+  if (std::ranges::any_of(decoded, [](const Instruction &op) {
+        return op.memory_slots.has_value() || is_stack_transfer(op);
+      })) {
+    // A scalar stack or bundle transfer can poll unmasked interrupts.
     safe = builder_.CreateAnd(safe, builder_.CreateIsNull(unmasked_interrupts()));
   }
   const bool has_store = std::ranges::any_of(
@@ -2559,13 +2818,14 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
   guard_loop_bottom(1, address, before_bottom, grouped, scalar);
 
   builder_.SetInsertPoint(grouped);
+  accumulator_widths_.fill(accumulator_bits);
   auto current = address;
   std::uint32_t retired_cycles{};
   for (std::size_t index = 0; index < prefix.size(); ++index) {
     const auto &op = prefix[index];
     const auto *const read = std::get_if<Load>(&op.operation);
     const auto *const write = std::get_if<Store>(&op.operation);
-    if (read != nullptr || write != nullptr || op.memory_slots) {
+    if (read != nullptr || write != nullptr || op.memory_slots || is_stack_transfer(op)) {
       auto *const fast = builder_.GetInsertBlock();
       auto *const retry = llvm::BasicBlock::Create(context, "ram.retry", function_, exit_);
       builder_.SetInsertPoint(retry);
@@ -2578,8 +2838,10 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
         parallel(current, op, *op.memory_slots, retry, retired_cycles);
       } else if (read != nullptr) {
         load(*read, retry, retired_cycles);
-      } else {
+      } else if (write != nullptr) {
         store(*write, retry);
+      } else {
+        stack_effects(op, retry, retired_cycles);
       }
     } else {
       effects(current, op);
@@ -2609,18 +2871,252 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
   return pc;
 }
 
+ReductionStream Lowering::reduction_stream(const Load &stream, llvm::BasicBlock *retry) {
+  auto &context = builder_.getContext();
+  auto *const mapped = llvm::BasicBlock::Create(context, "mac.aligned", function_, exit_);
+  auto *const hit = llvm::BasicBlock::Create(context, "mac.mapped", function_, exit_);
+  auto *const accepted = llvm::BasicBlock::Create(context, "mac.independent", function_, exit_);
+  constexpr auto distance = reduction_span - reduction_word_bytes;
+  const bool backward = stream.update == PointerUpdate::decrement;
+  auto *const address = read(stream.address);
+  auto *const within = backward ? builder_.CreateICmpUGE(address, builder_.getInt32(distance))
+                                : builder_.CreateICmpULE(address, builder_.getInt32(~distance));
+  auto *const aligned =
+      builder_.CreateIsNull(builder_.CreateAnd(address, reduction_word_bytes - 1U));
+  probable_branch(builder_.CreateAnd(within, aligned), mapped, retry);
+  builder_.SetInsertPoint(mapped);
+  auto *const low = backward ? builder_.CreateSub(address, builder_.getInt32(distance)) : address;
+  auto *const position = ram_position(read_windows_, reduction_span, low, *hit);
+  builder_.CreateBr(retry);
+  builder_.SetInsertPoint(hit);
+
+  // Reading ahead is safe only if architectural writes cannot change the stream.
+  auto *const wide = builder_.getInt64Ty();
+  auto *const bytes = builder_.CreatePtrToInt(position, wide);
+  auto *const state = builder_.CreatePtrToInt(function_->getArg(0), wide);
+  auto *const end = builder_.CreateAdd(bytes, builder_.getInt64(reduction_span));
+  auto *const state_end = builder_.CreateAdd(state, builder_.getInt64(sizeof(State)));
+  auto *const independent = builder_.CreateOr(builder_.CreateICmpUGE(bytes, state_end),
+                                              builder_.CreateICmpULE(end, state));
+  probable_branch(independent, accepted, retry);
+  builder_.SetInsertPoint(accepted);
+  auto *const span = builder_.getInt32(reduction_span);
+  return {.position = position,
+          .cursor =
+              backward ? builder_.CreateSub(address, span) : builder_.CreateAdd(address, span)};
+}
+
+void Lowering::reduce_mac(const MacReduction &reduction, llvm::BasicBlock *retry) {
+  auto *const word = builder_.getInt32Ty();
+  auto *const wide = builder_.getInt64Ty();
+  auto *const type = llvm::FixedVectorType::get(word, reduction_turns);
+  auto *const wide_type = llvm::FixedVectorType::get(wide, reduction_turns);
+  auto *const initial = builder_.CreateSExt(read_accumulator(reduction.index), wide);
+  constexpr auto bound = std::uint64_t{1} << (accumulator_bits - 1U);
+  constexpr auto maximum_delta = std::uint64_t{reduction_turns} << (word_bits - 2U);
+  // A sum can be reassociated only when every intermediate MAC fits in the accumulator.
+  constexpr auto safe_bound = bound - maximum_delta;
+  auto *const biased = builder_.CreateAdd(initial, builder_.getInt64(safe_bound));
+  auto *const within = builder_.CreateICmpULT(biased, builder_.getInt64(2U * safe_bound));
+  auto *const resolve =
+      llvm::BasicBlock::Create(builder_.getContext(), "mac.resolve", function_, exit_);
+  probable_branch(within, resolve, retry);
+  builder_.SetInsertPoint(resolve);
+
+  const std::array bindings{reduction_stream(reduction.streams[0], retry),
+                            reduction_stream(reduction.streams[1], retry)};
+  auto *const half_shift =
+      llvm::ConstantVector::getSplat(type->getElementCount(), builder_.getInt32(halfword_bits));
+  std::array<llvm::Value *, 2> operands{};
+  for (std::size_t i = 0; i < reduction.streams.size(); ++i) {
+    const auto &stream = reduction.streams[i];
+    auto *const loaded = builder_.CreateAlignedLoad(type, bindings[i].position, llvm::Align(1));
+    llvm::Value *values = loaded;
+    const bool backward = stream.update == PointerUpdate::decrement;
+    const auto last = backward ? 0U : reduction_turns - 1U;
+    write(stream.destination, builder_.CreateExtractElement(loaded, builder_.getInt32(last)));
+    write(stream.address, bindings[i].cursor);
+    if (stream.update != reduction.streams.front().update) {
+      std::array<int, reduction_turns> reverse{};
+      for (unsigned lane = 0; lane < reduction_turns; ++lane) {
+        reverse[lane] = static_cast<int>(reduction_turns - 1U - lane);
+      }
+      values = builder_.CreateShuffleVector(values, reverse);
+    }
+    const bool high = i == 0 ? reduction.lane.left_high : reduction.lane.right_high;
+    auto *const halves = high ? values : builder_.CreateShl(values, half_shift);
+    operands[i] = builder_.CreateAShr(halves, half_shift);
+  }
+  auto *const products = builder_.CreateMul(operands[0], operands[1]);
+  auto *const sum = builder_.CreateAddReduce(builder_.CreateSExt(products, wide_type));
+  write_accumulator(reduction.index, builder_.CreateAdd(initial, sum));
+  update_status(accumulator_0_overflow << (2U * reduction.index), builder_.getInt32(0));
+}
+
+llvm::Value *
+Lowering::turn_quota(LoopBudget budget, std::span<const Instruction> body, std::uint32_t cycles) {
+  const auto minimum = [&](llvm::Value *left, llvm::Value *right) {
+    return builder_.CreateSelect(builder_.CreateICmpULT(left, right), left, right);
+  };
+  // Admit only complete turns strictly before either event horizon.
+  auto *const clock_room = minimum(budget.cycles, budget.timer);
+  auto *const deadline_turns = builder_.CreateUDiv(
+      builder_.CreateSub(clock_room, builder_.getInt64(1)), builder_.getInt64(cycles));
+  auto *const work_turns = builder_.CreateUDiv(budget.instructions, builder_.getInt64(body.size()));
+  auto *const count_turns = builder_.CreateZExt(budget.turns, builder_.getInt64Ty());
+  constexpr auto cycle_limit = std::numeric_limits<std::uint32_t>::max();
+  auto *const capped = minimum(count_turns, builder_.getInt64(cycle_limit / cycles));
+  return builder_.CreateTrunc(minimum(minimum(deadline_turns, work_turns), capped),
+                              builder_.getInt32Ty());
+}
+
+llvm::Value *Lowering::active_loop(const LoopEdge &edge, std::uint32_t next, llvm::Value *count) {
+  const auto other = 1U - edge.index;
+  auto *const same_top = builder_.CreateICmpEQ(read(loop_register(Register::lt0, edge.index)),
+                                               builder_.getInt32(edge.top));
+  auto *const same_bottom = builder_.CreateICmpEQ(read(loop_register(Register::lb0, edge.index)),
+                                                  builder_.getInt32(edge.bottom));
+  auto *const other_bottom = read(loop_register(Register::lb0, other));
+  auto *const disjoint =
+      builder_.CreateICmpUGE(builder_.CreateSub(other_bottom, builder_.getInt32(edge.top)),
+                             builder_.getInt32(next - edge.top));
+  auto *const other_inactive = builder_.CreateIsNull(read(loop_register(Register::lc0, other)));
+  auto *const selected = builder_.CreateAnd(same_top, same_bottom);
+  auto *const exclusive = builder_.CreateAnd(selected, builder_.CreateOr(disjoint, other_inactive));
+  return builder_.CreateAnd(exclusive, builder_.CreateICmpUGT(count, builder_.getInt32(1)));
+}
+
+llvm::BasicBlock *Lowering::loop_grant(std::uint32_t address,
+                                       std::span<const Instruction> decoded) {
+  const auto edge = std::ranges::find(loop_edges_, address, &LoopEdge::top);
+  if (edge == loop_edges_.end() || edge->bottom < address) { return nullptr; }
+  const auto body = loop_body(address, decoded, edge->bottom);
+  if (body.empty()) { return nullptr; }
+  const auto size = body.size();
+  const auto next = edge->bottom + static_cast<std::uint32_t>(body.back().size_bytes);
+  const auto turn_cycles = guard_cycle_bound(body);
+
+  auto &context = builder_.getContext();
+  const auto create = [&](const char *name) {
+    return llvm::BasicBlock::Create(context, name, function_, exit_);
+  };
+  auto *const head = next_;
+  auto *const slow = create("loop.exact");
+  auto *const quota_block = create("loop.quota");
+  auto *const native = create("loop.native");
+  auto *const finished = create("loop.done");
+  builder_.SetInsertPoint(head);
+  auto *const remaining = builder_.CreateLoad(builder_.getInt64Ty(), remaining_);
+  auto *const elapsed = builder_.CreateLoad(builder_.getInt64Ty(), elapsed_cycles_);
+  auto *const consumed = builder_.CreateSub(elapsed, entry_cycles_);
+  auto *const deadline = builder_.CreateLoad(builder_.getInt64Ty(), timer_deadline_);
+  const auto counter = loop_register(Register::lc0, edge->index);
+  auto *const lc = read(counter);
+  auto *safe = active_loop(*edge, next, lc);
+  safe = builder_.CreateAnd(safe, builder_.CreateIsNull(unmasked_interrupts()));
+  safe = builder_.CreateAnd(safe, builder_.CreateICmpULT(consumed, cycle_budget_));
+  safe = builder_.CreateAnd(safe, builder_.CreateICmpULT(elapsed, deadline));
+  builder_.CreateCondBr(safe, quota_block, slow);
+
+  builder_.SetInsertPoint(quota_block);
+  const LoopBudget budget{.instructions = remaining,
+                          .cycles = builder_.CreateSub(cycle_budget_, consumed),
+                          .timer = builder_.CreateSub(deadline, elapsed),
+                          .turns = lc};
+  auto *const turns = turn_quota(budget, body, turn_cycles);
+  const auto reduction = mac_reduction(body);
+  auto *const scalar_quota = reduction ? create("loop.scalar.quota") : quota_block;
+  const auto retire = [&](llvm::Value *completed, Progress prefix, llvm::Value *pc) {
+    auto *const elapsed_turns = builder_.CreateMul(completed, builder_.getInt32(turn_cycles));
+    advance_cycles(builder_.CreateAdd(
+        elapsed_turns, builder_.getInt32(static_cast<std::uint32_t>(prefix.cycles))));
+    auto *const retired =
+        builder_.CreateAdd(builder_.CreateMul(builder_.CreateZExt(completed, builder_.getInt64Ty()),
+                                              builder_.getInt64(size)),
+                           builder_.getInt64(prefix.instructions));
+    builder_.CreateStore(builder_.CreateSub(remaining, retired), remaining_);
+    write(counter, builder_.CreateSub(lc, completed));
+    builder_.CreateStore(pc, pc_);
+  };
+  if (reduction) {
+    auto *const vector = create("loop.vector");
+    builder_.CreateCondBr(
+        builder_.CreateICmpUGE(turns, builder_.getInt32(reduction_turns)), vector, scalar_quota);
+    builder_.SetInsertPoint(vector);
+    reduce_mac(*reduction, scalar_quota);
+    auto *const chunk = builder_.getInt32(reduction_turns);
+    auto *const exhausted = builder_.CreateICmpEQ(lc, chunk);
+    retire(chunk,
+           {},
+           builder_.CreateSelect(exhausted, builder_.getInt32(next), builder_.getInt32(address)));
+    builder_.CreateCondBr(exhausted, resume_, head);
+    builder_.SetInsertPoint(scalar_quota);
+  }
+  builder_.CreateCondBr(builder_.CreateICmpUGT(turns, builder_.getInt32(1)), native, slow);
+  builder_.SetInsertPoint(native);
+  auto *const outstanding = builder_.CreatePHI(builder_.getInt32Ty(), 2, "loop.turns");
+  outstanding->addIncoming(turns, scalar_quota);
+  std::uint32_t pc = address;
+  std::uint32_t prefix_cycles{};
+  accumulator_widths_.fill(accumulator_bits);
+  loop_ram_only_ = true;
+  for (std::size_t index = 0; index < body.size(); ++index) {
+    const auto &op = body[index];
+    const auto *const rd = std::get_if<Load>(&op.operation);
+    const auto *const wr = std::get_if<Store>(&op.operation);
+    if (rd != nullptr || wr != nullptr || op.memory_slots) {
+      auto *const fast = builder_.GetInsertBlock();
+      auto *const retry = create("loop.memory.retry");
+      builder_.SetInsertPoint(retry);
+      // Publish the completed turns and the current prefix before the exact access.
+      retire(builder_.CreateSub(turns, outstanding),
+             {.instructions = index, .cycles = prefix_cycles},
+             builder_.getInt32(pc));
+      builder_.CreateBr(index == 0 ? slow : resume_);
+      builder_.SetInsertPoint(fast);
+      if (op.memory_slots) {
+        parallel(pc, op, *op.memory_slots, retry, prefix_cycles);
+      } else if (rd != nullptr) {
+        load(*rd, retry, prefix_cycles);
+      } else {
+        store(*wr, retry);
+      }
+    } else {
+      effects(pc, op);
+    }
+    prefix_cycles += nominal_cycles(op);
+    pc += static_cast<std::uint32_t>(op.size_bytes);
+  }
+  loop_ram_only_ = false;
+  auto *const tail = builder_.GetInsertBlock();
+  auto *const left = builder_.CreateSub(outstanding, builder_.getInt32(1));
+  outstanding->addIncoming(left, tail);
+  builder_.CreateCondBr(builder_.CreateIsNotNull(left), native, finished);
+
+  builder_.SetInsertPoint(finished);
+  auto *const exhausted = builder_.CreateICmpEQ(turns, lc);
+  retire(turns,
+         {},
+         builder_.CreateSelect(exhausted, builder_.getInt32(next), builder_.getInt32(address)));
+  builder_.CreateCondBr(exhausted, resume_, slow);
+  next_ = slow;
+  return head;
+}
+
 void Lowering::instructions(std::uint32_t address, std::span<const Instruction> decoded) {
-  // Interior entries resume in the scalar path. Give loop back edges their own guard.
-  std::unordered_set<std::uint32_t> loop_heads;
+  // A known branch target can enter its own guard. Other interior entries use scalar code.
+  std::unordered_set<std::uint32_t> guard_entries;
   auto pc = address;
   for (const auto &op : decoded) {
     if (const auto *loop = std::get_if<LoopSetup>(&op.operation)) {
-      loop_heads.insert(pc + loop->top_offset);
+      guard_entries.insert(pc + loop->top_offset);
       loop_edges_.push_back(
           {.bottom = pc + loop->bottom_offset, .top = pc + loop->top_offset, .index = loop->index});
-    } else if (const auto *branch = std::get_if<ConditionalBranch>(&op.operation)) {
-      if (branch->displacement < 0) {
-        loop_heads.insert(pc + static_cast<std::uint32_t>(branch->displacement));
+    } else if (const auto *conditional = std::get_if<ConditionalBranch>(&op.operation)) {
+      guard_entries.insert(pc + static_cast<std::uint32_t>(conditional->displacement));
+    } else if (const auto *branch = std::get_if<Branch>(&op.operation)) {
+      if (const auto *relative = std::get_if<std::int32_t>(&branch->target)) {
+        guard_entries.insert(pc + static_cast<std::uint32_t>(*relative));
       }
     }
     pc += static_cast<std::uint32_t>(op.size_bytes);
@@ -2640,18 +3136,26 @@ void Lowering::instructions(std::uint32_t address, std::span<const Instruction> 
         break;
       }
       pc += static_cast<std::uint32_t>(decoded[i - 1].size_bytes);
-      if (loop_heads.contains(pc)) { count = i; }
+      if (guard_entries.contains(pc)) { count = i; }
     }
+    auto *const entry = loop_grant(address, decoded);
     if (count >= 2) {
-      address = guarded_run(address, decoded.first(count));
+      address = guarded_run(address, decoded.first(count), entry);
       decoded = decoded.subspan(count);
     } else {
       const auto &op = decoded.front();
-      instruction(address, op);
+      instruction(address, op, entry);
       address += static_cast<std::uint32_t>(op.size_bytes);
       decoded = decoded.subspan(1);
     }
   }
+}
+
+void Lowering::next_span() {
+  builder_.SetInsertPoint(next_);
+  builder_.CreateBr(resume_);
+  next_ = llvm::BasicBlock::Create(builder_.getContext(), "span", function_, exit_);
+  loop_edges_.clear();
 }
 
 void Lowering::finish() {
@@ -2757,10 +3261,69 @@ std::expected<DecodedBlock, PreparationError> decode_block(std::uint32_t address
   return block;
 }
 
+std::expected<std::vector<DecodedBlock>, PreparationError>
+decode_region(std::span<const CodeSpan> spans) {
+  std::vector<DecodedBlock> decoded;
+  decoded.reserve(spans.size());
+  for (const auto span : spans) {
+    auto block = decode_block(span.address, span.bytes);
+    if (!block) { return std::unexpected(std::move(block.error())); }
+    decoded.push_back(std::move(*block));
+  }
+  return decoded;
+}
+
+std::vector<std::vector<std::uint64_t>> take_entry_maps(std::span<DecodedBlock> decoded) {
+  std::vector<std::vector<std::uint64_t>> maps;
+  maps.reserve(decoded.size());
+  for (auto &block : decoded) { maps.push_back(std::move(block.starts)); }
+  return maps;
+}
+
+std::expected<std::unique_ptr<llvm::MemoryBuffer>, PreparationError>
+compile_native(std::span<const CodeSpan> spans,
+               std::span<const DecodedBlock> decoded,
+               bool use_ram_page_table) {
+  const auto address = spans.front().address;
+  const auto &host = host_code_generator();
+  if (!host) { return preparation_error(address, host.error()); }
+
+  llvm::LLVMContext context;
+  llvm::Module module("blackfin", context);
+  module.setTargetTriple(host->target.getTargetTriple().str());
+  module.setDataLayout(host->layout);
+  Lowering lowering(module, address, use_ram_page_table);
+  for (std::size_t index = 0; index < spans.size(); ++index) {
+    if (index != 0) { lowering.next_span(); }
+    lowering.instructions(spans[index].address, decoded[index].instructions);
+  }
+  lowering.finish();
+  optimize_block(module, *host->machine);
+
+  std::string diagnostic;
+  llvm::raw_string_ostream diagnostics(diagnostic);
+  if (llvm::verifyModule(module, &diagnostics)) { return preparation_error(address, diagnostic); }
+
+  auto object = llvm::orc::SimpleCompiler(*host->machine)(module);
+  if (!object) { return preparation_error(address, llvm::toString(object.takeError())); }
+  return std::move(*object);
+}
+
+void retain_object(const llvm::MemoryBuffer &object, std::vector<std::byte> *object_bytes) {
+  if (object_bytes == nullptr) { return; }
+  const auto contents = std::as_bytes(std::span(object.getBufferStart(), object.getBufferSize()));
+  object_bytes->assign(contents.begin(), contents.end());
+}
+
+std::unique_ptr<llvm::MemoryBuffer> copy_object(std::span<const std::byte> object) {
+  const llvm::StringRef data(reinterpret_cast<const char *>(object.data()), object.size());
+  return llvm::MemoryBuffer::getMemBufferCopy(data);
+}
+
 }
 
 struct PreparedBlock::Implementation {
-  std::unique_ptr<llvm::orc::LLJIT> loader;
+  std::shared_ptr<llvm::orc::LLJIT> loader;
   std::uint32_t first;
   std::vector<std::uint64_t> instruction_starts;
   std::uint64_t native_size;
@@ -2782,33 +3345,17 @@ PreparedBlock::PreparedBlock(PreparedBlock &&) noexcept = default;
 PreparedBlock &PreparedBlock::operator=(PreparedBlock &&) noexcept = default;
 PreparedBlock::~PreparedBlock() = default;
 
-std::expected<PreparedBlock, PreparationError> PreparedBlock::prepare(
-    std::uint32_t address, std::span<const std::byte> bytes, std::vector<std::byte> *object_bytes) {
+std::expected<PreparedBlock, PreparationError>
+PreparedBlock::prepare(std::uint32_t address,
+                       std::span<const std::byte> bytes,
+                       bool use_ram_page_table,
+                       std::vector<std::byte> *object_bytes) {
   auto decoded = decode_block(address, bytes);
   if (!decoded) { return std::unexpected(std::move(decoded.error())); }
-  const auto &host = host_code_generator();
-  if (!host) { return preparation_error(address, host.error()); }
-
-  llvm::LLVMContext context;
-  llvm::Module module("blackfin", context);
-  module.setTargetTriple(host->target.getTargetTriple().str());
-  module.setDataLayout(host->layout);
-  Lowering lowering(module, address);
-  lowering.instructions(address, decoded->instructions);
-  lowering.finish();
-  optimize_block(module, *host->machine);
-
-  std::string diagnostic;
-  llvm::raw_string_ostream diagnostics(diagnostic);
-  if (llvm::verifyModule(module, &diagnostics)) { return preparation_error(address, diagnostic); }
-
-  auto object = llvm::orc::SimpleCompiler(*host->machine)(module);
-  if (!object) { return preparation_error(address, llvm::toString(object.takeError())); }
-  if (object_bytes != nullptr) {
-    const auto contents =
-        std::as_bytes(std::span((*object)->getBufferStart(), (*object)->getBufferSize()));
-    object_bytes->assign(contents.begin(), contents.end());
-  }
+  const std::array spans{CodeSpan{.address = address, .bytes = bytes}};
+  auto object = compile_native(spans, std::span(&*decoded, 1), use_ram_page_table);
+  if (!object) { return std::unexpected(std::move(object.error())); }
+  retain_object(**object, object_bytes);
   return link(address, std::move(decoded->starts), std::move(*object));
 }
 
@@ -2816,8 +3363,48 @@ std::expected<PreparedBlock, PreparationError>
 PreparedBlock::load(CodeSpan code, std::span<const std::byte> object) {
   auto decoded = decode_block(code.address, code.bytes);
   if (!decoded) { return std::unexpected(std::move(decoded.error())); }
-  const auto data = llvm::StringRef(reinterpret_cast<const char *>(object.data()), object.size());
-  return link(code.address, std::move(decoded->starts), llvm::MemoryBuffer::getMemBufferCopy(data));
+  return link(code.address, std::move(decoded->starts), copy_object(object));
+}
+
+std::expected<std::vector<PreparedBlock>, PreparationError>
+PreparedBlock::prepare_region(std::span<const CodeSpan> spans,
+                              bool use_ram_page_table,
+                              std::vector<std::byte> *object_bytes) {
+  auto decoded = decode_region(spans);
+  if (!decoded) { return std::unexpected(std::move(decoded.error())); }
+  auto object = compile_native(spans, *decoded, use_ram_page_table);
+  if (!object) { return std::unexpected(std::move(object.error())); }
+  retain_object(**object, object_bytes);
+  return link_region(spans, take_entry_maps(*decoded), std::move(*object));
+}
+
+std::expected<std::vector<PreparedBlock>, PreparationError>
+PreparedBlock::load_region(std::span<const CodeSpan> spans, std::span<const std::byte> object) {
+  auto decoded = decode_region(spans);
+  if (!decoded) { return std::unexpected(std::move(decoded.error())); }
+  return link_region(spans, take_entry_maps(*decoded), copy_object(object));
+}
+
+std::expected<std::vector<PreparedBlock>, PreparationError>
+PreparedBlock::link_region(std::span<const CodeSpan> spans,
+                           std::vector<std::vector<std::uint64_t>> instruction_starts,
+                           std::unique_ptr<llvm::MemoryBuffer> object) {
+  auto first =
+      link(spans.front().address, std::move(instruction_starts.front()), std::move(object));
+  if (!first) { return std::unexpected(std::move(first.error())); }
+  std::vector<PreparedBlock> blocks;
+  blocks.reserve(spans.size());
+  blocks.push_back(std::move(*first));
+  const auto &head = blocks.front();
+  for (std::size_t index = 1; index < spans.size(); ++index) {
+    auto implementation = std::make_unique<Implementation>(
+        Implementation{.loader = head.implementation_->loader,
+                       .first = spans[index].address,
+                       .instruction_starts = std::move(instruction_starts[index]),
+                       .native_size = 0});
+    blocks.push_back(PreparedBlock(std::move(implementation), head.entry_));
+  }
+  return blocks;
 }
 
 const std::expected<std::string, std::string> &PreparedBlock::artifact_target() {

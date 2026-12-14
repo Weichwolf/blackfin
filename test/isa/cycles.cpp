@@ -23,6 +23,8 @@ constexpr auto register_run_entry = 0x1800U;
 constexpr auto guarded_conditional_entry = 0x1900U;
 constexpr auto guarded_direct_entry = 0x1a00U;
 constexpr auto guarded_dsp_entry = 0x1b00U;
+constexpr auto loop_grant_entry = 0x1d00U;
+constexpr auto mac_reduction_entry = 0x1e00U;
 constexpr auto signed_halfword_max = 0x7fffU;
 
 // GNU as 2.42, -mcpu=bf531, from cycles.s. Omit the alignment NOP.
@@ -612,6 +614,168 @@ bool resumed_loop_bottom(const blackfin::NativeImage &image) {
   return true;
 }
 
+bool admitted_loop_progress() {
+  // GNU as 2.42, -mcpu=bf531, section .text.loop_grant in cycles.s.
+  constexpr auto loop = std::to_array<std::uint8_t>(
+      {0xa2, 0xe0, 0x04, 0x00, 0x08, 0x64, 0x09, 0x90, 0x8a, 0x50, 0x00, 0x00});
+  constexpr auto data_address = 0x8000U;
+  constexpr auto load_address = loop_grant_entry + 6U;
+  constexpr auto mapped_words = 4U;
+  constexpr auto word_bytes = sizeof(std::uint32_t);
+
+  const std::array spans{
+      blackfin::CodeSpan{.address = loop_grant_entry, .bytes = std::as_bytes(std::span(loop))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image = blackfin::Core::compile({.identity = "loop-grant", .variants = variants});
+  if (!image) { return false; }
+
+  std::array<std::byte, mapped_words * word_bytes> data{};
+  for (std::size_t i = 0; i < data.size(); i += word_bytes) { data[i] = std::byte{1}; }
+  const std::array memory{blackfin::Ram{.first = data_address, .bytes = data}};
+  blackfin::Core core(blackfin::Memory::fixed_mapped(memory));
+  core.install(*image, 0);
+  const auto start = [&](unsigned turns) {
+    core.reset(loop_grant_entry);
+    auto registers = core.registers();
+    registers.values[static_cast<std::size_t>(Register::p0)] = turns;
+    registers.values[static_cast<std::size_t>(Register::p1)] = data_address;
+    core.set_registers(registers);
+  };
+
+  start(mapped_words);
+  if (core.run(64).execution != ExecutionState::transfer ||
+      core.progress() != blackfin::Progress{.instructions = 14, .cycles = 14} ||
+      reg(core.registers(), Register::r2) != mapped_words ||
+      reg(core.registers(), Register::lc0) != 0) {
+    return false;
+  }
+
+  start(7);
+  const auto bounded = core.run_until(8);
+  if (bounded.execution != ExecutionState::yielded ||
+      bounded.progress != blackfin::Progress{.instructions = 8, .cycles = 8} ||
+      core.registers().pc != load_address || reg(core.registers(), Register::lc0) != 5 ||
+      reg(core.registers(), Register::r0) != 3 || reg(core.registers(), Register::r2) != 2) {
+    return false;
+  }
+
+  // The next grant completes another turn, then the ordinary load reports the fault.
+  const auto fault = core.run(64);
+  const auto registers = core.registers();
+  return fault.execution == ExecutionState::fault &&
+         fault.fault ==
+             blackfin::Fault{.reason = blackfin::FaultReason::memory, .address = load_address} &&
+         core.progress() == blackfin::Progress{.instructions = 14, .cycles = 14} &&
+         registers.pc == load_address && reg(registers, Register::lc0) == 3 &&
+         reg(registers, Register::r0) == 5 && reg(registers, Register::r2) == mapped_words &&
+         reg(registers, Register::p1) == data_address + data.size();
+}
+
+bool check_mac_reduction_limits(blackfin::Core &grouped,
+                                blackfin::Core &exact,
+                                const Registers &initial,
+                                std::array<unsigned, 2> &reads,
+                                unsigned turns) {
+  constexpr auto vector_cycles = 16U * 3U;
+  const auto finish_cycles = 1U + (turns * 3U) + 1U;
+  for (const auto limit : {vector_cycles,
+                           vector_cycles + 1U,
+                           vector_cycles + 2U,
+                           (2U * vector_cycles) + 2U,
+                           finish_cycles + 1U}) {
+    reads = {};
+    grouped.reset(initial.pc);
+    exact.reset(initial.pc);
+    grouped.set_registers(initial);
+    exact.set_registers(initial);
+    blackfin::RunResult reference{};
+    while (exact.progress().cycles < limit) {
+      reference = exact.run(1);
+      if (reference.execution != ExecutionState::yielded) { break; }
+    }
+    const auto result = grouped.run_until(limit);
+    if (grouped.state() != exact.state() || result.fault != reference.fault ||
+        reads[0] != reads[1]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool admitted_mac_reduction(bool paged) {
+  // GNU as 2.42, -mcpu=bf531, section .text.mac_reduction in cycles.s.
+  constexpr auto code = std::to_array<std::uint8_t>(
+      {0xa2, 0xe0, 0x04, 0x20, 0x80, 0x90, 0x09, 0x90, 0x03, 0xc1, 0x01, 0x0a, 0x16, 0x31});
+  const std::array spans{
+      blackfin::CodeSpan{.address = mac_reduction_entry, .bytes = std::as_bytes(std::span(code))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image = blackfin::Core::compile({.identity = "mac-reduction", .variants = variants},
+                                             {.stop_before = std::nullopt,
+                                              .use_ram_page_table = paged});
+  if (!image) { return false; }
+
+  constexpr auto data_address = 0x8000U;
+  constexpr auto word = static_cast<unsigned>(sizeof(std::uint32_t));
+  constexpr auto window_words = 64U;
+  constexpr auto descending_word = window_words - 1U;
+  constexpr auto split_word = window_words / 2U;
+  constexpr auto crossing_word = split_word + 8U;
+  constexpr auto turns = 34U;
+  constexpr auto watch_word = 7U;
+  constexpr auto overflow_bit = 1U << 16;
+  constexpr auto sticky_bit = 1U << 17;
+  constexpr auto max_accumulator_extension = 0x7fU;
+  constexpr auto max_accumulator_word = 0xffffffffU;
+  constexpr auto sample_sign = 0x80008000U;
+  constexpr auto sample_mask = 0x7fff7fffU;
+  std::array<std::uint32_t, window_words> data{};
+  for (std::uint32_t i = 0; i < window_words; ++i) {
+    data[i] = sample_sign ^ ((i * sample_mask) & sample_mask);
+  }
+  const auto bytes = std::as_writable_bytes(std::span(data));
+  const auto observe = [](void *count, std::uint32_t, blackfin::MemoryWidth) noexcept {
+    ++*static_cast<unsigned *>(count);
+  };
+  constexpr auto watched_address = data_address + (watch_word * word);
+  const blackfin::MappedRange watch{.first = watched_address, .end = watched_address + word};
+  enum class Case : std::uint8_t { direct, observed, overflow, crossing, fault };
+  for (const auto test :
+       {Case::direct, Case::observed, Case::overflow, Case::crossing, Case::fault}) {
+    constexpr auto split = split_word * word;
+    const std::array memory{
+        blackfin::Ram{.first = data_address,
+                      .bytes = test == Case::crossing ? bytes.first(split) : bytes,
+                      .access_range = test == Case::observed ? &watch : nullptr},
+        blackfin::Ram{.first = data_address + split,
+                      .bytes = test == Case::crossing ? bytes.subspan(split) : bytes.last(0)}};
+    const auto regions = std::span(memory).first(test == Case::crossing ? 2U : 1U);
+    std::array<unsigned, 2> reads{};
+    const blackfin::Io grouped_io{.owner = reads.data(), .before_mapped_access = observe};
+    const blackfin::Io exact_io{.owner = &reads[1], .before_mapped_access = observe};
+    blackfin::Core grouped(blackfin::Memory::fixed_mapped(regions), &grouped_io);
+    blackfin::Core exact(blackfin::Memory::fixed_mapped(regions), &exact_io);
+    grouped.install(*image, 0);
+    exact.install(*image, 0);
+    grouped.reset(mac_reduction_entry);
+    auto registers = grouped.registers();
+    const auto set = [&](Register name, std::uint32_t value) {
+      registers.values[static_cast<std::size_t>(name)] = value;
+    };
+    const auto first = test == Case::crossing ? crossing_word : descending_word;
+    const auto second = test == Case::fault ? descending_word : 0U;
+    set(Register::p0, data_address + (first * word));
+    set(Register::p1, data_address + (second * word));
+    set(Register::p2, turns);
+    set(Register::astat, overflow_bit | sticky_bit);
+    if (test == Case::overflow) {
+      set(Register::a0x, max_accumulator_extension);
+      set(Register::a0w, max_accumulator_word);
+    }
+    if (!check_mac_reduction_limits(grouped, exact, registers, reads, turns)) { return false; }
+  }
+  return true;
+}
+
 bool guarded_loop_edge() {
   // GNU as 2.42, -mcpu=bf531, from .text.loop_edge in cycles.s.
   constexpr auto loop0_code =
@@ -891,7 +1055,8 @@ int main() {
       !counter_resume(*image) || !conditional_join(*image) || !extended_timing() ||
       !cycle_deadlines(*image, guarded_dsp_entry, signed_halfword_max) ||
       !guarded_dsp_loop(*image) || !guarded_call() || !guarded_direct_branches() ||
-      !store_pair_boundaries() || !guarded_loop_edge() || !local_jump_boundaries() ||
+      !store_pair_boundaries() || !guarded_loop_edge() || !admitted_loop_progress() ||
+      !admitted_mac_reduction(false) || !admitted_mac_reduction(true) || !local_jump_boundaries() ||
       !local_jumps() || !indirect_transfers() || !forward_targets()) {
     std::cerr << "Blackfin cycle-counter test failed\n";
     return EXIT_FAILURE;

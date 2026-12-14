@@ -110,6 +110,24 @@
 .Ledge_bottom:
   [P0] = R1;
 
+.section .text.loop_grant,"ax",@progbits
+  LSETUP (.Lgrant_top, .Lgrant_bottom) LC0 = P0;
+.Lgrant_top:
+  R0 += 1;
+  R1 = [P1++];
+.Lgrant_bottom:
+  R2 = R2 + R1;
+  NOP;
+
+.section .text.mac_reduction,"ax",@progbits
+  LSETUP (.Lreduce_top, .Lreduce_bottom) LC0 = P2;
+.Lreduce_top:
+  R0 = [P0--];
+  R1 = [P1++];
+.Lreduce_bottom:
+  A0 += R0.L * R1.H (IS);
+  R2 = ASTAT;
+
 .section .text.local_jump,"ax",@progbits
   JUMP.S .Lshort_join;
   R0 += 1;

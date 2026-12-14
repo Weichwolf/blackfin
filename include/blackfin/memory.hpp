@@ -8,6 +8,21 @@
 
 namespace blackfin {
 
+enum class MemoryWidth : std::uint8_t { byte = 1, halfword = 2, word = 4 };
+
+// Half-open guest byte range. An empty or reversed range matches no accesses.
+struct MappedRange {
+  std::uint32_t first{};
+  std::uint64_t end{};
+
+  [[nodiscard]] constexpr bool overlaps(std::uint32_t address, MemoryWidth width) const noexcept {
+    return address < end && first < end &&
+           first < std::uint64_t{address} + static_cast<std::uint32_t>(width);
+  }
+};
+
+using MappedWriteRange = MappedRange;
+
 // Addresses and sizes are byte based. The owner keeps the region descriptors
 // and backing storage alive while they are bound to a Core. Guest ranges are
 // disjoint. Aliases can refer to overlapping host spans.
@@ -18,6 +33,9 @@ struct Ram {
   bool writable{true};
   // Set to false for regions whose writes never need Io::on_mapped_write.
   bool notify_writes{true};
+  // Optional live range for Io::before_mapped_access. Keep the range alive
+  // while this mapping is bound and update its bounds on the Core owner thread.
+  const MappedRange *access_range{};
 };
 
 class Memory {
@@ -28,7 +46,7 @@ public:
   [[nodiscard]] static Memory window(Ram ram);
   [[nodiscard]] static Memory mapped(std::span<const Ram> regions);
   // Fixed mappings lend descriptors whose addresses, spans, permissions and write notification
-  // policy stay fixed until the owner binds another Memory.
+  // policy and access-range pointers stay fixed until the owner binds another Memory.
   [[nodiscard]] static Memory fixed_mapped(std::span<const Ram> regions);
   [[nodiscard]] std::span<const Ram> regions() const noexcept;
 
@@ -44,24 +62,11 @@ private:
   bool fixed_regions_{};
 };
 
-enum class MemoryWidth : std::uint8_t { byte = 1, halfword = 2, word = 4 };
-
 // The owner keeps both pointer targets alive and updates them on the Core thread.
 struct RegisterRead {
   std::uint32_t address{};
   const std::uint32_t *value{};
   const std::uint64_t *valid_until{};
-};
-
-// Half-open guest byte range used to restrict mapped write notifications.
-struct MappedWriteRange {
-  std::uint32_t first{};
-  std::uint64_t end{};
-
-  [[nodiscard]] constexpr bool overlaps(std::uint32_t address, MemoryWidth width) const noexcept {
-    return address < end && first < end &&
-           first < std::uint64_t{address} + static_cast<std::uint32_t>(width);
-  }
 };
 
 enum class Synchronization : std::uint8_t { core, system };
@@ -84,6 +89,9 @@ struct Io {
   // If present, notify only when a mapped write overlaps this live range.
   // The owner keeps it alive and updates it on the Core thread.
   const MappedWriteRange *mapped_write_range{};
+  // Runs before a valid mapped RAM access overlapping Ram::access_range.
+  // May update the backing bytes and live bounds before execution continues.
+  void (*before_mapped_access)(void *, std::uint32_t, MemoryWidth) noexcept {};
 };
 
 }

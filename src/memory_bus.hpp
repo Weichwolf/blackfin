@@ -16,6 +16,7 @@ public:
 
 private:
   [[nodiscard]] const Ram *find(std::uint32_t address, MemoryWidth width) const noexcept;
+  void observe_access(const Ram &ram, MemoryWidth width, std::uint32_t address) const noexcept;
   [[nodiscard]] bool
   read(MemoryWidth width, std::uint32_t address, std::uint32_t &value) const noexcept;
   [[nodiscard]] bool

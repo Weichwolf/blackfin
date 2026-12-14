@@ -174,6 +174,12 @@ struct CompileOptions {
   std::optional<std::uint32_t> stop_before;
   // Retain the encoded artifact alongside the linked native code.
   bool retain_artifact{};
+  // Use one address lookup per 64 KiB guest page to select a native RAM window.
+  // Pages shared by multiple eligible windows use the scalar memory bus.
+  bool use_ram_page_table{};
+  // Prepare the disjoint spans of each variant as one native function. The
+  // consumer must keep all spans of the installed variant valid until yield.
+  bool link_spans{};
 };
 
 struct PreparationError {

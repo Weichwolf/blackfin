@@ -6,11 +6,13 @@
 #include "memory_bus.hpp"
 #include "runtime.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <optional>
 #include <span>
 
 namespace {
@@ -195,24 +197,163 @@ bool pointer_modified_transfers() {
 bool stack_frames() {
   auto block = blackfin::PreparedBlock::prepare(entry, std::as_bytes(std::span(frames)));
   if (!block) { return false; }
-  State state{.registers = {.pc = entry}};
-  Memory memory;
+  State initial{.registers = {.pc = entry}};
   constexpr auto stack = 0x8280U;
   constexpr auto saved_frame = 0x8290U;
   constexpr auto saved_return = 0x2000U;
-  reg(state, Register::sp) = stack;
-  reg(state, Register::fp) = saved_frame;
-  reg(state, Register::rets) = saved_return;
-  reg(state, Register::r6) = 0x1020;
-  reg(state, Register::r7) = 0x3040;
-  reg(state, Register::p4) = 0x8090;
-  reg(state, Register::p5) = 0x8094;
-  return block->run(state, memory.bus()) == Stop::completed &&
-         state.registers.pc == entry + frames.size() && memory.reads == 6 &&
-         reg(state, Register::sp) == stack && reg(state, Register::fp) == saved_frame &&
-         reg(state, Register::rets) == saved_return && reg(state, Register::r6) == 0x1020 &&
-         reg(state, Register::r7) == 0x3040 && reg(state, Register::p4) == 0x8090 &&
-         reg(state, Register::p5) == 0x8094;
+  constexpr auto saved_r6 = 0x1020U;
+  constexpr auto saved_r7 = 0x3040U;
+  constexpr auto saved_p4 = 0x8090U;
+  constexpr auto saved_p5 = 0x8094U;
+  reg(initial, Register::sp) = stack;
+  reg(initial, Register::fp) = saved_frame;
+  reg(initial, Register::rets) = saved_return;
+  reg(initial, Register::r6) = saved_r6;
+  reg(initial, Register::r7) = saved_r7;
+  reg(initial, Register::p4) = saved_p4;
+  reg(initial, Register::p5) = saved_p5;
+  auto expected = initial.registers;
+  expected.pc += static_cast<std::uint32_t>(frames.size());
+
+  auto state = initial;
+  Memory memory;
+  if (block->run(state, memory.bus()) != Stop::completed || state.registers != expected ||
+      memory.reads != 6) {
+    return false;
+  }
+
+  std::array<std::byte, 0x400> storage{};
+  blackfin::MemoryBus mapped(blackfin::Memory::window({.first = base, .bytes = storage}), nullptr);
+  state = initial;
+  return block->run(state, mapped.bindings()) == Stop::completed && state.registers == expected &&
+         std::ranges::equal(std::as_bytes(std::span(memory.bytes)), storage);
+}
+
+bool stack_frame_partial_faults() {
+  const auto code_bytes = std::as_bytes(std::span(frames));
+  constexpr auto word_bytes = std::uint32_t{sizeof(std::uint32_t)};
+  constexpr auto original_frame = 0x8290U;
+  constexpr auto original_return = 0x12345678U;
+  constexpr auto original_stack = base + (2 * word_bytes);
+  constexpr auto mapped_address = base + word_bytes;
+  constexpr auto unlink_offset = 12U;
+  const auto link = blackfin::PreparedBlock::prepare(entry, code_bytes.first<word_bytes>());
+  const auto unlink =
+      blackfin::PreparedBlock::prepare(entry, code_bytes.subspan<unlink_offset, word_bytes>());
+  if (!link || !unlink) { return false; }
+
+  std::array<std::byte, word_bytes> storage{};
+  blackfin::MemoryBus mapped(blackfin::Memory::window({.first = mapped_address, .bytes = storage}),
+                             nullptr);
+  const auto bus = mapped.bindings();
+  State state{.registers = {.pc = entry}};
+  reg(state, Register::sp) = original_stack;
+  reg(state, Register::fp) = original_frame;
+  reg(state, Register::rets) = original_return;
+  const auto before = state.registers;
+  std::uint32_t stored{};
+  if (link->run(state, bus) != Stop::bus_fault || state.registers != before ||
+      state.progress.cycles != 0 ||
+      !bus.read(bus.context, MemoryWidth::word, mapped_address, stored) ||
+      stored != original_return) {
+    return false;
+  }
+
+  state = {.registers = before};
+  reg(state, Register::fp) = mapped_address;
+  auto after = before;
+  after.values[static_cast<std::size_t>(Register::fp)] = original_return;
+  return unlink->run(state, bus) == Stop::bus_fault && state.registers == after &&
+         state.progress.cycles == 0;
+}
+
+bool grouped_stack_push_fault(std::span<const std::uint8_t> bytes, Register saved) {
+  const std::array spans{blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(bytes)}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image =
+      blackfin::Core::compile({.identity = "stack-push-prefix", .variants = variants},
+                              {.stop_before = std::nullopt, .use_ram_page_table = true});
+  if (!image) { return false; }
+
+  struct WriteObservation {
+    blackfin::Core *core{};
+    std::uint32_t pc{};
+    std::uint64_t cycles{};
+    unsigned count{};
+  } observed;
+
+  const blackfin::Io io{.owner = &observed,
+                        .on_mapped_write = [](void *owner, std::uint32_t, MemoryWidth) noexcept {
+                          auto &write = *static_cast<WriteObservation *>(owner);
+                          write.pc = write.core->registers().pc;
+                          write.cycles = write.core->progress().cycles;
+                          ++write.count;
+                        }};
+  constexpr auto word_bytes = std::uint32_t{sizeof(std::uint32_t)};
+  constexpr auto transfer_address = entry + 2U;
+  constexpr auto original_stack = base + (2U * word_bytes);
+  std::array<std::byte, word_bytes> spilled{};
+  blackfin::Core core(blackfin::Memory::window({.first = base + word_bytes, .bytes = spilled}),
+                      &io);
+  observed.core = &core;
+  State state{.registers = {.pc = entry}};
+  reg(state, Register::sp) = original_stack;
+  reg(state, Register::fp) = base;
+  constexpr auto value = 0x12345678U;
+  reg(state, saved) = value;
+  core.set_registers(state.registers);
+  core.install(*image, 0);
+  const auto result = core.run(3);
+  state.registers.pc = transfer_address;
+  reg(state, Register::r0) = 1;
+  constexpr auto expected_bytes = std::to_array<std::byte>(
+      {std::byte{0x78}, std::byte{0x56}, std::byte{0x34}, std::byte{0x12}});
+  return result.fault == blackfin::Fault{.reason = blackfin::FaultReason::memory,
+                                         .address = transfer_address} &&
+         result.progress == blackfin::Progress{.instructions = 1, .cycles = 1} &&
+         core.registers() == state.registers && spilled == expected_bytes && observed.count == 1 &&
+         observed.pc == transfer_address && observed.cycles == 1;
+}
+
+bool grouped_stack_push_faults() {
+  // R0 = 1; LINK 12; R0 = 2;
+  constexpr auto frame =
+      std::to_array<std::uint8_t>({0x08, 0x60, 0x00, 0xe8, 0x03, 0x00, 0x10, 0x60});
+  // R0 = 1; [--SP] = (R7:6); R0 = 2;
+  constexpr auto registers = std::to_array<std::uint8_t>({0x08, 0x60, 0x70, 0x05, 0x10, 0x60});
+  return grouped_stack_push_fault(frame, Register::rets) &&
+         grouped_stack_push_fault(registers, Register::r6);
+}
+
+bool grouped_stack_pop_register_deadline() {
+  // R0 = 1; ASTAT = [SP++]; R0 = 2;
+  constexpr auto bytes = std::to_array<std::uint8_t>({0x08, 0x60, 0x26, 0x01, 0x10, 0x60});
+  const auto block = blackfin::PreparedBlock::prepare(entry, std::as_bytes(std::span(bytes)));
+  if (!block) { return false; }
+
+  constexpr auto condition = 1U << 5U;
+  constexpr auto snapshot = 0U;
+  constexpr auto deadline = std::uint64_t{1};
+  State state{.registers = {.pc = entry}};
+  reg(state, Register::sp) = base;
+  const blackfin::Io io{
+      .owner = &state,
+      .read =
+          [](void *owner, std::uint32_t address, MemoryWidth width, std::uint32_t &value) noexcept {
+            const auto &current = *static_cast<State *>(owner);
+            if (address != base || width != MemoryWidth::word ||
+                current.progress.cycles != deadline || current.registers.pc != entry + 2U) {
+              return false;
+            }
+            value = condition;
+            return true;
+          },
+      .register_reads = {
+          {{}, {}, {.address = base, .value = &snapshot, .valid_until = &deadline}}}};
+  blackfin::MemoryBus memory(blackfin::Memory::external(), &io);
+  return block->run(state, memory.bindings()) == Stop::completed &&
+         reg(state, Register::astat) == condition && reg(state, Register::r0) == 2 &&
+         reg(state, Register::sp) == base + sizeof(std::uint32_t);
 }
 
 bool mapped_transfer_widths() {
@@ -341,8 +482,9 @@ bool mapped_bounds() {
 
 int main() try {
   if (!scalar_transfers() || !load_faults() || !pointer_modified_transfers() || !stack_frames() ||
-      !mapped_transfer_widths() || !mapped_write_notification() || !mapped_window_rebind() ||
-      !mapped_bounds()) {
+      !stack_frame_partial_faults() || !grouped_stack_push_faults() ||
+      !grouped_stack_pop_register_deadline() || !mapped_transfer_widths() ||
+      !mapped_write_notification() || !mapped_window_rebind() || !mapped_bounds()) {
     std::cerr << "Incorrect memory transfer, scalar branch or stack-frame behavior\n";
     return EXIT_FAILURE;
   }
