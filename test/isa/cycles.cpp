@@ -27,7 +27,7 @@ constexpr auto guarded_dsp_entry = 0x1b00U;
 constexpr auto loop_grant_entry = 0x1d00U;
 constexpr auto mac_reduction_entry = 0x1e00U;
 constexpr auto signed_halfword_max = 0x7fffU;
-constexpr auto long_loop_padding = 32U;
+constexpr std::size_t long_loop_padding = 32;
 
 // GNU as 2.42, -mcpu=bf531, from cycles.s. Omit the alignment NOP.
 constexpr auto code = std::to_array<std::uint8_t>(
@@ -616,7 +616,7 @@ bool resumed_loop_bottom(const blackfin::NativeImage &image) {
   return true;
 }
 
-template <unsigned Padding> bool admitted_loop_progress(bool paged = false) {
+template <std::size_t Padding> bool admitted_loop_progress(bool paged = false) {
   // GNU as 2.42, -mcpu=bf531, section .text.loop_grant in cycles.s.
   // Insert aligned NOPs before the load and advance the LSETUP bottom by the same amount.
   constexpr auto setup = std::to_array<std::uint8_t>({0xa2, 0xe0, 0x04, 0x00, 0x08, 0x64});

@@ -2193,3 +2193,12 @@ kernels with the cycle counter off and on, including all 13,209 K6
 interrupts. The earlier CPU12 and DSP56300 K2 results on this host were
 130.75 and 12.54 ms, respectively, with the numeric formats and settings
 listed in the shared comparison.
+
+Replay SR-18 firmware 1.02 from the same dense 2,413-message MIDI capture
+at 44.1 kHz in 64-frame periods. Each build preloads its own artifacts and
+uses the same five linked regions. All four measured runs match 494,208
+stereo frames bit for bit and preserve all 7,722 guest state samples.
+No blocks compile during the measured interval. The two control render
+p99 timings are 2.123 and 2.385 ms. The two revised timings are 2.391 and
+2.467 ms. This replay shows no SR-18 throughput improvement from the
+wider loop grant.
