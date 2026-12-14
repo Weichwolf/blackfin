@@ -206,6 +206,13 @@ half-open guest byte range. Both write paths read the current bounds on the
 core thread. The range can follow the active prepared span and include the
 last byte of the guest address space.
 
+The owner can give a RAM window a live `Ram::access_range` for
+`Io::before_mapped_access`. The callback runs before each valid read or write
+that overlaps the range, with the core at the instruction's access cycle.
+The owner can update backing bytes and range bounds from the callback.
+Native instruction groups retire their prefix before retrying a watched
+access individually.
+
 The core can lower a load or store to a native memory instruction when its
 complete width fits in one of the first three eligible RAM views. The views
 select readable and writable regions separately. A single borrowed window or

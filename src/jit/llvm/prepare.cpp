@@ -1607,6 +1607,7 @@ llvm::Value *Lowering::ram_position(llvm::Value *windows,
   constexpr auto window_count = RamWindows{}.size();
   auto *const selected = join.CreatePHI(pointer, window_count);
   if (notify != nullptr) { *notify = join.CreatePHI(builder_.getInt8Ty(), window_count); }
+  auto *const miss = llvm::BasicBlock::Create(context, "ram.miss", function_);
   for (std::size_t index = 0; index < window_count; ++index) {
     const auto window_offset = sizeof(RamWindow) * index;
     const auto member = [this, windows, window_offset](std::size_t offset) {
@@ -1623,18 +1624,43 @@ llvm::Value *Lowering::ram_position(llvm::Value *windows,
             : builder_.CreateAnd(builder_.CreateICmpUGE(limit, builder_.getInt32(size)),
                                  builder_.CreateICmpULE(
                                      offset, builder_.CreateSub(limit, builder_.getInt32(size))));
-    auto *const matched = llvm::BasicBlock::Create(context, "ram.address", function_);
-    auto *const next = llvm::BasicBlock::Create(context, "ram.check", function_);
+    auto *const matched = llvm::BasicBlock::Create(context, "ram.matched", function_);
+    auto *const next = index + 1 == window_count
+                           ? miss
+                           : llvm::BasicBlock::Create(context, "ram.check", function_);
+    auto *const watch = llvm::BasicBlock::Create(context, "ram.watch.access", function_);
+    auto *const check_first = llvm::BasicBlock::Create(context, "ram.access.first", function_);
+    auto *const direct = llvm::BasicBlock::Create(context, "ram.address", function_);
     builder_.CreateCondBr(inside, matched, next);
     builder_.SetInsertPoint(matched);
+    auto *const range = builder_.CreateLoad(pointer, member(offsetof(RamWindow, access_range)));
+    builder_.CreateCondBr(builder_.CreateIsNull(range), direct, watch);
+    const auto field = [this, range](std::size_t member_offset) {
+      return builder_.CreateInBoundsGEP(
+          builder_.getInt8Ty(), range, builder_.getInt64(member_offset));
+    };
+    builder_.SetInsertPoint(watch);
+    auto *const wide = builder_.getInt64Ty();
+    auto *const start = builder_.CreateZExt(address, wide);
+    auto *const end = builder_.CreateLoad(wide, field(offsetof(MappedRange, end)));
+    builder_.CreateCondBr(builder_.CreateICmpULT(start, end), check_first, direct);
+    builder_.SetInsertPoint(check_first);
+    auto *const watch_start =
+        builder_.CreateZExt(builder_.CreateLoad(bounds, field(offsetof(MappedRange, first))), wide);
+    auto *const overlaps = builder_.CreateAnd(
+        builder_.CreateICmpULT(watch_start, end),
+        builder_.CreateICmpULT(watch_start, builder_.CreateAdd(start, builder_.getInt64(size))));
+    // A grouped instruction can retry on the scalar path at the access cycle.
+    builder_.CreateCondBr(overlaps, miss, direct);
+    builder_.SetInsertPoint(direct);
     auto *const base = builder_.CreateLoad(pointer, member(offsetof(RamWindow, bytes)));
     auto *const position = builder_.CreateGEP(
         builder_.getInt8Ty(), base, builder_.CreateZExt(offset, builder_.getInt64Ty()));
-    selected->addIncoming(position, matched);
+    selected->addIncoming(position, direct);
     if (notify != nullptr) {
       (*notify)->addIncoming(
           builder_.CreateLoad(builder_.getInt8Ty(), member(offsetof(RamWindow, notify_writes))),
-          matched);
+          direct);
     }
     builder_.CreateBr(&hit);
     builder_.SetInsertPoint(next);

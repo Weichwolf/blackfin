@@ -1121,6 +1121,88 @@ bool check_mapped_write_range() {
   return true;
 }
 
+bool check_mapped_access_range() {
+  // R0 = 1; [P0++] = R0; [P0] = R0; R1 = [P1];
+  constexpr auto code =
+      std::to_array<std::uint8_t>({0x08, 0x60, 0x00, 0x92, 0x00, 0x93, 0x09, 0xa0});
+  const std::array spans{
+      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(code))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image = blackfin::Core::compile({.identity = "mapped-access", .variants = variants});
+  if (!image) { return false; }
+
+  struct Observation {
+    std::uint32_t address;
+    blackfin::MemoryWidth width;
+    std::uint64_t cycle;
+    std::byte old_value;
+    bool operator==(const Observation &) const = default;
+  };
+
+  struct Observer {
+    blackfin::Core *core{};
+    std::array<std::byte, 8> bytes{};
+    std::array<Observation, 2> observations{};
+    std::size_t count{};
+    blackfin::MappedRange range{};
+  } observer;
+
+  constexpr auto replacement = 0xa5U;
+  const blackfin::Io io{
+      .owner = &observer,
+      .before_mapped_access =
+          [](void *owner, std::uint32_t address, blackfin::MemoryWidth width) noexcept {
+            auto &state = *static_cast<Observer *>(owner);
+            if (state.count == state.observations.size() || address != ram_address) {
+              std::abort();
+            }
+            state.observations[state.count++] = {.address = address,
+                                                 .width = width,
+                                                 .cycle = state.core->progress().cycles,
+                                                 .old_value = state.bytes.front()};
+            state.bytes.front() = std::byte{replacement};
+            // Change a live bound while this native image is running.
+            state.range = {.first = ram_address, .end = ram_address + 1};
+          }};
+  const std::array regions{blackfin::Ram{.first = ram_address,
+                                         .bytes = observer.bytes,
+                                         .notify_writes = false,
+                                         .access_range = &observer.range}};
+  constexpr std::array expected{Observation{.address = ram_address,
+                                            .width = blackfin::MemoryWidth::word,
+                                            .cycle = 1,
+                                            .old_value = std::byte{0}},
+                                Observation{.address = ram_address,
+                                            .width = blackfin::MemoryWidth::word,
+                                            .cycle = 3,
+                                            .old_value = std::byte{1}}};
+  for (const auto memory :
+       {blackfin::Memory::mapped(regions), blackfin::Memory::fixed_mapped(regions)}) {
+    blackfin::Core core(memory, &io);
+    core.install(*image, 0);
+    for (const auto active : {true, false}) {
+      observer = {.core = &core,
+                  .range = {.first = ram_address + 3, .end = ram_address + (active ? 4 : 3)}};
+      core.reset(entry);
+      auto registers = core.registers();
+      reg(registers, Register::p0) = ram_address;
+      reg(registers, Register::p1) = ram_address;
+      core.set_registers(registers);
+      const auto result = core.run(5);
+      registers = core.registers();
+      if (result.execution != ExecutionState::transfer ||
+          result.progress != blackfin::Progress{.instructions = 4, .cycles = 4} ||
+          observer.count != (active ? expected.size() : 0) ||
+          (active && observer.observations != expected) ||
+          reg(registers, Register::r1) != (active ? replacement : 1U) ||
+          observer.bytes[4] != std::byte{1}) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 bool check_mixed_width_entries() {
   constexpr auto word_boundary = 128U;
   constexpr auto long_start = word_boundary - 2;
@@ -1330,8 +1412,8 @@ int main() try {
       !check_overlapping_lookup(blackfin::CodeSelection::basic_blocks) ||
       !check_overlapping_lookup(blackfin::CodeSelection::extended_blocks) ||
       !check_fixed_write_notification() || !check_mapped_write_range() ||
-      !check_mixed_width_entries() || !check_external_interrupt_before_resuming() ||
-      !check_interrupt_latched_by_read()) {
+      !check_mapped_access_range() || !check_mixed_width_entries() ||
+      !check_external_interrupt_before_resuming() || !check_interrupt_latched_by_read()) {
     std::cerr << "Blackfin public Core or Memory contract failed\n";
     return EXIT_FAILURE;
   }

@@ -111,6 +111,8 @@ void MemoryBus::set_memory(Memory memory) noexcept {
     const auto length = static_cast<std::uint32_t>(std::min(end, first_core_mmr) - region.first);
     const RamWindow window{
         .bytes = region.bytes.data(),
+        .access_range =
+            io_ != nullptr && io_->before_mapped_access != nullptr ? region.access_range : nullptr,
         .first = region.first,
         .end_offsets = {length, length >= 2 ? length - 1 : 0, length >= 4 ? length - 3 : 0},
         .notify_writes = region.notify_writes};
@@ -143,6 +145,15 @@ const Ram *MemoryBus::find(std::uint32_t address, MemoryWidth width) const noexc
   return nullptr;
 }
 
+void MemoryBus::observe_access(const Ram &ram,
+                               MemoryWidth width,
+                               std::uint32_t address) const noexcept {
+  if (ram.access_range != nullptr && ram.access_range->overlaps(address, width) && io_ != nullptr &&
+      io_->before_mapped_access != nullptr) {
+    io_->before_mapped_access(io_->owner, address, width);
+  }
+}
+
 bool MemoryBus::read(MemoryWidth width,
                      std::uint32_t address,
                      std::uint32_t &value) const noexcept {
@@ -154,6 +165,7 @@ bool MemoryBus::read(MemoryWidth width,
   const auto offset = static_cast<std::size_t>(address - region->first);
   const auto size = static_cast<std::size_t>(width);
   if (size > region->bytes.size() - offset) { return false; }
+  observe_access(*region, width, address);
   const auto *const source = region->bytes.data() + offset;
   switch (width) {
     case MemoryWidth::byte: value = std::to_integer<std::uint8_t>(*source); break;
@@ -174,6 +186,7 @@ bool MemoryBus::write(MemoryWidth width,
   const auto offset = static_cast<std::size_t>(address - region->first);
   const auto size = static_cast<std::size_t>(width);
   if (size > region->bytes.size() - offset) { return false; }
+  observe_access(*region, width, address);
   auto *const destination = region->bytes.data() + offset;
   switch (width) {
     case MemoryWidth::byte: *destination = static_cast<std::byte>(value); break;
