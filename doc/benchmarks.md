@@ -2168,3 +2168,47 @@ blocks. All PCM and guest progress match. Median render time
 falls from 1.868–1.871 ms to 1.685–1.696 ms. The 99th percentile
 ranges overlap at 2.894–3.228 ms and 2.693–3.074 ms respectively.
 The candidate still exceeds the 1.451 ms budget in most periods.
+
+## Longer hardware loop grants
+
+The four-stage K2 biquad uses a 50-instruction hardware loop. The test
+build increased the limit from 32 to 64 eligible instructions per
+straight-line turn with the existing instruction, cycle, interrupt and
+RAM checks. A test fixture exercised a 35-instruction turn, a deadline
+that stopped before its load and a later load fault with both RAM lookup
+modes.
+
+Compare Release builds against `9018f4c` on logical CPU 3 with the same
+host and compiler as above. Use two alternating pairs and report the
+mean of both three-execution medians for each build.
+
+| K2 biquads | Before | With longer grants |
+| --- | ---: | ---: |
+| Execution time | 35.54 ms | 28.75 ms |
+| Host instructions per guest instruction | 11.879 | 8.473 |
+| Native text | 40,480 bytes | 46,720 bytes |
+
+K1 and K3–K6 have identical native sizes and retired host instruction
+counts. Full runs preserve the output and nominal progress of all six
+kernels with the cycle counter off and on, including all 13,209 K6
+interrupts. The earlier CPU12 and DSP56300 K2 results on this host were
+130.75 and 12.54 ms, respectively, with the numeric formats and settings
+listed in the shared comparison.
+
+Replay SR-18 firmware 1.02 from the same dense 2,413-message MIDI capture
+at 44.1 kHz in 64-frame periods. Each build preloads its own artifacts and
+uses the same five linked regions. All four measured runs match 494,208
+stereo frames bit for bit and preserve all 7,722 guest state samples.
+No blocks compile during the measured interval. The two control render
+p99 timings are 2.123 and 2.385 ms. The two revised timings are 2.391 and
+2.467 ms. In a separate pair with matching inventories of 4,062 cached
+artifacts, total render time is 9.956 s before and 9.752 s after. The
+same pair gives 2.362 and 1.997 ms at p99. The timing varies across
+the series and remains above the 1.451 ms period budget.
+
+In two live pairs with the matched cache inventories, the control uses
+1.937–1.942 ms at p99 and misses 1,444–1,608 periods. The revised build
+uses 2.066–2.141 ms at p99 and misses 2,232–2,569 periods. Both builds
+have JACK XRuns and one capture per build receives fewer than the 2,413
+sent MIDI messages. Keep the 32-instruction limit because the longer
+grants cause more missed periods in both live comparisons.
