@@ -483,12 +483,15 @@ RunResult Core::run_with_limit(std::uint64_t instruction_budget,
          state.progress.cycles - initial_cycles < cycle_budget) {
     const auto address = state.registers.pc;
     const auto *span = core.installed == nullptr ? nullptr : core.installed->find(address);
-    if (span == nullptr || !span->accepts_entry(address)) {
+    const bool preinstalled = span != nullptr && span->accepts_entry(address);
+    if (!preinstalled) {
       if (!core.resolve_entry(address, lookup, span)) { break; }
       if (span == nullptr) { continue; } // An interrupt redirected the PC.
     }
     const auto cycles_left = cycle_budget - (state.progress.cycles - initial_cycles);
-    const auto stop = span->block.run_entered(execution, remaining, core.yield, cycles_left);
+    // Resolving an uncovered entry already checks events at this boundary.
+    const auto stop =
+        span->block.run_entered(execution, remaining, core.yield, cycles_left, preinstalled);
     if (stop == Stop::completed) { continue; }
     if (stop == Stop::idle) {
       state.execution = ExecutionState::waiting;

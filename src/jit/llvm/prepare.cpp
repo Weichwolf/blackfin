@@ -2730,17 +2730,19 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
 }
 
 void Lowering::instructions(std::uint32_t address, std::span<const Instruction> decoded) {
-  // Interior entries resume in the scalar path. Give loop back edges their own guard.
-  std::unordered_set<std::uint32_t> loop_heads;
+  // A known branch target can enter its own guard. Other interior entries use scalar code.
+  std::unordered_set<std::uint32_t> guard_entries;
   auto pc = address;
   for (const auto &op : decoded) {
     if (const auto *loop = std::get_if<LoopSetup>(&op.operation)) {
-      loop_heads.insert(pc + loop->top_offset);
+      guard_entries.insert(pc + loop->top_offset);
       loop_edges_.push_back(
           {.bottom = pc + loop->bottom_offset, .top = pc + loop->top_offset, .index = loop->index});
-    } else if (const auto *branch = std::get_if<ConditionalBranch>(&op.operation)) {
-      if (branch->displacement < 0) {
-        loop_heads.insert(pc + static_cast<std::uint32_t>(branch->displacement));
+    } else if (const auto *conditional = std::get_if<ConditionalBranch>(&op.operation)) {
+      guard_entries.insert(pc + static_cast<std::uint32_t>(conditional->displacement));
+    } else if (const auto *branch = std::get_if<Branch>(&op.operation)) {
+      if (const auto *relative = std::get_if<std::int32_t>(&branch->target)) {
+        guard_entries.insert(pc + static_cast<std::uint32_t>(*relative));
       }
     }
     pc += static_cast<std::uint32_t>(op.size_bytes);
@@ -2760,7 +2762,7 @@ void Lowering::instructions(std::uint32_t address, std::span<const Instruction> 
         break;
       }
       pc += static_cast<std::uint32_t>(decoded[i - 1].size_bytes);
-      if (loop_heads.contains(pc)) { count = i; }
+      if (guard_entries.contains(pc)) { count = i; }
     }
     if (count >= 2) {
       address = guarded_run(address, decoded.first(count));
