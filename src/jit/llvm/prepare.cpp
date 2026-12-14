@@ -1667,7 +1667,11 @@ llvm::Value *Lowering::ram_position(llvm::Value *windows,
     auto *const watch = llvm::BasicBlock::Create(context, "ram.watch.access", function_);
     auto *const check_first = llvm::BasicBlock::Create(context, "ram.access.first", function_);
     auto *const direct = llvm::BasicBlock::Create(context, "ram.address", function_);
-    builder_.CreateCondBr(inside, matched, next);
+    if (use_ram_page_table_) {
+      probable_branch(inside, matched, next);
+    } else {
+      builder_.CreateCondBr(inside, matched, next);
+    }
     builder_.SetInsertPoint(matched);
     auto *const range = builder_.CreateLoad(pointer, member(offsetof(RamWindow, access_range)));
     builder_.CreateCondBr(builder_.CreateIsNull(range), direct, watch);
@@ -1679,7 +1683,7 @@ llvm::Value *Lowering::ram_position(llvm::Value *windows,
     auto *const wide = builder_.getInt64Ty();
     auto *const start = builder_.CreateZExt(address, wide);
     auto *const end = builder_.CreateLoad(wide, field(offsetof(MappedRange, end)));
-    builder_.CreateCondBr(builder_.CreateICmpULT(start, end), check_first, direct);
+    probable_branch(builder_.CreateICmpUGE(start, end), direct, check_first);
     builder_.SetInsertPoint(check_first);
     auto *const watch_start =
         builder_.CreateZExt(builder_.CreateLoad(bounds, field(offsetof(MappedRange, first))), wide);
@@ -1687,7 +1691,7 @@ llvm::Value *Lowering::ram_position(llvm::Value *windows,
         builder_.CreateICmpULT(watch_start, end),
         builder_.CreateICmpULT(watch_start, builder_.CreateAdd(start, builder_.getInt64(size))));
     // A grouped instruction can retry on the scalar path at the access cycle.
-    builder_.CreateCondBr(overlaps, miss, direct);
+    probable_branch(builder_.CreateNot(overlaps), direct, miss);
     builder_.SetInsertPoint(direct);
     auto *const base = builder_.CreateLoad(pointer, member(offsetof(RamWindow, bytes)));
     auto *const position = builder_.CreateGEP(
@@ -1762,14 +1766,14 @@ void Lowering::store_memory(llvm::Value *address,
   auto *const start = builder_.CreateZExt(address, wide);
   auto *const end = builder_.CreateLoad(wide, bounds(offsetof(MappedWriteRange, end)));
   auto *const check_first = llvm::BasicBlock::Create(context, "ram.watch.first", function_);
-  builder_.CreateCondBr(builder_.CreateICmpULT(start, end), check_first, done);
+  probable_branch(builder_.CreateICmpUGE(start, end), done, check_first);
   builder_.SetInsertPoint(check_first);
   auto *const first = builder_.CreateZExt(
       builder_.CreateLoad(word, bounds(offsetof(MappedWriteRange, first))), wide);
   auto *const write_end = builder_.CreateAdd(start, builder_.getInt64(size));
   auto *const overlaps = builder_.CreateAnd(builder_.CreateICmpULT(first, end),
                                             builder_.CreateICmpULT(first, write_end));
-  builder_.CreateCondBr(overlaps, check_callback, done);
+  probable_branch(builder_.CreateNot(overlaps), done, check_callback);
   builder_.SetInsertPoint(check_callback);
   auto *const callback = builder_.CreateLoad(pointer, binding(offsetof(Io, on_mapped_write)));
   builder_.CreateCondBr(builder_.CreateIsNotNull(callback), notify, done);
