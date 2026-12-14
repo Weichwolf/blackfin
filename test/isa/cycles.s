@@ -110,6 +110,15 @@
 .Ledge_bottom:
   [P0] = R1;
 
+.section .text.loop_grant,"ax",@progbits
+  LSETUP (.Lgrant_top, .Lgrant_bottom) LC0 = P0;
+.Lgrant_top:
+  R0 += 1;
+  R1 = [P1++];
+.Lgrant_bottom:
+  R2 = R2 + R1;
+  NOP;
+
 .section .text.local_jump,"ax",@progbits
   JUMP.S .Lshort_join;
   R0 += 1;

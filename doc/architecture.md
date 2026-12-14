@@ -161,8 +161,16 @@ Entry inside the run and a guard that fails both use individual
 instruction retirement.
 
 Lowering starts a new run at hardware loop tops and at destinations of
-backward conditional branches in the decoded span. This lets a returning
-iteration use the guard again. Runs end at decoded hardware loop bottoms.
+backward conditional branches in the decoded span. A returning iteration
+can enter that run directly. Runs end at decoded hardware loop bottoms.
+For a straight-line hardware loop, the native entry can admit several
+complete turns with one check of the live loop registers, interrupt state,
+instruction budget and cycle deadlines. Direct RAM accesses still check
+their addresses. An observed or unmapped access retires the completed
+turns and preceding instructions before retrying at the exact guest PC.
+When the allowance runs out, the ordinary guarded run can execute the
+remaining instructions up to the next deadline.
+
 At a decoded bottom, the first matching `LSETUP` predicts the loop
 index. If the live bottom matches the PC and its count exceeds one,
 loop 1 can repeat immediately. Loop 0 can do so only when `LB1` differs

@@ -21,6 +21,29 @@ K6 includes deadline calls and all 13,209 checked IVG10 deliveries. The
 measurements describe standalone core workloads on this host. Firmware and
 audio deadlines use consumer-specific tests.
 
+## Hardware loop grants
+
+Compare with `7b3f1c1` in two alternating Release pairs on logical CPU 3.
+Each time is the mean of the two runs' three-execution medians. Host
+instructions per guest instruction agree across both runs to the precision
+shown. The benchmark uses the same inputs and guest code in both builds.
+
+| Kernel | Before (ms) | With loop grants (ms) | Host instructions / guest before | Host instructions / guest with loop grants |
+| --- | ---: | ---: | ---: | ---: |
+| K1 FIR | 86.14 | 65.54 | 33.354 | 24.024 |
+| K2 biquads | 35.46 | 36.13 | 12.285 | 12.285 |
+| K3 FFT | 13.75 | 10.86 | 15.810 | 11.602 |
+| K4 indirect control | 17.10 | 17.18 | 12.803 | 12.803 |
+| K5 checked copy | 21.05 | 14.65 | 34.664 | 23.006 |
+| K6 FIR with deadlines and interrupts | 94.84 | 72.54 | 34.635 | 25.717 |
+
+The normal and cycle-counter-enabled full checks reproduce each kernel's
+output, instruction and cycle totals, and all 13,209 K6 interrupts. The new
+cycle fixture also checks a partial turn at a deadline and a load fault
+after several completed turns. The generated FFT grows from 33,248 to
+40,352 native bytes. K2 and K4 retain their host instruction counts and
+native sizes.
+
 ## Guarded RAM loads
 
 Two alternating Release pairs on the same host and logical CPU 0
