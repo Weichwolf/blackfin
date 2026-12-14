@@ -63,6 +63,30 @@ DSP56300 uses Q1.23 with direct memory bindings and numeric mode-zero
 regions. K6 schedules bounds and interrupts in the guest core's cycle
 domain, so the count and cost of those events vary by architecture.
 
+## Vector MAC reduction and accumulator bounds
+
+Compare against `ee6a5d0` on the same i5-1135G7 and logical CPU 3 using
+two alternating Release pairs. Each time is the mean of two three-run
+medians. The core reduces 16 eligible signed integer MAC turns together.
+Within guarded groups it also uses bounds from preceding DSP operations
+to avoid redundant accumulator saturation checks.
+
+| Kernel | Before (ms) | Revised (ms) | Host instructions / guest before | Host instructions / guest revised |
+| --- | ---: | ---: | ---: | ---: |
+| K1 FIR | 65.39 | 14.32 | 24.024 | 4.461 |
+| K2 biquads | 36.19 | 35.52 | 12.285 | 11.879 |
+| K3 FFT | 10.83 | 9.87 | 11.602 | 9.935 |
+| K4 indirect control | 17.52 | 17.99 | 12.803 | 12.803 |
+| K5 checked copy | 14.65 | 15.72 | 23.006 | 23.006 |
+| K6 FIR with deadlines and interrupts | 75.97 | 35.81 | 25.717 | 9.939 |
+
+K1 and K6 native text grows from 27,432 to 28,896 bytes. The full
+kernel checks preserve outputs, architectural progress and all 13,209
+K6 interrupts with the architectural cycle counter disabled and enabled.
+The cycle fixture compares the vector path against single stepping for
+deadline tails, watched and cross-window reads, overflows and memory faults
+with both memory lookup modes.
+
 ## Guarded RAM loads
 
 Two alternating Release pairs on the same host and logical CPU 0

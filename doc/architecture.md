@@ -181,6 +181,22 @@ PC against the top from `LSETUP`. Matching PCs take a direct edge.
 Changing the loop registers or sharing the bottom can select another
 destination, which still goes through normal PC dispatch.
 
+The compiler tracks signed accumulator widths within guarded instruction
+runs and within a single loop turn. A bound from a narrow producer can
+eliminate a saturation comparison. Direct writes to an accumulator part
+and memory stores discard the affected bounds. An interior entry starts
+with the architectural 40-bit bounds.
+
+When a hardware loop reads two linear word streams and feeds those
+operands to one signed integer MAC, the compiler can reduce 16 complete
+turns as a vector. Both spans must be aligned, directly readable and
+free of overlapping access observers. The current accumulator must have
+enough headroom for the largest possible intermediate sum. After the
+reduction the core publishes the last loaded registers, updated pointers,
+accumulator and overflow state with the exact instruction and cycle counts.
+Other cases execute the ordinary checked loop, including its exact tail
+at a deadline. [Blackfin programming reference, multiply accumulators](https://www.analog.com/media/en/dsp-documentation/processor-manuals/Blackfin_pgr_rev2.2.pdf#page=95)
+
 With `CompileOptions::link_spans`, the compiler lowers the disjoint spans
 of each variant into one native function. Direct branches between spans
 can enter their target directly. Indirect branches use the function's

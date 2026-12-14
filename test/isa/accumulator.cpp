@@ -360,6 +360,42 @@ bool mixed_arithmetic(const blackfin::NativeImage &image) {
   return verify();
 }
 
+bool grouped_mixed_arithmetic(const blackfin::NativeImage &image) {
+  constexpr auto instruction_bytes = 4U;
+  constexpr auto instructions = mixed.size() / instruction_bytes;
+  constexpr auto sign_edge = 0x80008000U;
+  constexpr auto unsigned_edge = 0xffffffffU;
+  constexpr auto positive_extension = 0x7fU;
+  constexpr auto negative_extension = 0x80U;
+  constexpr auto accumulator_sticky = 0x000a0000U;
+  blackfin::Core grouped;
+  blackfin::Core stepped;
+  grouped.install(image, 0);
+  stepped.install(image, 0);
+  for (const auto source : {0U, 0x7fff7fffU, sign_edge, unsigned_edge}) {
+    for (std::size_t entry = 0; entry < instructions; ++entry) {
+      for (std::size_t count = 1; count <= instructions - entry; ++count) {
+        auto registers =
+            Registers{.pc = mixed_entry + static_cast<std::uint32_t>(entry * instruction_bytes)};
+        reg(registers, Register::r0) = source;
+        // Interior entries can have arbitrary accumulators and sticky flags.
+        reg(registers, Register::a0w) = max_word;
+        reg(registers, Register::a0x) = positive_extension;
+        reg(registers, Register::a1x) = negative_extension;
+        reg(registers, Register::astat) = overflow_with_sticky | accumulator_sticky;
+        stepped.reset(registers.pc);
+        grouped.reset(registers.pc);
+        stepped.set_registers(registers);
+        grouped.set_registers(registers);
+        for (std::size_t i = 0; i < count; ++i) { static_cast<void>(stepped.run(1)); }
+        static_cast<void>(grouped.run(count));
+        if (grouped.state() != stepped.state()) { return false; }
+      }
+    }
+  }
+  return true;
+}
+
 bool signed_accumulator_limits(const blackfin::NativeImage &image) {
   blackfin::Core core;
   core.install(image, 0);
@@ -686,10 +722,10 @@ int main() {
   const auto image = blackfin::Core::compile({.identity = "accumulator", .variants = variants});
   if (!image || !register_moves(*image) || !fullword_writeback(*image) ||
       !bundle_execution(*image) || !dual_and_limits(*image) || !parts_and_rounding(*image) ||
-      !mixed_arithmetic(*image) || !signed_accumulator_limits(*image) ||
-      !add_without_extraction(*image) || !redundant_sign_bits(*image) ||
-      !signed_integer_mac(*image) || !check_unsigned_integer_mac(*image) ||
-      !check_unsigned_truncation(*image)) {
+      !mixed_arithmetic(*image) || !grouped_mixed_arithmetic(*image) ||
+      !signed_accumulator_limits(*image) || !add_without_extraction(*image) ||
+      !redundant_sign_bits(*image) || !signed_integer_mac(*image) ||
+      !check_unsigned_integer_mac(*image) || !check_unsigned_truncation(*image)) {
     std::cerr << "Blackfin accumulator test failed\n";
     return EXIT_FAILURE;
   }

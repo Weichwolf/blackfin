@@ -243,6 +243,55 @@ Register loop_register(Register first, unsigned index) noexcept {
   return static_cast<Register>(static_cast<unsigned>(first) + index);
 }
 
+constexpr auto reduction_turns = 16U;
+constexpr auto reduction_word_bytes = static_cast<unsigned>(MemoryWidth::word);
+constexpr auto reduction_span = reduction_turns * reduction_word_bytes;
+
+struct MacReduction {
+  std::array<Load, 2> streams;
+  unsigned index;
+  MacLane lane;
+};
+
+struct ReductionStream {
+  llvm::Value *position;
+  llvm::Value *cursor;
+};
+
+std::optional<MacReduction> mac_reduction(std::span<const Instruction> body) {
+  if (body.size() != 3 || std::ranges::any_of(body, [](const Instruction &instruction) {
+        return instruction.memory_slots.has_value();
+      })) {
+    return {};
+  }
+  const auto *const first = std::get_if<Load>(&body[0].operation);
+  const auto *const second = std::get_if<Load>(&body[1].operation);
+  const auto *const mac = std::get_if<DspMac>(&body[2].operation);
+  const auto linear = [](const Load *load) {
+    return load != nullptr && load->address >= Register::p0 && load->address <= Register::fp &&
+           load->destination <= Register::r7 && load->displacement == 0 &&
+           load->width == MemoryWidth::word && load->part == LoadPart::word &&
+           (load->update == PointerUpdate::increment || load->update == PointerUpdate::decrement);
+  };
+  if (!linear(first) || !linear(second) || mac == nullptr || first->address == second->address ||
+      first->destination == second->destination ||
+      !((mac->left == first->destination && mac->right == second->destination) ||
+        (mac->left == second->destination && mac->right == first->destination))) {
+    return {};
+  }
+  for (unsigned index = 0; index < mac->lanes.size(); ++index) {
+    auto lane = mac->lanes[index];
+    const auto &other = mac->lanes[1U - index];
+    if (lane.operation != MacOperation::add || lane.mode != MultiplyMode::signed_integer ||
+        lane.mixed || lane.writeback || other.operation != MacOperation::read || other.writeback) {
+      continue;
+    }
+    if (mac->left == second->destination) { std::swap(lane.left_high, lane.right_high); }
+    return MacReduction{.streams = {*first, *second}, .index = index, .lane = lane};
+  }
+  return {};
+}
+
 struct ArithmeticResult {
   llvm::Value *value;
   llvm::Value *carry;
@@ -277,6 +326,12 @@ constexpr bool signed_multiply(MultiplyMode mode, bool mixed) noexcept {
 
 constexpr std::array accumulator_words{Register::a0w, Register::a1w};
 constexpr std::array accumulator_extensions{Register::a0x, Register::a1x};
+
+// Signed widths include the sign bit even when the product is unsigned.
+unsigned signed_product_width(MultiplyMode mode, bool mixed) noexcept {
+  if (mixed) { return word_bits; }
+  return signed_multiply(mode, false) && integer_multiply(mode) ? word_bits : word_bits + 1U;
+}
 
 bool accumulator_extension(Register reg) noexcept {
   return reg == Register::a0x || reg == Register::a1x;
@@ -356,8 +411,9 @@ private:
   void clear_accumulators(const AccumulatorClear &operation);
   void load_accumulator(const AccumulatorLoad &operation);
   llvm::Value *read_accumulator(unsigned index);
-  void write_accumulator(unsigned index, llvm::Value *value);
-  SaturationResult saturate(llvm::Value *value, unsigned bits, bool signed_result);
+  void write_accumulator(unsigned index, llvm::Value *value, unsigned bits = accumulator_bits);
+  SaturationResult
+  saturate(llvm::Value *value, unsigned result_bits, bool signed_result, unsigned source_width = 0);
   void shift_accumulator(const AccumulatorShift &operation);
   void add_accumulators(const AccumulatorAdd &operation);
   llvm::Value *
@@ -432,6 +488,15 @@ private:
   };
 
   llvm::BasicBlock *loop_grant(std::uint32_t address, std::span<const Instruction> decoded);
+  llvm::Value *active_loop(const LoopEdge &edge, std::uint32_t next, llvm::Value *count);
+  llvm::Value *turn_quota(llvm::Value *remaining,
+                          llvm::Value *cycle_room,
+                          llvm::Value *timer_room,
+                          llvm::Value *loop_count,
+                          std::size_t instructions,
+                          std::uint32_t cycles);
+  ReductionStream reduction_stream(const Load &stream, llvm::BasicBlock *retry);
+  void reduce_mac(const MacReduction &reduction, llvm::BasicBlock *retry);
   const LoopEdge *loop_edge(std::uint32_t address) const;
   llvm::ConstantInt *loop_target(std::uint32_t address);
   void setup_loop(std::uint32_t address, const LoopSetup &operation);
@@ -492,6 +557,8 @@ private:
   llvm::BasicBlock *next_;
   llvm::SwitchInst *targets_;
   std::vector<LoopEdge> loop_edges_;
+  // Bounds hold within one guarded instruction run or one loop turn.
+  std::array<unsigned, 2> accumulator_widths_{accumulator_bits, accumulator_bits};
   bool loop_ram_only_{};
   std::vector<std::pair<llvm::SwitchInst *, llvm::ConstantInt *>> static_edges_;
 };
@@ -572,6 +639,11 @@ llvm::Value *Lowering::read(Register reg) {
 
 void Lowering::write(Register reg, llvm::Value *value) {
   if (accumulator_extension(reg)) { value = builder_.CreateAnd(value, byte_mask); }
+  for (unsigned i = 0; i < accumulator_widths_.size(); ++i) {
+    if (reg == accumulator_words[i] || reg == accumulator_extensions[i]) {
+      accumulator_widths_[i] = accumulator_bits;
+    }
+  }
   if (pending_writes_) {
     pending_writes_->emplace_back(reg, value);
   } else {
@@ -1204,8 +1276,7 @@ void Lowering::quad(const QuadArithmetic &operation) {
 void Lowering::clear_accumulators(const AccumulatorClear &operation) {
   for (unsigned index = 0; index < accumulator_words.size(); ++index) {
     if ((operation.mask & (1U << index)) == 0) { continue; }
-    write(accumulator_words[index], builder_.getInt32(0));
-    write(accumulator_extensions[index], builder_.getInt32(0));
+    write_accumulator(index, builder_.getInt64(0), 1);
   }
 }
 
@@ -1224,6 +1295,7 @@ void Lowering::load_accumulator(const AccumulatorLoad &operation) {
     case AccumulatorPart::sign_extended_word:
       write(word, value);
       write(extension, builder_.CreateAShr(value, word_bits - 1U));
+      accumulator_widths_[operation.index] = word_bits;
       break;
   }
 }
@@ -1236,14 +1308,21 @@ llvm::Value *Lowering::read_accumulator(unsigned index) {
   return builder_.CreateOr(builder_.CreateShl(high, word_bits), word);
 }
 
-void Lowering::write_accumulator(unsigned index, llvm::Value *value) {
+void Lowering::write_accumulator(unsigned index, llvm::Value *value, unsigned bits) {
   write(accumulator_words[index], builder_.CreateTrunc(value, builder_.getInt32Ty()));
   write(accumulator_extensions[index],
         builder_.CreateTrunc(builder_.CreateLShr(value, word_bits), builder_.getInt32Ty()));
+  accumulator_widths_[index] = std::min(bits, accumulator_bits);
 }
 
-SaturationResult Lowering::saturate(llvm::Value *value, unsigned bits, bool signed_result) {
-  const auto bound = std::uint64_t{1} << (bits - static_cast<unsigned>(signed_result));
+SaturationResult Lowering::saturate(llvm::Value *value,
+                                    unsigned result_bits,
+                                    bool signed_result,
+                                    unsigned source_width) {
+  if (signed_result && source_width != 0 && source_width <= result_bits) {
+    return {.value = value, .overflow = builder_.getFalse()};
+  }
+  const auto bound = std::uint64_t{1} << (result_bits - static_cast<unsigned>(signed_result));
   auto *const maximum = builder_.getInt64(bound - 1U);
   auto *const minimum = builder_.getInt64(signed_result ? 0U - bound : 0U);
   auto *const above = builder_.CreateICmpSGT(value, maximum);
@@ -1262,7 +1341,15 @@ void Lowering::shift_accumulator(const AccumulatorShift &operation) {
       operation.signed_right ? llvm::Instruction::AShr : llvm::Instruction::LShr;
   const auto opcode = operation.amount < 0 ? right_shift : llvm::Instruction::Shl;
   auto *const result = builder_.CreateBinOp(opcode, initial, count);
-  write_accumulator(operation.index, builder_.CreateZExt(result, builder_.getInt64Ty()));
+  auto bits = accumulator_widths_[operation.index];
+  if (operation.amount > 0) {
+    bits += magnitude;
+  } else if (operation.amount < 0) {
+    // A logical shift of a negative value shifts in zero at bit 39.
+    const auto unshifted = operation.signed_right ? bits : accumulator_bits + 1U;
+    bits = unshifted > magnitude ? unshifted - magnitude : 1U;
+  }
+  write_accumulator(operation.index, builder_.CreateZExt(result, builder_.getInt64Ty()), bits);
   const auto overflow = accumulator_0_overflow << (2U * operation.index);
   update_status(zero_flag | negative_flag | overflow, nz(result));
 }
@@ -1274,14 +1361,15 @@ void Lowering::add_accumulators(const AccumulatorAdd &operation) {
   auto *const sum =
       builder_.CreateAdd(builder_.CreateSExt(left, wide), builder_.CreateSExt(right, wide));
   auto *const carry = builder_.CreateICmpULT(builder_.CreateTrunc(sum, left->getType()), left);
-  const auto accumulator = saturate(sum, accumulator_bits, true);
-  write_accumulator(0, accumulator.value);
+  const auto sum_width = std::max(accumulator_widths_[0], accumulator_widths_[1]) + 1U;
+  const auto accumulator = saturate(sum, accumulator_bits, true, sum_width);
+  write_accumulator(0, accumulator.value, sum_width);
   auto *const acc_flags =
       flag(accumulator.overflow, accumulator_0_overflow | (accumulator_0_overflow << 1U));
   auto *const flags = builder_.CreateOr(flag(carry, carry_flags), acc_flags);
   constexpr auto base_mask = zero_flag | negative_flag | carry_flags | accumulator_0_overflow;
   if (operation.destination) {
-    const auto output = saturate(accumulator.value, word_bits, true);
+    const auto output = saturate(accumulator.value, word_bits, true, sum_width);
     auto *const result = builder_.CreateTrunc(output.value, builder_.getInt32Ty());
     write(*operation.destination, result);
     auto *const out_flags = flag(output.overflow, overflow_flags | overflow_sticky);
@@ -1320,15 +1408,18 @@ llvm::Value *Lowering::mac_accumulate(const MacLane &lane,
   const std::array halves{half(sources[0], lane.left_high), half(sources[1], lane.right_high)};
   auto *const product = multiply_halves(halves, lane.mode, lane.mixed);
   auto *sum = product;
+  auto sum_width = signed_product_width(lane.mode, lane.mixed);
   if (lane.operation != MacOperation::assign) {
     sum = lane.operation == MacOperation::add ? builder_.CreateAdd(accumulator, product)
                                               : builder_.CreateSub(accumulator, product);
+    sum_width = signed_result ? std::max(accumulator_widths_[index], sum_width) + 1U
+                              : accumulator_bits + 1U;
   }
   // A halfword product needs at most 33 bits, including fractional scaling.
   const auto bounded = lane.operation == MacOperation::assign
                            ? SaturationResult{.value = sum, .overflow = builder_.getFalse()}
-                           : saturate(sum, accumulator_bits, signed_result);
-  write_accumulator(index, bounded.value);
+                           : saturate(sum, accumulator_bits, signed_result, sum_width);
+  write_accumulator(index, bounded.value, sum_width);
 
   const auto overflow = accumulator_0_overflow << (2U * index);
   status.mask |= overflow;
@@ -1978,6 +2069,7 @@ void Lowering::store(const Store &operation, llvm::BasicBlock *retry) {
   store_at(address, read(operation.source), operation.part, retry);
   update_pointer(
       operation.address, base, operation.update, store_width(operation.part), operation.modifier);
+  accumulator_widths_.fill(accumulator_bits);
 }
 
 void Lowering::load(const Load &operation, llvm::BasicBlock *retry, std::uint32_t prefix_cycles) {
@@ -2366,6 +2458,7 @@ bool Lowering::stack_effects(const Instruction &decoded,
   } else {
     return false;
   }
+  accumulator_widths_.fill(accumulator_bits);
   return true;
 }
 
@@ -2504,6 +2597,7 @@ bool Lowering::parallel(std::uint32_t address,
 void Lowering::instruction(std::uint32_t address,
                            const Instruction &decoded,
                            llvm::BasicBlock *entry) {
+  accumulator_widths_.fill(accumulator_bits);
   targets_->addCase(builder_.getInt32(address), entry == nullptr ? next_ : entry);
   builder_.SetInsertPoint(next_);
   next_ = llvm::BasicBlock::Create(builder_.getContext(), "guest", function_, exit_);
@@ -2719,6 +2813,7 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address,
   guard_loop_bottom(1, address, before_bottom, grouped, scalar);
 
   builder_.SetInsertPoint(grouped);
+  accumulator_widths_.fill(accumulator_bits);
   auto current = address;
   std::uint32_t retired_cycles{};
   for (std::size_t index = 0; index < prefix.size(); ++index) {
@@ -2771,6 +2866,125 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address,
   return pc;
 }
 
+ReductionStream Lowering::reduction_stream(const Load &stream, llvm::BasicBlock *retry) {
+  auto &context = builder_.getContext();
+  auto *const mapped = llvm::BasicBlock::Create(context, "mac.aligned", function_, exit_);
+  auto *const hit = llvm::BasicBlock::Create(context, "mac.mapped", function_, exit_);
+  auto *const accepted = llvm::BasicBlock::Create(context, "mac.independent", function_, exit_);
+  constexpr auto distance = reduction_span - reduction_word_bytes;
+  const bool backward = stream.update == PointerUpdate::decrement;
+  auto *const address = read(stream.address);
+  auto *const within = backward ? builder_.CreateICmpUGE(address, builder_.getInt32(distance))
+                                : builder_.CreateICmpULE(address, builder_.getInt32(~distance));
+  auto *const aligned =
+      builder_.CreateIsNull(builder_.CreateAnd(address, reduction_word_bytes - 1U));
+  probable_branch(builder_.CreateAnd(within, aligned), mapped, retry);
+  builder_.SetInsertPoint(mapped);
+  auto *const low = backward ? builder_.CreateSub(address, builder_.getInt32(distance)) : address;
+  auto *const position = ram_position(read_windows_, reduction_span, low, *hit);
+  builder_.CreateBr(retry);
+  builder_.SetInsertPoint(hit);
+
+  // Reading ahead is safe only if architectural writes cannot change the stream.
+  auto *const wide = builder_.getInt64Ty();
+  auto *const bytes = builder_.CreatePtrToInt(position, wide);
+  auto *const state = builder_.CreatePtrToInt(function_->getArg(0), wide);
+  auto *const end = builder_.CreateAdd(bytes, builder_.getInt64(reduction_span));
+  auto *const state_end = builder_.CreateAdd(state, builder_.getInt64(sizeof(State)));
+  auto *const independent = builder_.CreateOr(builder_.CreateICmpUGE(bytes, state_end),
+                                              builder_.CreateICmpULE(end, state));
+  probable_branch(independent, accepted, retry);
+  builder_.SetInsertPoint(accepted);
+  auto *const span = builder_.getInt32(reduction_span);
+  return {.position = position,
+          .cursor =
+              backward ? builder_.CreateSub(address, span) : builder_.CreateAdd(address, span)};
+}
+
+void Lowering::reduce_mac(const MacReduction &reduction, llvm::BasicBlock *retry) {
+  auto *const word = builder_.getInt32Ty();
+  auto *const wide = builder_.getInt64Ty();
+  auto *const type = llvm::FixedVectorType::get(word, reduction_turns);
+  auto *const wide_type = llvm::FixedVectorType::get(wide, reduction_turns);
+  auto *const initial = builder_.CreateSExt(read_accumulator(reduction.index), wide);
+  constexpr auto bound = std::uint64_t{1} << (accumulator_bits - 1U);
+  constexpr auto maximum_delta = std::uint64_t{reduction_turns} << (word_bits - 2U);
+  // A sum can be reassociated only when every intermediate MAC fits in the accumulator.
+  constexpr auto safe_bound = bound - maximum_delta;
+  auto *const biased = builder_.CreateAdd(initial, builder_.getInt64(safe_bound));
+  auto *const within = builder_.CreateICmpULT(biased, builder_.getInt64(2U * safe_bound));
+  auto *const resolve =
+      llvm::BasicBlock::Create(builder_.getContext(), "mac.resolve", function_, exit_);
+  probable_branch(within, resolve, retry);
+  builder_.SetInsertPoint(resolve);
+
+  const std::array bindings{reduction_stream(reduction.streams[0], retry),
+                            reduction_stream(reduction.streams[1], retry)};
+  auto *const half_shift =
+      llvm::ConstantVector::getSplat(type->getElementCount(), builder_.getInt32(halfword_bits));
+  std::array<llvm::Value *, 2> operands{};
+  for (std::size_t i = 0; i < reduction.streams.size(); ++i) {
+    const auto &stream = reduction.streams[i];
+    auto *const loaded = builder_.CreateAlignedLoad(type, bindings[i].position, llvm::Align(1));
+    llvm::Value *values = loaded;
+    const bool backward = stream.update == PointerUpdate::decrement;
+    const auto last = backward ? 0U : reduction_turns - 1U;
+    write(stream.destination, builder_.CreateExtractElement(loaded, builder_.getInt32(last)));
+    write(stream.address, bindings[i].cursor);
+    if (stream.update != reduction.streams.front().update) {
+      std::array<int, reduction_turns> reverse{};
+      for (unsigned lane = 0; lane < reduction_turns; ++lane) {
+        reverse[lane] = static_cast<int>(reduction_turns - 1U - lane);
+      }
+      values = builder_.CreateShuffleVector(values, reverse);
+    }
+    const bool high = i == 0 ? reduction.lane.left_high : reduction.lane.right_high;
+    auto *const halves = high ? values : builder_.CreateShl(values, half_shift);
+    operands[i] = builder_.CreateAShr(halves, half_shift);
+  }
+  auto *const products = builder_.CreateMul(operands[0], operands[1]);
+  auto *const sum = builder_.CreateAddReduce(builder_.CreateSExt(products, wide_type));
+  write_accumulator(reduction.index, builder_.CreateAdd(initial, sum));
+  update_status(accumulator_0_overflow << (2U * reduction.index), builder_.getInt32(0));
+}
+
+llvm::Value *Lowering::turn_quota(llvm::Value *remaining,
+                                  llvm::Value *cycle_room,
+                                  llvm::Value *timer_room,
+                                  llvm::Value *loop_count,
+                                  std::size_t instructions,
+                                  std::uint32_t cycles) {
+  const auto minimum = [&](llvm::Value *left, llvm::Value *right) {
+    return builder_.CreateSelect(builder_.CreateICmpULT(left, right), left, right);
+  };
+  // Admit only complete turns strictly before either event horizon.
+  auto *const clock_room = minimum(cycle_room, timer_room);
+  auto *const deadline_turns = builder_.CreateUDiv(
+      builder_.CreateSub(clock_room, builder_.getInt64(1)), builder_.getInt64(cycles));
+  auto *const work_turns = builder_.CreateUDiv(remaining, builder_.getInt64(instructions));
+  auto *const count_turns = builder_.CreateZExt(loop_count, builder_.getInt64Ty());
+  constexpr auto cycle_limit = std::numeric_limits<std::uint32_t>::max();
+  auto *const capped = minimum(count_turns, builder_.getInt64(cycle_limit / cycles));
+  return builder_.CreateTrunc(minimum(minimum(deadline_turns, work_turns), capped),
+                              builder_.getInt32Ty());
+}
+
+llvm::Value *Lowering::active_loop(const LoopEdge &edge, std::uint32_t next, llvm::Value *count) {
+  const auto other = 1U - edge.index;
+  auto *const same_top = builder_.CreateICmpEQ(read(loop_register(Register::lt0, edge.index)),
+                                               builder_.getInt32(edge.top));
+  auto *const same_bottom = builder_.CreateICmpEQ(read(loop_register(Register::lb0, edge.index)),
+                                                  builder_.getInt32(edge.bottom));
+  auto *const other_bottom = read(loop_register(Register::lb0, other));
+  auto *const disjoint =
+      builder_.CreateICmpUGE(builder_.CreateSub(other_bottom, builder_.getInt32(edge.top)),
+                             builder_.getInt32(next - edge.top));
+  auto *const other_inactive = builder_.CreateIsNull(read(loop_register(Register::lc0, other)));
+  auto *const selected = builder_.CreateAnd(same_top, same_bottom);
+  auto *const exclusive = builder_.CreateAnd(selected, builder_.CreateOr(disjoint, other_inactive));
+  return builder_.CreateAnd(exclusive, builder_.CreateICmpUGT(count, builder_.getInt32(1)));
+}
+
 llvm::BasicBlock *Lowering::loop_grant(std::uint32_t address,
                                        std::span<const Instruction> decoded) {
   const auto edge = std::ranges::find(loop_edges_, address, &LoopEdge::top);
@@ -2797,41 +3011,21 @@ llvm::BasicBlock *Lowering::loop_grant(std::uint32_t address,
   auto *const deadline = builder_.CreateLoad(builder_.getInt64Ty(), timer_deadline_);
   const auto counter = loop_register(Register::lc0, edge->index);
   auto *const lc = read(counter);
-  const auto other = 1U - edge->index;
-  auto *const same_top = builder_.CreateICmpEQ(read(loop_register(Register::lt0, edge->index)),
-                                               builder_.getInt32(address));
-  auto *const same_bottom = builder_.CreateICmpEQ(read(loop_register(Register::lb0, edge->index)),
-                                                  builder_.getInt32(edge->bottom));
-  auto *const other_bottom = read(loop_register(Register::lb0, other));
-  auto *const disjoint =
-      builder_.CreateICmpUGE(builder_.CreateSub(other_bottom, builder_.getInt32(address)),
-                             builder_.getInt32(next - address));
-  auto *const other_inactive = builder_.CreateIsNull(read(loop_register(Register::lc0, other)));
-  auto *safe = builder_.CreateAnd(same_top, same_bottom);
-  safe = builder_.CreateAnd(safe, builder_.CreateOr(disjoint, other_inactive));
-  safe = builder_.CreateAnd(safe, builder_.CreateICmpUGT(lc, builder_.getInt32(1)));
+  auto *safe = active_loop(*edge, next, lc);
   safe = builder_.CreateAnd(safe, builder_.CreateIsNull(unmasked_interrupts()));
   safe = builder_.CreateAnd(safe, builder_.CreateICmpULT(consumed, cycle_budget_));
   safe = builder_.CreateAnd(safe, builder_.CreateICmpULT(elapsed, deadline));
   builder_.CreateCondBr(safe, quota_block, slow);
 
   builder_.SetInsertPoint(quota_block);
-  const auto minimum = [&](llvm::Value *left, llvm::Value *right) {
-    return builder_.CreateSelect(builder_.CreateICmpULT(left, right), left, right);
-  };
-  // Admit only complete turns strictly before either event horizon.
-  auto *const clock_room =
-      minimum(builder_.CreateSub(cycle_budget_, consumed), builder_.CreateSub(deadline, elapsed));
-  auto *const deadline_turns = builder_.CreateUDiv(
-      builder_.CreateSub(clock_room, builder_.getInt64(1)), builder_.getInt64(turn_cycles));
-  auto *const work_turns = builder_.CreateUDiv(remaining, builder_.getInt64(size));
-  auto *const count_turns = builder_.CreateZExt(lc, builder_.getInt64Ty());
-  constexpr auto cycle_limit = std::numeric_limits<std::uint32_t>::max();
-  auto *const capped = minimum(count_turns, builder_.getInt64(cycle_limit / turn_cycles));
-  auto *const turns = builder_.CreateTrunc(minimum(minimum(deadline_turns, work_turns), capped),
-                                           builder_.getInt32Ty());
-  builder_.CreateCondBr(builder_.CreateICmpUGT(turns, builder_.getInt32(1)), native, slow);
-
+  auto *const turns = turn_quota(remaining,
+                                 builder_.CreateSub(cycle_budget_, consumed),
+                                 builder_.CreateSub(deadline, elapsed),
+                                 lc,
+                                 size,
+                                 turn_cycles);
+  const auto reduction = mac_reduction(body);
+  auto *const scalar_quota = reduction ? create("loop.scalar.quota") : quota_block;
   const auto retire = [&](llvm::Value *completed, Progress prefix, llvm::Value *pc) {
     auto *const elapsed_turns = builder_.CreateMul(completed, builder_.getInt32(turn_cycles));
     advance_cycles(builder_.CreateAdd(
@@ -2844,11 +3038,27 @@ llvm::BasicBlock *Lowering::loop_grant(std::uint32_t address,
     write(counter, builder_.CreateSub(lc, completed));
     builder_.CreateStore(pc, pc_);
   };
+  if (reduction) {
+    auto *const vector = create("loop.vector");
+    builder_.CreateCondBr(
+        builder_.CreateICmpUGE(turns, builder_.getInt32(reduction_turns)), vector, scalar_quota);
+    builder_.SetInsertPoint(vector);
+    reduce_mac(*reduction, scalar_quota);
+    auto *const chunk = builder_.getInt32(reduction_turns);
+    auto *const exhausted = builder_.CreateICmpEQ(lc, chunk);
+    retire(chunk,
+           {},
+           builder_.CreateSelect(exhausted, builder_.getInt32(next), builder_.getInt32(address)));
+    builder_.CreateCondBr(exhausted, resume_, head);
+    builder_.SetInsertPoint(scalar_quota);
+  }
+  builder_.CreateCondBr(builder_.CreateICmpUGT(turns, builder_.getInt32(1)), native, slow);
   builder_.SetInsertPoint(native);
   auto *const outstanding = builder_.CreatePHI(builder_.getInt32Ty(), 2, "loop.turns");
-  outstanding->addIncoming(turns, quota_block);
+  outstanding->addIncoming(turns, scalar_quota);
   std::uint32_t pc = address;
   std::uint32_t prefix_cycles{};
+  accumulator_widths_.fill(accumulator_bits);
   loop_ram_only_ = true;
   for (std::size_t index = 0; index < body.size(); ++index) {
     const auto &op = body[index];
