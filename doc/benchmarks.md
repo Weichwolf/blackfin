@@ -2200,5 +2200,7 @@ uses the same five linked regions. All four measured runs match 494,208
 stereo frames bit for bit and preserve all 7,722 guest state samples.
 No blocks compile during the measured interval. The two control render
 p99 timings are 2.123 and 2.385 ms. The two revised timings are 2.391 and
-2.467 ms. This replay shows no SR-18 throughput improvement from the
-wider loop grant.
+2.467 ms. In a separate pair with matching inventories of 4,062 cached
+artifacts, total render time is 9.956 s before and 9.752 s after. The
+same pair gives 2.362 and 1.997 ms at p99. The timing varies across
+the series and remains above the 1.451 ms period budget.
