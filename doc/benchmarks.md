@@ -2204,3 +2204,9 @@ p99 timings are 2.123 and 2.385 ms. The two revised timings are 2.391 and
 artifacts, total render time is 9.956 s before and 9.752 s after. The
 same pair gives 2.362 and 1.997 ms at p99. The timing varies across
 the series and remains above the 1.451 ms period budget.
+
+In two live pairs with the matched cache inventories, the control uses
+1.937–1.942 ms at p99 and misses 1,444–1,608 periods. The revised build
+uses 2.066–2.141 ms at p99 and misses 2,232–2,569 periods. Both builds
+have JACK XRuns and one capture per build receives fewer than the 2,413
+sent MIDI messages. Leave this change in review pending a live follow-up.
