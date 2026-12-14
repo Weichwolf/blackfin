@@ -44,6 +44,25 @@ after several completed turns. The generated FFT grows from 33,248 to
 40,352 native bytes. K2 and K4 retain their host instruction counts and
 native sizes.
 
+## Shared kernels across cores
+
+Build Blackfin `ef7ffd4`, CPU12 `5f909df` and DSP56300 `2380498` with
+Clang/LLVM 19.1.7 in Release mode. Use logical CPU 3 on the same host and
+report the median over three alternating passes. Each column gives native
+execution time followed by the ratio to that core's separately compiled
+C++ reference.
+
+| Kernel | Blackfin | CPU12 | DSP56300 |
+| --- | ---: | ---: | ---: |
+| K1 FIR | 63.77 ms · 8.90× | 94.50 ms · 10.19× | 15.15 ms · 1.63× |
+| K2 biquads | 35.26 ms · 4.07× | 130.75 ms · 20.40× | 12.54 ms · 0.71× |
+| K6 FIR with deadlines and interrupts | 72.20 ms · 10.04× | 169.62 ms · 17.43× | 27.77 ms · 2.98× |
+
+Each filter processes 262,144 samples. Blackfin and CPU12 use Q1.15.
+DSP56300 uses Q1.23 with direct memory bindings and numeric mode-zero
+regions. K6 schedules bounds and interrupts in the guest core's cycle
+domain, so the count and cost of those events vary by architecture.
+
 ## Guarded RAM loads
 
 Two alternating Release pairs on the same host and logical CPU 0
