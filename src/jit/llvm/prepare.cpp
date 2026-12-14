@@ -150,6 +150,7 @@ bool can_group(const Instruction &decoded) noexcept {
     return std::endian::native == std::endian::little && plain_register(store->source) &&
            (plain_register(address) || (address >= Register::i0 && address <= Register::i3));
   }
+  if (std::holds_alternative<StackFrame>(op)) { return std::endian::native == std::endian::little; }
   if (const auto *move = std::get_if<RegisterMove>(&op)) {
     return groupable_move_register(move->source) && groupable_move_register(move->destination);
   }
@@ -383,7 +384,7 @@ private:
   void stack_register(const StackRegister &operation);
   void stack_registers(const StackRegisters &operation);
   void stack_registers_scalar(const StackRegisters &operation);
-  void stack_frame(const StackFrame &operation);
+  void stack_frame(const StackFrame &operation, llvm::BasicBlock *retry = nullptr);
   void stack_frame_scalar(const StackFrame &operation);
   llvm::Value *
   mapped_stack(llvm::Value *first, std::uint32_t bytes, bool push, llvm::BasicBlock *fallback);
@@ -2099,15 +2100,16 @@ void Lowering::stack_registers_scalar(const StackRegisters &operation) {
   builder_.CreateStore(address, location(Register::sp));
 }
 
-void Lowering::stack_frame(const StackFrame &operation) {
+void Lowering::stack_frame(const StackFrame &operation, llvm::BasicBlock *retry) {
   if constexpr (std::endian::native != std::endian::little) {
     stack_frame_scalar(operation);
     return;
   }
 
   auto &context = builder_.getContext();
-  auto *const fallback = llvm::BasicBlock::Create(context, "frame.scalar", function_, exit_);
-  auto *const done = llvm::BasicBlock::Create(context, "frame.done", function_, exit_);
+  auto *const fallback = retry == nullptr
+                             ? llvm::BasicBlock::Create(context, "frame.scalar", function_, exit_)
+                             : retry;
   auto *const word = builder_.getInt32Ty();
   auto *const frame = operation.link ? builder_.CreateSub(read(Register::sp), builder_.getInt32(8))
                                      : read(Register::fp);
@@ -2127,6 +2129,8 @@ void Lowering::stack_frame(const StackFrame &operation) {
                          location(Register::rets));
     builder_.CreateStore(builder_.CreateAdd(frame, builder_.getInt32(8)), location(Register::sp));
   }
+  if (retry != nullptr) { return; }
+  auto *const done = llvm::BasicBlock::Create(context, "frame.done", function_, exit_);
   builder_.CreateBr(done);
   builder_.SetInsertPoint(fallback);
   stack_frame_scalar(operation);
@@ -2628,9 +2632,10 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
   safe = builder_.CreateAnd(safe, within_cycles);
   // Each grouped load checks its own RAM bounds and register view. On a
   // miss the scalar path retries that access, even with no RAM installed.
-  if (std::ranges::any_of(decoded,
-                          [](const Instruction &op) { return op.memory_slots.has_value(); })) {
-    // Scalar bundles poll unmasked interrupts after either memory lane.
+  if (std::ranges::any_of(decoded, [](const Instruction &op) {
+        return op.memory_slots.has_value() || std::holds_alternative<StackFrame>(op.operation);
+      })) {
+    // A scalar stack or bundle transfer can poll unmasked interrupts.
     safe = builder_.CreateAnd(safe, builder_.CreateIsNull(unmasked_interrupts()));
   }
   const bool has_store = std::ranges::any_of(
@@ -2657,7 +2662,8 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
     const auto &op = prefix[index];
     const auto *const read = std::get_if<Load>(&op.operation);
     const auto *const write = std::get_if<Store>(&op.operation);
-    if (read != nullptr || write != nullptr || op.memory_slots) {
+    const auto *const frame = std::get_if<StackFrame>(&op.operation);
+    if (read != nullptr || write != nullptr || frame != nullptr || op.memory_slots) {
       auto *const fast = builder_.GetInsertBlock();
       auto *const retry = llvm::BasicBlock::Create(context, "ram.retry", function_, exit_);
       builder_.SetInsertPoint(retry);
@@ -2670,6 +2676,8 @@ std::uint32_t Lowering::guarded_run(std::uint32_t address, std::span<const Instr
         parallel(current, op, *op.memory_slots, retry, retired_cycles);
       } else if (read != nullptr) {
         load(*read, retry, retired_cycles);
+      } else if (frame != nullptr) {
+        stack_frame(*frame, retry);
       } else {
         store(*write, retry);
       }
