@@ -25,6 +25,7 @@
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
+#include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/IRBuilder.h>
@@ -274,11 +275,12 @@ std::optional<MacReduction> mac_reduction(std::span<const Instruction> body) {
            (load->update == PointerUpdate::increment || load->update == PointerUpdate::decrement);
   };
   if (!linear(first) || !linear(second) || mac == nullptr || first->address == second->address ||
-      first->destination == second->destination ||
-      !((mac->left == first->destination && mac->right == second->destination) ||
-        (mac->left == second->destination && mac->right == first->destination))) {
+      first->destination == second->destination) {
     return {};
   }
+  const bool ordered = mac->left == first->destination && mac->right == second->destination;
+  const bool reversed = mac->left == second->destination && mac->right == first->destination;
+  if (!ordered && !reversed) { return {}; }
   for (unsigned index = 0; index < mac->lanes.size(); ++index) {
     auto lane = mac->lanes[index];
     const auto &other = mac->lanes[1U - index];
@@ -286,7 +288,7 @@ std::optional<MacReduction> mac_reduction(std::span<const Instruction> body) {
         lane.mixed || lane.writeback || other.operation != MacOperation::read || other.writeback) {
       continue;
     }
-    if (mac->left == second->destination) { std::swap(lane.left_high, lane.right_high); }
+    if (reversed) { std::swap(lane.left_high, lane.right_high); }
     return MacReduction{.streams = {*first, *second}, .index = index, .lane = lane};
   }
   return {};
@@ -487,14 +489,17 @@ private:
     unsigned index;
   };
 
+  struct LoopBudget {
+    llvm::Value *instructions;
+    llvm::Value *cycles;
+    llvm::Value *timer;
+    llvm::Value *turns;
+  };
+
   llvm::BasicBlock *loop_grant(std::uint32_t address, std::span<const Instruction> decoded);
   llvm::Value *active_loop(const LoopEdge &edge, std::uint32_t next, llvm::Value *count);
-  llvm::Value *turn_quota(llvm::Value *remaining,
-                          llvm::Value *cycle_room,
-                          llvm::Value *timer_room,
-                          llvm::Value *loop_count,
-                          std::size_t instructions,
-                          std::uint32_t cycles);
+  llvm::Value *
+  turn_quota(LoopBudget budget, std::span<const Instruction> body, std::uint32_t cycles);
   ReductionStream reduction_stream(const Load &stream, llvm::BasicBlock *retry);
   void reduce_mac(const MacReduction &reduction, llvm::BasicBlock *retry);
   const LoopEdge *loop_edge(std::uint32_t address) const;
@@ -2948,21 +2953,17 @@ void Lowering::reduce_mac(const MacReduction &reduction, llvm::BasicBlock *retry
   update_status(accumulator_0_overflow << (2U * reduction.index), builder_.getInt32(0));
 }
 
-llvm::Value *Lowering::turn_quota(llvm::Value *remaining,
-                                  llvm::Value *cycle_room,
-                                  llvm::Value *timer_room,
-                                  llvm::Value *loop_count,
-                                  std::size_t instructions,
-                                  std::uint32_t cycles) {
+llvm::Value *
+Lowering::turn_quota(LoopBudget budget, std::span<const Instruction> body, std::uint32_t cycles) {
   const auto minimum = [&](llvm::Value *left, llvm::Value *right) {
     return builder_.CreateSelect(builder_.CreateICmpULT(left, right), left, right);
   };
   // Admit only complete turns strictly before either event horizon.
-  auto *const clock_room = minimum(cycle_room, timer_room);
+  auto *const clock_room = minimum(budget.cycles, budget.timer);
   auto *const deadline_turns = builder_.CreateUDiv(
       builder_.CreateSub(clock_room, builder_.getInt64(1)), builder_.getInt64(cycles));
-  auto *const work_turns = builder_.CreateUDiv(remaining, builder_.getInt64(instructions));
-  auto *const count_turns = builder_.CreateZExt(loop_count, builder_.getInt64Ty());
+  auto *const work_turns = builder_.CreateUDiv(budget.instructions, builder_.getInt64(body.size()));
+  auto *const count_turns = builder_.CreateZExt(budget.turns, builder_.getInt64Ty());
   constexpr auto cycle_limit = std::numeric_limits<std::uint32_t>::max();
   auto *const capped = minimum(count_turns, builder_.getInt64(cycle_limit / cycles));
   return builder_.CreateTrunc(minimum(minimum(deadline_turns, work_turns), capped),
@@ -3018,12 +3019,11 @@ llvm::BasicBlock *Lowering::loop_grant(std::uint32_t address,
   builder_.CreateCondBr(safe, quota_block, slow);
 
   builder_.SetInsertPoint(quota_block);
-  auto *const turns = turn_quota(remaining,
-                                 builder_.CreateSub(cycle_budget_, consumed),
-                                 builder_.CreateSub(deadline, elapsed),
-                                 lc,
-                                 size,
-                                 turn_cycles);
+  const LoopBudget budget{.instructions = remaining,
+                          .cycles = builder_.CreateSub(cycle_budget_, consumed),
+                          .timer = builder_.CreateSub(deadline, elapsed),
+                          .turns = lc};
+  auto *const turns = turn_quota(budget, body, turn_cycles);
   const auto reduction = mac_reduction(body);
   auto *const scalar_quota = reduction ? create("loop.scalar.quota") : quota_block;
   const auto retire = [&](llvm::Value *completed, Progress prefix, llvm::Value *pc) {

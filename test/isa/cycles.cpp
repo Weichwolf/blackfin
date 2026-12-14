@@ -671,6 +671,37 @@ bool admitted_loop_progress() {
          reg(registers, Register::p1) == data_address + data.size();
 }
 
+bool check_mac_reduction_limits(blackfin::Core &grouped,
+                                blackfin::Core &exact,
+                                const Registers &initial,
+                                std::array<unsigned, 2> &reads,
+                                unsigned turns) {
+  constexpr auto vector_cycles = 16U * 3U;
+  const auto finish_cycles = 1U + (turns * 3U) + 1U;
+  for (const auto limit : {vector_cycles,
+                           vector_cycles + 1U,
+                           vector_cycles + 2U,
+                           (2U * vector_cycles) + 2U,
+                           finish_cycles + 1U}) {
+    reads = {};
+    grouped.reset(initial.pc);
+    exact.reset(initial.pc);
+    grouped.set_registers(initial);
+    exact.set_registers(initial);
+    blackfin::RunResult reference{};
+    while (exact.progress().cycles < limit) {
+      reference = exact.run(1);
+      if (reference.execution != ExecutionState::yielded) { break; }
+    }
+    const auto result = grouped.run_until(limit);
+    if (grouped.state() != exact.state() || result.fault != reference.fault ||
+        reads[0] != reads[1]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool admitted_mac_reduction(bool paged) {
   // GNU as 2.42, -mcpu=bf531, section .text.mac_reduction in cycles.s.
   constexpr auto code = std::to_array<std::uint8_t>(
@@ -705,11 +736,9 @@ bool admitted_mac_reduction(bool paged) {
   const auto observe = [](void *count, std::uint32_t, blackfin::MemoryWidth) noexcept {
     ++*static_cast<unsigned *>(count);
   };
-  const blackfin::MappedRange watch{.first = data_address + watch_word * word,
-                                    .end = data_address + (watch_word + 1U) * word};
-  enum class Case { direct, observed, overflow, crossing, fault };
-  constexpr auto vector_cycles = 16U * 3U;
-  constexpr auto finish_cycles = 1U + turns * 3U + 1U;
+  constexpr auto watched_address = data_address + (watch_word * word);
+  const blackfin::MappedRange watch{.first = watched_address, .end = watched_address + word};
+  enum class Case : std::uint8_t { direct, observed, overflow, crossing, fault };
   for (const auto test :
        {Case::direct, Case::observed, Case::overflow, Case::crossing, Case::fault}) {
     constexpr auto split = split_word * word;
@@ -720,48 +749,29 @@ bool admitted_mac_reduction(bool paged) {
         blackfin::Ram{.first = data_address + split,
                       .bytes = test == Case::crossing ? bytes.subspan(split) : bytes.last(0)}};
     const auto regions = std::span(memory).first(test == Case::crossing ? 2U : 1U);
-    unsigned grouped_reads{};
-    unsigned exact_reads{};
-    const blackfin::Io grouped_io{.owner = &grouped_reads, .before_mapped_access = observe};
-    const blackfin::Io exact_io{.owner = &exact_reads, .before_mapped_access = observe};
+    std::array<unsigned, 2> reads{};
+    const blackfin::Io grouped_io{.owner = reads.data(), .before_mapped_access = observe};
+    const blackfin::Io exact_io{.owner = &reads[1], .before_mapped_access = observe};
     blackfin::Core grouped(blackfin::Memory::fixed_mapped(regions), &grouped_io);
     blackfin::Core exact(blackfin::Memory::fixed_mapped(regions), &exact_io);
     grouped.install(*image, 0);
     exact.install(*image, 0);
-    for (const auto limit : {vector_cycles,
-                             vector_cycles + 1U,
-                             vector_cycles + 2U,
-                             2U * vector_cycles + 2U,
-                             finish_cycles + 1U}) {
-      grouped_reads = exact_reads = 0;
-      grouped.reset(mac_reduction_entry);
-      exact.reset(mac_reduction_entry);
-      auto registers = grouped.registers();
-      const auto set = [&](Register name, std::uint32_t value) {
-        registers.values[static_cast<std::size_t>(name)] = value;
-      };
-      set(Register::p0,
-          data_address + (test == Case::crossing ? crossing_word : descending_word) * word);
-      set(Register::p1, data_address + (test == Case::fault ? descending_word : 0U) * word);
-      set(Register::p2, turns);
-      set(Register::astat, overflow_bit | sticky_bit);
-      if (test == Case::overflow) {
-        set(Register::a0x, max_accumulator_extension);
-        set(Register::a0w, max_accumulator_word);
-      }
-      grouped.set_registers(registers);
-      exact.set_registers(registers);
-      blackfin::RunResult reference{};
-      while (exact.progress().cycles < limit) {
-        reference = exact.run(1);
-        if (reference.execution != ExecutionState::yielded) { break; }
-      }
-      const auto result = grouped.run_until(limit);
-      if (grouped.state() != exact.state() || result.fault != reference.fault ||
-          grouped_reads != exact_reads) {
-        return false;
-      }
+    grouped.reset(mac_reduction_entry);
+    auto registers = grouped.registers();
+    const auto set = [&](Register name, std::uint32_t value) {
+      registers.values[static_cast<std::size_t>(name)] = value;
+    };
+    const auto first = test == Case::crossing ? crossing_word : descending_word;
+    const auto second = test == Case::fault ? descending_word : 0U;
+    set(Register::p0, data_address + (first * word));
+    set(Register::p1, data_address + (second * word));
+    set(Register::p2, turns);
+    set(Register::astat, overflow_bit | sticky_bit);
+    if (test == Case::overflow) {
+      set(Register::a0x, max_accumulator_extension);
+      set(Register::a0w, max_accumulator_word);
     }
+    if (!check_mac_reduction_limits(grouped, exact, registers, reads, turns)) { return false; }
   }
   return true;
 }
