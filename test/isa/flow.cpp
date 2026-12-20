@@ -188,7 +188,8 @@ bool check_counted_loop() {
       blackfin::CodeSpan{.address = entry + split, .bytes = bytes.subspan(split)}};
   const std::array split_variants{blackfin::CodeVariant{.id = 0, .spans = adjacent}};
   const auto linked = blackfin::Core::compile(
-      {.identity = "counted-loop-split", .variants = split_variants}, {.link_spans = true});
+      {.identity = "counted-loop-split", .variants = split_variants},
+      {.stop_before = std::nullopt, .link_spans = true});
   if (!image || !linked || linked->prepared_span_size({.variant = 0, .address = entry}) != split ||
       linked->prepared_span_size({.variant = 0, .address = entry + split}) != code.size() - split) {
     return false;
