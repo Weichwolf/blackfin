@@ -65,7 +65,7 @@ constexpr auto code = std::to_array<std::uint8_t>(
      0x19, 0x31, 0x20, 0x31, 0x2e, 0x31, 0x08, 0xc4, 0x00, 0x00, 0x08, 0x60, 0x08, 0x38,
      0x8b, 0xc0, 0x02, 0x28, 0x19, 0x31, 0x20, 0x31, 0x2e, 0x31});
 constexpr auto dual = std::to_array<std::uint8_t>({0x8c, 0xc0, 0x01, 0xe0, 0x81, 0xc0, 0x01, 0x10});
-constexpr auto round = std::to_array<std::uint8_t>({0x85, 0xc0, 0x81, 0xe8});
+constexpr auto round_code = std::to_array<std::uint8_t>({0x85, 0xc0, 0x81, 0xe8});
 constexpr auto parts = std::to_array<std::uint8_t>(
     {0x08, 0xc4, 0x3f, 0x80, 0x09, 0xc4, 0x00, 0xa0, 0x09, 0xc4, 0x00, 0x00, 0x29, 0xc4,
      0x08, 0x00, 0x09, 0xc4, 0x00, 0x40, 0x10, 0x31, 0x1a, 0x31, 0x21, 0x31, 0x2b, 0x31,
@@ -705,7 +705,7 @@ int main() {
       blackfin::CodeSpan{.address = moves_entry, .bytes = std::as_bytes(std::span(moves))},
       blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(code))},
       blackfin::CodeSpan{.address = dual_entry, .bytes = std::as_bytes(std::span(dual))},
-      blackfin::CodeSpan{.address = round_entry, .bytes = std::as_bytes(std::span(round))},
+      blackfin::CodeSpan{.address = round_entry, .bytes = std::as_bytes(std::span(round_code))},
       blackfin::CodeSpan{.address = parts_entry, .bytes = std::as_bytes(std::span(parts))},
       blackfin::CodeSpan{.address = saturate_entry, .bytes = std::as_bytes(std::span(saturate))},
       blackfin::CodeSpan{.address = bundle_entry, .bytes = std::as_bytes(std::span(bundle))},

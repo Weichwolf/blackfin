@@ -2255,3 +2255,23 @@ receives all 61 events in the two-kit replay and records 38 XRuns, 472
 missing periods and a 1.947 ms render p99. The dense live replay receives
 2,410 of 2,413 events and records 49 XRuns, 905 missing periods and a
 2.096 ms render p99. Neither live replay compiles while JACK is active.
+
+## Zero-length circular address trial on Apple A18 Pro
+
+An AArch64 candidate skipped the circular address calculation when the
+live DAG length register was zero. Compare with `352c574` using two
+alternating A/B/B/A Release sets of the SR-18 six-second dense MIDI replay,
+with original firmware and sample bank, 48-frame renders, a warm AOT cache,
+and twelve linked native regions. The values below are process CPU seconds
+followed by render p99 in milliseconds. Other workloads shared the host.
+
+| Set | Control A1 | Candidate B1 | Candidate B2 | Control A2 |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 3.564 / 1.507 | 5.399 / 2.423 | 3.911 / 1.079 | 3.528 / 0.991 |
+| 2 | 3.625 / 1.124 | 3.424 / 0.782 | 3.633 / 1.425 | 6.685 / 2.354 |
+
+All eight replays reproduce 288,000 stereo PCM frames, 520,834 timestamped
+SPORT words and 6,000 guest state samples byte for byte from the same
+reference. All complete without new native compilation. The candidate
+shows no repeatable speedup across the two sets. The production compiler
+keeps the existing DAG calculation.
