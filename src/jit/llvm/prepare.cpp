@@ -3410,9 +3410,26 @@ compile_native(std::span<const CodeSpan> spans,
   module.setTargetTriple(host->target.getTargetTriple().str());
   module.setDataLayout(host->layout);
   Lowering lowering(module, address, use_ram_page_table);
-  for (std::size_t index = 0; index < spans.size(); ++index) {
-    if (index != 0) { lowering.next_span(); }
-    lowering.instructions(spans[index].address, decoded[index].instructions);
+  for (std::size_t first = 0; first < spans.size();) {
+    auto end = first + 1U;
+    while (end < spans.size() &&
+           spans[end - 1U].address + spans[end - 1U].bytes.size() == spans[end].address) {
+      ++end;
+    }
+    if (first != 0) { lowering.next_span(); }
+    if (end == first + 1U) {
+      lowering.instructions(spans[first].address, decoded[first].instructions);
+    } else {
+      // Lower a contiguous range in address order while keeping each span's
+      // decoded entry map for native dispatch and validation by the caller.
+      std::vector<Instruction> instructions;
+      for (const auto &block : decoded.subspan(first, end - first)) {
+        instructions.insert(
+            instructions.end(), block.instructions.begin(), block.instructions.end());
+      }
+      lowering.instructions(spans[first].address, instructions);
+    }
+    first = end;
   }
   lowering.finish();
   optimize_block(module, *host->machine);

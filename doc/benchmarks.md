@@ -2418,3 +2418,27 @@ All 34 Release tests in the consumer build pass with the trial.
 The 48-frame CoreAudio trial delivers all 1,054 MIDI packets with zero
 drops or underruns and a 0.716 ms render p99. Keep the existing group
 limits given the similar throughput and higher mean render p99.
+
+## Lowering adjacent linked spans on Apple A18 Pro
+
+Split the cycle-counter hardware loop fixture at an instruction inside
+the loop. Both builds link the two adjacent spans. Shared lowering now
+sees the complete loop body and can grant multiple turns. The medians
+over six executions fall from 415.04 to 77.05 ms, giving 5.39× the
+control throughput for this fixture. Both builds retire 176,453,208
+instructions and 180,000,000 cycles with the same tested register values.
+The instruction suite compares the full core state at instruction and
+cycle boundaries and checks both spans' entry maps and sizes.
+
+The warm dense SR-18 reference uses the same twelve linked regions and
+reproduces all six comparison artifacts in both alternating sets. There
+are zero native compilations during timing. Times are means for each pair.
+
+| Order | Control wall | Shared lowering wall | Control CPU | Shared lowering CPU | Control render p99 | Shared lowering render p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A/B/B/A | 3.662 s | 3.777 s | 3.660 s | 3.774 s | 1.218 ms | 1.317 ms |
+| B/A/A/B | 3.770 s | 3.767 s | 3.767 s | 3.764 s | 1.294 ms | 1.250 ms |
+
+All 34 Release tests in the consumer build pass. At 48 kHz and 48 frames,
+CoreAudio delivers all 1,054 MIDI packets with zero drops or underruns
+and a 0.800 ms render p99.

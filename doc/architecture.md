@@ -209,7 +209,9 @@ can enter their target directly. Indirect branches use the function's
 decoded-PC dispatcher, and targets outside the variant return to the
 core's usual transfer path. All spans share the same remaining instruction
 budget and cycle deadline. Each variant's linked function is stored as one
-native object in its artifact. A consumer that permits writes to executable
+native object in its artifact. Consecutive spans with adjacent guest addresses
+share instruction-group and hardware-loop analysis. Each span retains its own
+decoded entry map and byte range. A consumer that permits writes to executable
 guest RAM must request yield before the next instruction when any span in
 the active variant is invalidated. The core can index the containing span
 by guest halfword address when the secondary spans fit in at most two
