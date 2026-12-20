@@ -2275,3 +2275,29 @@ SPORT words and 6,000 guest state samples byte for byte from the same
 reference. All complete without new native compilation. The candidate
 shows no repeatable speedup across the two sets. The production compiler
 keeps the existing DAG calculation.
+
+## Global value numbering trial on Apple A18 Pro
+
+Run LLVM global value numbering after local common subexpression
+elimination and instruction combining, with partial redundancy insertion
+disabled. The full K1–K6 checks preserve output, guest instructions,
+cycles and interrupt delivery with the architectural cycle counter on
+and off. Two alternating kernel pairs raise mean preparation time by
+43–57 percent across the six workloads. K5 improves from 23.19 to
+21.43 ms, while K2 rises from 51.91 to 59.30 ms on the shared host.
+
+Use the same twelve linked regions and the six-second dense SR-18 MIDI
+score after loading each compiler's warm cache. Two alternating sets
+match all stereo PCM, SPORT timestamps, full core checkpoints and
+final board RAM and flash byte for byte. Values below are process CPU
+seconds followed by render p99 in milliseconds.
+
+| Set | Control A1 | Candidate B1 | Candidate B2 | Control A2 |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 3.824 / 0.942 | 3.615 / 0.833 | 3.648 / 1.242 | 4.128 / 1.132 |
+| 2 | 3.645 / 0.930 | 3.548 / 1.255 | 3.725 / 0.846 | 3.666 / 1.267 |
+
+Mean CPU time falls by 8.7 and 0.5 percent in the two sets. The 48-frame
+CoreAudio candidate delivers all 1,054 MIDI packets with zero drops,
+five underruns, and 0.804 ms render p99. Keep the current pass pipeline
+for the general core given the preparation cost and inconsistent gains.
