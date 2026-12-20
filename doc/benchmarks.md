@@ -2544,3 +2544,25 @@ for each pair.
 
 The candidate's 48-frame CoreAudio run delivers all 1,054 MIDI packets
 with zero drops or underruns and a 0.683 ms render p99.
+
+## Retaining event deadlines inside native execution
+
+The trial retains the timer deadline, pending unmasked interrupt state
+and combined group budget between native callbacks. The instruction
+checks cover timer expiry, unmasking a pending interrupt and an interrupt
+latched by a memory read callback.
+
+With counting enabled, K1–K3 and K6 take 6–9 percent less time. K4 and
+K5 take about 3 percent more time. All eight dense SR-18 reference runs
+match all six reference artifacts using the same twelve linked regions
+and zero compilations during timing. Times are means for each pair.
+
+| Order | Control wall | Trial wall | Control CPU | Trial CPU | Control render p99 | Trial render p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A/B/B/A | 3.476 s | 3.725 s | 3.475 s | 3.721 s | 1.213 ms | 1.327 ms |
+| B/A/A/B | 3.576 s | 3.658 s | 3.573 s | 3.656 s | 1.226 ms | 1.285 ms |
+
+At 48 kHz and 48 frames the trial delivers all 1,054 MIDI packets with
+zero drops, four underruns and a 0.737 ms render p99. All 34 Release tests
+pass in the consumer build. Keep the existing
+lowering given the wall-time increase in both dense comparisons.
