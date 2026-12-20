@@ -119,6 +119,20 @@
   R2 = R2 + R1;
   NOP;
 
+.section .text.conditional_loop_grant,"ax",@progbits
+  LSETUP (.Lconditional_top, .Lconditional_bottom) LC0 = P0;
+.Lconditional_top:
+  R0 += 1;
+  R2 = CYCLES;
+  R3 = CYCLES2;
+  R1 = [P1++];
+  CC = R0 == 3;
+.Lconditional_bottom:
+  IF CC JUMP .Lconditional_done;
+  NOP;
+.Lconditional_done:
+  NOP;
+
 .section .text.mac_reduction,"ax",@progbits
   LSETUP (.Lreduce_top, .Lreduce_bottom) LC0 = P2;
 .Lreduce_top:

@@ -207,6 +207,13 @@ std::size_t guarded_run_size(std::span<const Instruction> decoded, std::size_t l
   return branch != nullptr && branch->displacement > 0 ? count : limit;
 }
 
+bool reads_loop_cycle_counter(const Instruction &instruction) noexcept {
+  const auto *move = std::get_if<RegisterMove>(&instruction.operation);
+  return move != nullptr && !instruction.memory_slots && move->condition == MoveCondition::always &&
+         plain_register(move->destination) &&
+         (move->source == Register::cycles || move->source == Register::cycles2);
+}
+
 std::span<const Instruction> loop_body(std::uint32_t address,
                                        std::span<const Instruction> decoded,
                                        std::uint32_t bottom) noexcept {
@@ -214,7 +221,12 @@ std::span<const Instruction> loop_body(std::uint32_t address,
   auto pc = address;
   std::size_t count{};
   for (const auto &op : decoded.first(std::min(decoded.size(), max_body))) {
-    if (pc > bottom || !can_group(op) || is_stack_transfer(op)) { return {}; }
+    const bool conditional_exit =
+        pc == bottom && std::holds_alternative<ConditionalBranch>(op.operation);
+    if (pc > bottom || (!can_group(op) && !conditional_exit && !reads_loop_cycle_counter(op)) ||
+        is_stack_transfer(op)) {
+      return {};
+    }
     if (op.memory_slots && std::holds_alternative<Store>((*op.memory_slots)[0]) &&
         !std::holds_alternative<std::monostate>((*op.memory_slots)[1])) {
       return {};
@@ -233,6 +245,11 @@ std::uint32_t guard_cycle_bound(std::span<const Instruction> decoded) noexcept {
   const auto fixed = conditional ? decoded.first(decoded.size() - 1) : decoded;
   for (const auto &op : fixed) { cycles += nominal_cycles(op); }
   return cycles;
+}
+
+constexpr std::uint32_t conditional_cycles(const ConditionalBranch &branch, bool taken) noexcept {
+  if (taken) { return branch.predict_taken ? 5U : mispredicted_cycles; }
+  return branch.predict_taken ? mispredicted_cycles : 1U;
 }
 
 std::uint32_t sign_extend(std::uint16_t immediate) noexcept {
@@ -498,8 +515,11 @@ private:
 
   llvm::BasicBlock *loop_grant(std::uint32_t address, std::span<const Instruction> decoded);
   llvm::Value *active_loop(const LoopEdge &edge, std::uint32_t next, llvm::Value *count);
-  llvm::Value *
-  turn_quota(LoopBudget budget, std::span<const Instruction> body, std::uint32_t cycles);
+  llvm::Value *loop_ram_disjoint_from_state(llvm::Value *windows);
+  llvm::Value *turn_quota(LoopBudget budget,
+                          std::span<const Instruction> body,
+                          std::uint32_t cycles,
+                          std::uint32_t exit_extra_cycles);
   ReductionStream reduction_stream(const Load &stream, llvm::BasicBlock *retry);
   void reduce_mac(const MacReduction &reduction, llvm::BasicBlock *retry);
   const LoopEdge *loop_edge(std::uint32_t address) const;
@@ -518,6 +538,7 @@ private:
                               std::size_t count,
                               std::uint32_t cycles);
   llvm::Value *branch_target(std::uint32_t address, const Branch &operation);
+  llvm::Value *branch_taken(const ConditionalBranch &branch);
   BranchDecision
   decide_branch(std::uint32_t address, const ConditionalBranch &branch, llvm::Value *fallthrough);
   void dispatch_next(llvm::Value &next_pc,
@@ -2663,19 +2684,22 @@ void Lowering::instruction(std::uint32_t address,
   dispatch_next(*next_pc, sequential, direct, target == nullptr);
 }
 
+llvm::Value *Lowering::branch_taken(const ConditionalBranch &branch) {
+  auto *const cc =
+      builder_.CreateIsNotNull(builder_.CreateAnd(read(Register::astat), condition_flag));
+  return branch.when_set ? cc : builder_.CreateNot(cc);
+}
+
 BranchDecision Lowering::decide_branch(std::uint32_t address,
                                        const ConditionalBranch &branch,
                                        llvm::Value *fallthrough) {
-  auto *const cc =
-      builder_.CreateIsNotNull(builder_.CreateAnd(read(Register::astat), condition_flag));
-  auto *const taken = branch.when_set ? cc : builder_.CreateNot(cc);
+  auto *const taken = branch_taken(branch);
   auto *const target = builder_.getInt32(address + static_cast<std::uint32_t>(branch.displacement));
-  const auto taken_cycles = branch.predict_taken ? 5U : mispredicted_cycles;
-  const auto skipped_cycles = branch.predict_taken ? mispredicted_cycles : 1U;
   return {.next_pc = builder_.CreateSelect(taken, target, fallthrough),
           .target = target,
-          .cycles = builder_.CreateSelect(
-              taken, builder_.getInt32(taken_cycles), builder_.getInt32(skipped_cycles))};
+          .cycles = builder_.CreateSelect(taken,
+                                          builder_.getInt32(conditional_cycles(branch, true)),
+                                          builder_.getInt32(conditional_cycles(branch, false)))};
 }
 
 void Lowering::dispatch_next(llvm::Value &next_pc,
@@ -2953,19 +2977,27 @@ void Lowering::reduce_mac(const MacReduction &reduction, llvm::BasicBlock *retry
   update_status(accumulator_0_overflow << (2U * reduction.index), builder_.getInt32(0));
 }
 
-llvm::Value *
-Lowering::turn_quota(LoopBudget budget, std::span<const Instruction> body, std::uint32_t cycles) {
+llvm::Value *Lowering::turn_quota(LoopBudget budget,
+                                  std::span<const Instruction> body,
+                                  std::uint32_t cycles,
+                                  std::uint32_t exit_extra_cycles) {
   const auto minimum = [&](llvm::Value *left, llvm::Value *right) {
     return builder_.CreateSelect(builder_.CreateICmpULT(left, right), left, right);
   };
   // Admit only complete turns strictly before either event horizon.
   auto *const clock_room = minimum(budget.cycles, budget.timer);
-  auto *const deadline_turns = builder_.CreateUDiv(
-      builder_.CreateSub(clock_room, builder_.getInt64(1)), builder_.getInt64(cycles));
+  auto *before_events = builder_.CreateSub(clock_room, builder_.getInt64(1));
+  if (exit_extra_cycles != 0) {
+    // At most the final admitted turn can take the more expensive exit.
+    auto *const extra = builder_.getInt64(exit_extra_cycles);
+    before_events = builder_.CreateSub(before_events, minimum(before_events, extra));
+  }
+  auto *const deadline_turns = builder_.CreateUDiv(before_events, builder_.getInt64(cycles));
   auto *const work_turns = builder_.CreateUDiv(budget.instructions, builder_.getInt64(body.size()));
   auto *const count_turns = builder_.CreateZExt(budget.turns, builder_.getInt64Ty());
   constexpr auto cycle_limit = std::numeric_limits<std::uint32_t>::max();
-  auto *const capped = minimum(count_turns, builder_.getInt64(cycle_limit / cycles));
+  auto *const capped =
+      minimum(count_turns, builder_.getInt64((cycle_limit - exit_extra_cycles) / cycles));
   return builder_.CreateTrunc(minimum(minimum(deadline_turns, work_turns), capped),
                               builder_.getInt32Ty());
 }
@@ -2986,6 +3018,30 @@ llvm::Value *Lowering::active_loop(const LoopEdge &edge, std::uint32_t next, llv
   return builder_.CreateAnd(exclusive, builder_.CreateICmpUGT(count, builder_.getInt32(1)));
 }
 
+llvm::Value *Lowering::loop_ram_disjoint_from_state(llvm::Value *windows) {
+  auto *const integer = builder_.getIntPtrTy(function_->getParent()->getDataLayout());
+  auto *const state = builder_.CreatePtrToInt(function_->getArg(0), integer);
+  auto *const padding = llvm::ConstantInt::get(integer, sizeof(State) - 1U);
+  llvm::Value *disjoint = builder_.getTrue();
+  for (std::size_t index = 0; index < RamWindows{}.size(); ++index) {
+    const auto member = [&](std::size_t offset) {
+      return builder_.CreateInBoundsGEP(
+          builder_.getInt8Ty(), windows, builder_.getInt64(index * sizeof(RamWindow) + offset));
+    };
+    auto *const bytes =
+        builder_.CreateLoad(builder_.getPtrTy(), member(offsetof(RamWindow, bytes)));
+    auto *const length =
+        builder_.CreateLoad(builder_.getInt32Ty(), member(offsetof(RamWindow, end_offsets)));
+    auto *const base = builder_.CreatePtrToInt(bytes, integer);
+    auto *const offset = builder_.CreateAdd(builder_.CreateSub(state, base), padding);
+    auto *const span = builder_.CreateAdd(builder_.CreateZExtOrTrunc(length, integer), padding);
+    auto *const separated =
+        builder_.CreateOr(builder_.CreateIsNull(length), builder_.CreateICmpUGE(offset, span));
+    disjoint = builder_.CreateAnd(disjoint, separated);
+  }
+  return disjoint;
+}
+
 llvm::BasicBlock *Lowering::loop_grant(std::uint32_t address,
                                        std::span<const Instruction> decoded) {
   const auto edge = std::ranges::find(loop_edges_, address, &LoopEdge::top);
@@ -2994,7 +3050,11 @@ llvm::BasicBlock *Lowering::loop_grant(std::uint32_t address,
   if (body.empty()) { return nullptr; }
   const auto size = body.size();
   const auto next = edge->bottom + static_cast<std::uint32_t>(body.back().size_bytes);
-  const auto turn_cycles = guard_cycle_bound(body);
+  const auto *const branch = std::get_if<ConditionalBranch>(&body.back().operation);
+  const auto cycle_bound = guard_cycle_bound(body);
+  const auto turn_cycles =
+      branch == nullptr ? cycle_bound
+                        : cycle_bound - mispredicted_cycles + conditional_cycles(*branch, false);
 
   auto &context = builder_.getContext();
   const auto create = [&](const char *name) {
@@ -3023,21 +3083,24 @@ llvm::BasicBlock *Lowering::loop_grant(std::uint32_t address,
                           .cycles = builder_.CreateSub(cycle_budget_, consumed),
                           .timer = builder_.CreateSub(deadline, elapsed),
                           .turns = lc};
-  auto *const turns = turn_quota(budget, body, turn_cycles);
+  auto *const turns = turn_quota(budget, body, turn_cycles, cycle_bound - turn_cycles);
   const auto reduction = mac_reduction(body);
   auto *const scalar_quota = reduction ? create("loop.scalar.quota") : quota_block;
-  const auto retire = [&](llvm::Value *completed, Progress prefix, llvm::Value *pc) {
-    auto *const elapsed_turns = builder_.CreateMul(completed, builder_.getInt32(turn_cycles));
-    advance_cycles(builder_.CreateAdd(
-        elapsed_turns, builder_.getInt32(static_cast<std::uint32_t>(prefix.cycles))));
-    auto *const retired =
-        builder_.CreateAdd(builder_.CreateMul(builder_.CreateZExt(completed, builder_.getInt64Ty()),
-                                              builder_.getInt64(size)),
-                           builder_.getInt64(prefix.instructions));
-    builder_.CreateStore(builder_.CreateSub(remaining, retired), remaining_);
-    write(counter, builder_.CreateSub(lc, completed));
-    builder_.CreateStore(pc, pc_);
-  };
+  const auto retire =
+      [&](llvm::Value *completed, Progress prefix, llvm::Value *pc, bool exit_turn = false) {
+        auto *const elapsed_turns = builder_.CreateMul(completed, builder_.getInt32(turn_cycles));
+        advance_cycles(builder_.CreateAdd(
+            elapsed_turns, builder_.getInt32(static_cast<std::uint32_t>(prefix.cycles))));
+        auto *const retired = builder_.CreateAdd(
+            builder_.CreateMul(builder_.CreateZExt(completed, builder_.getInt64Ty()),
+                               builder_.getInt64(size)),
+            builder_.getInt64(prefix.instructions));
+        builder_.CreateStore(builder_.CreateSub(remaining, retired), remaining_);
+        auto *const counter_turns =
+            exit_turn ? builder_.CreateAdd(completed, builder_.getInt32(1)) : completed;
+        write(counter, builder_.CreateSub(lc, counter_turns));
+        builder_.CreateStore(pc, pc_);
+      };
   if (reduction) {
     auto *const vector = create("loop.vector");
     builder_.CreateCondBr(
@@ -3052,15 +3115,42 @@ llvm::BasicBlock *Lowering::loop_grant(std::uint32_t address,
     builder_.CreateCondBr(exhausted, resume_, head);
     builder_.SetInsertPoint(scalar_quota);
   }
-  builder_.CreateCondBr(builder_.CreateICmpUGT(turns, builder_.getInt32(1)), native, slow);
+  const auto reads_counter = std::ranges::any_of(body, reads_loop_cycle_counter);
+  auto *const native_entry = reads_counter ? create("loop.counter.view") : scalar_quota;
+  builder_.CreateCondBr(builder_.CreateICmpUGT(turns, builder_.getInt32(1)),
+                        reads_counter ? native_entry : native,
+                        slow);
+  llvm::Value *cycle_low{};
+  llvm::Value *cycle_high{};
+  llvm::Value *counter_enabled{};
+  if (reads_counter) {
+    builder_.SetInsertPoint(native_entry);
+    cycle_low = read(Register::cycles);
+    cycle_high = builder_.CreateLoad(builder_.getInt32Ty(), cycles_high_);
+    counter_enabled =
+        builder_.CreateIsNotNull(builder_.CreateAnd(read(Register::syscfg), cycle_counter_enable));
+    auto *const writes = builder_.CreateInBoundsGEP(
+        builder_.getInt8Ty(), native_writes_, builder_.getInt64(offsetof(NativeWrites, windows)));
+    // The projected counter stays local until retirement, so a native RAM
+    // window must be disjoint from the architectural state during this grant.
+    auto *const safe_windows = builder_.CreateAnd(loop_ram_disjoint_from_state(read_windows_),
+                                                  loop_ram_disjoint_from_state(writes));
+    probable_branch(safe_windows, native, slow);
+  }
   builder_.SetInsertPoint(native);
   auto *const outstanding = builder_.CreatePHI(builder_.getInt32Ty(), 2, "loop.turns");
-  outstanding->addIncoming(turns, scalar_quota);
+  outstanding->addIncoming(turns, native_entry);
+  llvm::Value *elapsed_turns{};
+  if (reads_counter) {
+    elapsed_turns =
+        builder_.CreateMul(builder_.CreateSub(turns, outstanding), builder_.getInt32(turn_cycles));
+  }
   std::uint32_t pc = address;
   std::uint32_t prefix_cycles{};
   accumulator_widths_.fill(accumulator_bits);
   loop_ram_only_ = true;
   for (std::size_t index = 0; index < body.size(); ++index) {
+    if (branch != nullptr && pc == edge->bottom) { break; }
     const auto &op = body[index];
     const auto *const rd = std::get_if<Load>(&op.operation);
     const auto *const wr = std::get_if<Store>(&op.operation);
@@ -3081,6 +3171,20 @@ llvm::BasicBlock *Lowering::loop_grant(std::uint32_t address,
       } else {
         store(*wr, retry);
       }
+    } else if (reads_loop_cycle_counter(op)) {
+      const auto &move = std::get<RegisterMove>(op.operation);
+      if (move.source == Register::cycles) {
+        auto *const elapsed = builder_.CreateAdd(elapsed_turns, builder_.getInt32(prefix_cycles));
+        auto *const counted = builder_.CreateSelect(counter_enabled, elapsed, builder_.getInt32(0));
+        auto *const low = builder_.CreateAdd(cycle_low, counted);
+        auto *const carry = builder_.CreateICmpULT(low, cycle_low);
+        auto *const high =
+            builder_.CreateAdd(cycle_high, builder_.CreateZExt(carry, builder_.getInt32Ty()));
+        write(Register::cycles2, high);
+        write(move.destination, low);
+      } else {
+        write(move.destination, read(Register::cycles2));
+      }
     } else {
       effects(pc, op);
     }
@@ -3088,6 +3192,19 @@ llvm::BasicBlock *Lowering::loop_grant(std::uint32_t address,
     pc += static_cast<std::uint32_t>(op.size_bytes);
   }
   loop_ram_only_ = false;
+  if (branch != nullptr) {
+    auto *const leave = create("loop.taken");
+    auto *const repeat = create("loop.skipped");
+    probable_branch(builder_.CreateNot(branch_taken(*branch)), repeat, leave);
+    builder_.SetInsertPoint(leave);
+    const auto target = edge->bottom + static_cast<std::uint32_t>(branch->displacement);
+    retire(builder_.CreateSub(turns, outstanding),
+           {.instructions = size, .cycles = prefix_cycles + conditional_cycles(*branch, true)},
+           builder_.getInt32(target),
+           true);
+    builder_.CreateBr(resume_);
+    builder_.SetInsertPoint(repeat);
+  }
   auto *const tail = builder_.GetInsertBlock();
   auto *const left = builder_.CreateSub(outstanding, builder_.getInt32(1));
   outstanding->addIncoming(left, tail);
