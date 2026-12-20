@@ -2442,3 +2442,32 @@ are zero native compilations during timing. Times are means for each pair.
 All 34 Release tests in the consumer build pass. At 48 kHz and 48 frames,
 CoreAudio delivers all 1,054 MIDI packets with zero drops or underruns
 and a 0.800 ms render p99.
+
+## Native grants for backward conditional loops
+
+The trial batches complete turns of a backward conditional branch.
+It follows forward skips within the body and retires the exact prefix
+before taking an unexpected path or retrying a RAM access. Instruction
+tests compare whole core state with single stepping across 256 cycle
+deadlines and cover counter overflow, a forward skip's fallthrough,
+normal loop exit and an access beyond mapped RAM.
+
+In a synthetic read-only loop with two conditional branches, the
+medians over six executions are 71.77 ms for the control and 50.41 ms
+for the trial, yielding 1.42× the control throughput. Both retire
+60,000,000 instructions and 180,000,000 cycles with the same registers.
+
+All eight warm dense SR-18 runs reproduce the same PCM, SPORT timestamps,
+guest and core checkpoints, final RAM and flash. Both compilers use the
+same twelve linked regions and do zero native compilations during timing.
+Times are means for each pair on the shared host.
+
+| Order | Control wall | Trial wall | Control CPU | Trial CPU | Control render p99 | Trial render p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A/B/B/A | 3.560 s | 3.708 s | 3.559 s | 3.705 s | 1.213 ms | 1.277 ms |
+| B/A/A/B | 3.799 s | 3.673 s | 3.794 s | 3.671 s | 1.339 ms | 1.242 ms |
+
+All 34 Release tests in the consumer build pass. CoreAudio at 48 kHz
+and 48 frames delivers all 1,054 MIDI packets with zero drops or underruns
+and a 0.736 ms render p99. Keep the existing lowering given the mixed
+results over the complete reference replay.
