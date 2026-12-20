@@ -2327,3 +2327,41 @@ variation. Values are process CPU seconds and render p99 in milliseconds.
 The 48-frame CoreAudio candidate delivers all 1,054 MIDI packets with zero
 drops, one underrun and 0.933 ms render p99. Keep the existing lowering
 for the dense replay given the mixed application results.
+
+## Bounded hardware loops with a conditional exit
+
+Compare with `bdb9a45` on Apple A18 Pro. A synthetic hardware loop reads
+`CYCLES` and `CYCLES2` before testing its exit condition. In two alternating
+pairs with three warm executions per run, the control medians are 398.73
+and 412.56 ms. The candidate medians are 113.69 and 117.44 ms, giving
+3.51× the control throughput for this loop. Each run retires 176,453,208
+instructions and 180,000,000 cycles with the same register values, PC and
+hardware loop counter.
+
+The instruction tests compare the whole architectural state against
+single stepping at each of forty deadlines. They cover both prediction
+encodings, enabled and disabled cycle counting, counter overflow, an
+early exit, count exhaustion, a mapped access fault and a host RAM
+mapping that aliases the cycle counter.
+
+On the original dense SR-18 firmware replay, the warm builds preserve
+PCM, SPORT timestamps, full core snapshots, RAM and flash at the same
+linked-region plan. These sets do not show a repeatable overall change
+in render speed on the shared host. Values are mean process CPU seconds.
+
+| Order | Control | Candidate |
+| --- | ---: | ---: |
+| A/B/B/A | 4.674 | 5.322 |
+| B/A/A/B | 6.099 | 5.954 |
+| A/B/B/A | 3.577 | 3.684 |
+
+A separate diagnostic replay that samples at varying cycles within each
+render boundary still matches the six comparison artifacts. The sampled
+cycle-reading loop accounts for 62 of 6,000 guest PC samples. Its regular
+render-boundary frequency overstates its share of guest execution.
+
+All 34 Release tests in the consumer build pass. In a paired CoreAudio
+replay at 48 kHz and 48 frames, both builds deliver all 1,054 MIDI
+packets with zero drops or underruns. Render p99 is 0.776 ms for the
+control and 0.754 ms for the candidate. A prior candidate run on the
+busier host records eight underruns with all packets received.

@@ -671,6 +671,80 @@ bool admitted_loop_progress() {
          reg(registers, Register::p1) == data_address + data.size();
 }
 
+bool admitted_conditional_loop(bool predict_taken, bool cycle_counter) {
+  // From .text.conditional_loop_grant in cycles.s.
+  auto code =
+      std::to_array<std::uint8_t>({0xa2, 0xe0, 0x07, 0x00, 0x08, 0x64, 0x96, 0x31, 0x9f, 0x31,
+                                   0x09, 0x90, 0x18, 0x0c, 0x02, 0x18, 0x00, 0x00, 0x00, 0x00});
+  if (predict_taken) { code[15] |= 0x04U; }
+  constexpr auto entry = 0x1e00U;
+  constexpr auto data_address = 0x8000U;
+  const std::array spans{
+      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(code))}};
+  const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
+  const auto image =
+      blackfin::Core::compile({.identity = "conditional-loop-grant", .variants = variants});
+  if (!image) { return false; }
+
+  std::array<std::byte, 32> data{};
+  constexpr auto word_bytes = sizeof(std::uint32_t);
+  for (std::size_t offset = 0; offset < data.size(); offset += word_bytes) {
+    data[offset] = static_cast<std::byte>(offset / word_bytes + 1U);
+  }
+
+  struct Scenario {
+    std::uint32_t turns;
+    std::size_t words;
+    bool alias_counter{};
+  };
+
+  constexpr std::array cases{Scenario{2, 8}, Scenario{8, 8}, Scenario{8, 2}, Scenario{8, 1, true}};
+  for (const auto scenario : cases) {
+    std::array<blackfin::Ram, 1> grouped_window{};
+    std::array<blackfin::Ram, 1> stepped_window{};
+    blackfin::Core grouped;
+    blackfin::Core stepped;
+    const auto backing = [&](blackfin::Core &core) {
+      if (!scenario.alias_counter) { return std::span(data).first(scenario.words * word_bytes); }
+      auto &values = const_cast<Registers &>(core.state().registers).values;
+      return std::span<std::byte>(std::as_writable_bytes(
+          std::span(&values[static_cast<std::size_t>(Register::cycles)], 1)));
+    };
+    grouped_window.front() = {.first = data_address, .bytes = backing(grouped)};
+    stepped_window.front() = {.first = data_address, .bytes = backing(stepped)};
+    grouped.set_memory(blackfin::Memory::fixed_mapped(grouped_window));
+    stepped.set_memory(blackfin::Memory::fixed_mapped(stepped_window));
+    grouped.install(*image, 0);
+    stepped.install(*image, 0);
+    Registers initial{.pc = entry};
+    initial.values[static_cast<std::size_t>(Register::p0)] = scenario.turns;
+    initial.values[static_cast<std::size_t>(Register::p1)] = data_address;
+    if (cycle_counter) {
+      initial.values[static_cast<std::size_t>(Register::syscfg)] |= 2U;
+      initial.values[static_cast<std::size_t>(Register::cycles)] = 0xfffffff8U;
+    }
+    constexpr auto last_deadline = 40U;
+    for (unsigned deadline = 1; deadline <= last_deadline; ++deadline) {
+      grouped.reset(entry);
+      stepped.reset(entry);
+      grouped.set_registers(initial);
+      stepped.set_registers(initial);
+      while (stepped.progress().cycles < deadline) {
+        if (stepped.run(1).execution != ExecutionState::yielded) { break; }
+      }
+      static_cast<void>(grouped.run_until(deadline));
+      if (grouped.state() != stepped.state()) { return false; }
+    }
+    const auto turns = std::min(scenario.turns, 3U);
+    if (reg(grouped.registers(), Register::r0) !=
+            std::min(turns, static_cast<unsigned>(scenario.words + 1U)) ||
+        (grouped.state().execution == ExecutionState::fault) != (scenario.words < turns)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool check_mac_reduction_limits(blackfin::Core &grouped,
                                 blackfin::Core &exact,
                                 const Registers &initial,
@@ -1056,6 +1130,8 @@ int main() {
       !cycle_deadlines(*image, guarded_dsp_entry, signed_halfword_max) ||
       !guarded_dsp_loop(*image) || !guarded_call() || !guarded_direct_branches() ||
       !store_pair_boundaries() || !guarded_loop_edge() || !admitted_loop_progress() ||
+      !admitted_conditional_loop(false, false) || !admitted_conditional_loop(true, false) ||
+      !admitted_conditional_loop(false, true) || !admitted_conditional_loop(true, true) ||
       !admitted_mac_reduction(false) || !admitted_mac_reduction(true) || !local_jump_boundaries() ||
       !local_jumps() || !indirect_transfers() || !forward_targets()) {
     std::cerr << "Blackfin cycle-counter test failed\n";
