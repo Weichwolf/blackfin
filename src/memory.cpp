@@ -83,7 +83,8 @@ std::span<const Ram> Memory::regions() const noexcept {
   return {&ram_, 1};
 }
 
-MemoryBus::MemoryBus(Memory memory, const Io *io) noexcept : memory_(memory), io_(io) {
+MemoryBus::MemoryBus(Memory memory, const Io *io, const State *native_state) noexcept
+    : memory_(memory), io_(io), native_state_(native_state) {
   native_writes_.io = io_;
   set_memory(memory);
 }
@@ -114,11 +115,25 @@ void MemoryBus::set_memory(Memory memory) noexcept {
   constexpr auto first_core_mmr = std::uint64_t{0xffe00000U};
   std::size_t read_index{};
   std::size_t write_index{};
+  const auto state_base = reinterpret_cast<std::uintptr_t>(native_state_);
+  const auto overlaps_state = [state_base](const void *bytes, std::size_t size) {
+    if (state_base == 0 || bytes == nullptr || size == 0) { return false; }
+    const auto host_base = reinterpret_cast<std::uintptr_t>(bytes);
+    return host_base <= state_base ? state_base - host_base < size
+                                   : host_base - state_base < sizeof(State);
+  };
+  const bool write_watch_overlaps_state =
+      io_ != nullptr && overlaps_state(io_->mapped_write_range, sizeof(MappedWriteRange));
   for (const auto &region : memory_.regions()) {
     const auto end = end_of(region);
     first_mapped_ = std::min(first_mapped_, region.first);
     end_mapped_ = std::max(end_mapped_, end);
     if (region.first >= first_core_mmr) { continue; }
+    // Keep mappings that overlap the architectural state on the scalar bus.
+    if (overlaps_state(region.bytes.data(), region.bytes.size()) ||
+        overlaps_state(region.access_range, sizeof(MappedRange))) {
+      continue;
+    }
     const auto native_end = std::min(end, first_core_mmr);
     const auto length = static_cast<std::uint32_t>(native_end - region.first);
     const RamWindow window{
@@ -141,7 +156,8 @@ void MemoryBus::set_memory(Memory memory) noexcept {
       index_pages(native_reads_.page_offsets, read_index, read_miss);
       native_reads_.windows[read_index++] = window;
     }
-    if (region.writable && write_index < native_writes_.windows.size()) {
+    if (region.writable && !write_watch_overlaps_state &&
+        write_index < native_writes_.windows.size()) {
       index_pages(native_writes_.page_offsets, write_index, write_miss);
       native_writes_.windows[write_index++] = window;
     }
@@ -155,7 +171,9 @@ void MemoryBus::set_memory(Memory memory) noexcept {
     const auto width = widths[i];
     const auto mask = static_cast<std::uint32_t>(width) - 1U;
     if (view.value != nullptr && view.valid_until != nullptr && view.address < first_core_mmr &&
-        (view.address & mask) == 0 && find(view.address, width) == nullptr) {
+        (view.address & mask) == 0 && find(view.address, width) == nullptr &&
+        !overlaps_state(view.value, sizeof(*view.value)) &&
+        !overlaps_state(view.valid_until, sizeof(*view.valid_until))) {
       native_reads_.registers[i] = view;
     }
   }
@@ -246,6 +264,7 @@ Bus MemoryBus::bindings() noexcept {
   return {
       .native_reads = &native_reads_,
       .native_writes = &native_writes_,
+      .native_state = native_state_,
       .context = this,
       .access =
           [](void *owner, auto operation, auto address, auto value) noexcept {

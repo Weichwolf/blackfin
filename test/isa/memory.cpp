@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -223,7 +224,8 @@ bool stack_frames() {
   }
 
   std::array<std::byte, 0x400> storage{};
-  blackfin::MemoryBus mapped(blackfin::Memory::window({.first = base, .bytes = storage}), nullptr);
+  blackfin::MemoryBus mapped(
+      blackfin::Memory::window({.first = base, .bytes = storage}), nullptr, &state);
   state = initial;
   return block->run(state, mapped.bindings()) == Stop::completed && state.registers == expected &&
          std::ranges::equal(std::as_bytes(std::span(memory.bytes)), storage);
@@ -243,10 +245,10 @@ bool stack_frame_partial_faults() {
   if (!link || !unlink) { return false; }
 
   std::array<std::byte, word_bytes> storage{};
-  blackfin::MemoryBus mapped(blackfin::Memory::window({.first = mapped_address, .bytes = storage}),
-                             nullptr);
-  const auto bus = mapped.bindings();
   State state{.registers = {.pc = entry}};
+  blackfin::MemoryBus mapped(
+      blackfin::Memory::window({.first = mapped_address, .bytes = storage}), nullptr, &state);
+  const auto bus = mapped.bindings();
   reg(state, Register::sp) = original_stack;
   reg(state, Register::fp) = original_frame;
   reg(state, Register::rets) = original_return;
@@ -350,7 +352,7 @@ bool grouped_stack_pop_register_deadline() {
           },
       .register_reads = {
           {{}, {}, {.address = base, .value = &snapshot, .valid_until = &deadline}}}};
-  blackfin::MemoryBus memory(blackfin::Memory::external(), &io);
+  blackfin::MemoryBus memory(blackfin::Memory::external(), &io, &state);
   return block->run(state, memory.bindings()) == Stop::completed &&
          reg(state, Register::astat) == condition && reg(state, Register::r0) == 2 &&
          reg(state, Register::sp) == base + sizeof(std::uint32_t);
@@ -478,13 +480,110 @@ bool mapped_bounds() {
   return bus.read(bus.context, MemoryWidth::word, high, value) && value == expected;
 }
 
+bool mapped_state_alias(bool use_ram_page_table) {
+  // R0 = 1; [P0] = R0; R1 = [P1]; R2 = [P0]; R0 = 2; [P0] = R0;
+  constexpr auto alias_code = std::to_array<std::uint8_t>(
+      {0x08, 0x60, 0x00, 0x93, 0x09, 0xa0, 0x02, 0xa0, 0x10, 0x60, 0x00, 0x93});
+  const auto block = blackfin::PreparedBlock::prepare(
+      entry, std::as_bytes(std::span(alias_code)), use_ram_page_table);
+  if (!block) { return false; }
+
+  State state{.registers = {.pc = entry}};
+  constexpr auto separate_address = base + 0x10000U;
+  constexpr auto value = 42U;
+  std::array<std::byte, 4> storage{std::byte{value}};
+  const std::array regions{
+      blackfin::Ram{.first = base,
+                    .bytes = std::as_writable_bytes(std::span(&reg(state, Register::r1), 1))},
+      blackfin::Ram{.first = separate_address, .bytes = storage}};
+  const auto little = [](std::uint32_t word) {
+    if constexpr (std::endian::native == std::endian::big) { return std::byteswap(word); }
+    return word;
+  };
+  blackfin::MemoryBus memory(blackfin::Memory::fixed_mapped(regions), nullptr, &state);
+  reg(state, Register::p0) = base;
+  reg(state, Register::p1) = separate_address;
+  return block->run(state, memory.bindings()) == Stop::completed &&
+         reg(state, Register::r1) == little(2) && reg(state, Register::r2) == little(value);
+}
+
+bool observed_counter_alias(bool register_view) {
+  // NOP; R1 = [P0]; NOP.
+  constexpr auto code = std::to_array<std::uint8_t>({0x00, 0x00, 0x01, 0xa0, 0x00, 0x00});
+  const auto block = blackfin::PreparedBlock::prepare(entry, std::as_bytes(std::span(code)));
+  if (!block) { return false; }
+
+  State state{.registers = {.pc = entry}};
+  reg(state, Register::syscfg) |= 2U;
+  reg(state, Register::p0) = base;
+  auto &counter = reg(state, Register::cycles);
+  const std::uint64_t deadline = 100;
+  const blackfin::Io io{
+      .owner = &state,
+      .read =
+          [](void *owner, std::uint32_t address, MemoryWidth width, std::uint32_t &value) noexcept {
+            if (address != base || width != MemoryWidth::word) { return false; }
+            value = reg(*static_cast<State *>(owner), Register::cycles);
+            return true;
+          },
+      .register_reads = {{{}, {}, {.address = base, .value = &counter, .valid_until = &deadline}}}};
+  const auto memory =
+      register_view ? blackfin::Memory::external()
+                    : blackfin::Memory::window(
+                          {.first = base, .bytes = std::as_writable_bytes(std::span(&counter, 1))});
+  // A mapped word has little-endian guest order, including on a big-endian host.
+  const auto expected =
+      register_view || std::endian::native == std::endian::little ? 1U : std::byteswap(1U);
+  blackfin::MemoryBus bus(memory, &io, &state);
+  return block->run(state, bus.bindings()) == Stop::completed &&
+         reg(state, Register::r1) == expected && counter == 3 && state.progress.cycles == 3;
+}
+
+bool observed_counter_write(bool changes_progress) {
+  // NOP; [P0] = R0; NOP.
+  constexpr auto code = std::to_array<std::uint8_t>({0x00, 0x00, 0x00, 0x93, 0x00, 0x00});
+  const auto block = blackfin::PreparedBlock::prepare(entry, std::as_bytes(std::span(code)));
+  if (!block) { return false; }
+  State state{.registers = {.pc = entry}};
+  reg(state, Register::syscfg) |= 2U;
+  reg(state, Register::p0) = base;
+  reg(state, Register::r0) = 0x17U;
+  std::array<std::byte, 4> storage{};
+
+  struct Observation {
+    State *state;
+    bool changes_progress;
+    std::uint32_t count{};
+    std::uint32_t counter{};
+  } observation{.state = &state, .changes_progress = changes_progress};
+
+  const blackfin::Io io{
+      .owner = &observation,
+      .on_mapped_write = [](void *owner, std::uint32_t address, MemoryWidth width) noexcept {
+        if (address != base || width != MemoryWidth::word) { return; }
+        auto &seen = *static_cast<Observation *>(owner);
+        ++seen.count;
+        seen.counter = reg(*seen.state, Register::cycles);
+        if (seen.changes_progress) { seen.state->progress.cycles += 1000; }
+      }};
+  blackfin::MemoryBus memory(
+      blackfin::Memory::window({.first = base, .bytes = storage}), &io, &state);
+  return block->run(state, memory.bindings()) == Stop::completed && observation.count == 1 &&
+         observation.counter == 1 && storage[0] == std::byte{0x17} &&
+         reg(state, Register::cycles) == 3 &&
+         state.progress.cycles == (changes_progress ? 1003U : 3U);
+}
+
 }
 
 int main() try {
   if (!scalar_transfers() || !load_faults() || !pointer_modified_transfers() || !stack_frames() ||
       !stack_frame_partial_faults() || !grouped_stack_push_faults() ||
       !grouped_stack_pop_register_deadline() || !mapped_transfer_widths() ||
-      !mapped_write_notification() || !mapped_window_rebind() || !mapped_bounds()) {
+      !mapped_write_notification() || !mapped_window_rebind() || !mapped_bounds() ||
+      !mapped_state_alias(false) || !mapped_state_alias(true) || !observed_counter_alias(false) ||
+      !observed_counter_alias(true) || !observed_counter_write(false) ||
+      !observed_counter_write(true)) {
     std::cerr << "Incorrect memory transfer, scalar branch or stack-frame behavior\n";
     return EXIT_FAILURE;
   }
