@@ -2301,3 +2301,29 @@ Mean CPU time falls by 8.7 and 0.5 percent in the two sets. The 48-frame
 CoreAudio candidate delivers all 1,054 MIDI packets with zero drops,
 five underruns, and 0.804 ms render p99. Keep the current pass pipeline
 for the general core given the preparation cost and inconsistent gains.
+
+## Scoped RAM alias metadata trial on Apple A18 Pro
+
+Keep memory windows overlapping architectural State on the scalar bus.
+Annotate validated native RAM loads and stores as disjoint from direct
+accesses to State. MMIO views and runtime calls remain observable. The
+memory regression maps RAM onto a guest register and compares the read
+and write order with both native window selection modes. All 34 Release
+checks in the SR-18 consumer build pass.
+
+Two alternating kernel pairs lower K3 from 7.24 to 6.48 ms and K5 from
+16.51 to 11.72 ms. The other four kernels change by less than 4 percent.
+Three alternating dense SR-18 sets preserve all six benchmark artifacts
+with twelve linked regions and zero warm compilations. The third set
+requests interactive host QoS for both binaries to reduce placement
+variation. Values are process CPU seconds and render p99 in milliseconds.
+
+| Set | Control A1 | Candidate B1 | Candidate B2 | Control A2 |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 6.219 / 2.317 | 5.932 / 2.143 | 5.965 / 3.070 | 6.161 / 2.382 |
+| 2 | 4.899 / 1.319 | 5.830 / 2.174 | 5.957 / 2.687 | 6.178 / 2.646 |
+| 3 | 5.027 / 1.488 | 6.027 / 2.846 | 6.021 / 3.697 | 5.881 / 3.303 |
+
+The 48-frame CoreAudio candidate delivers all 1,054 MIDI packets with zero
+drops, one underrun and 0.933 ms render p99. Keep the existing lowering
+for the dense replay given the mixed application results.
