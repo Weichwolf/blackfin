@@ -2393,3 +2393,28 @@ all 1,054 MIDI packets with zero drops. The control records 14 underruns
 and 0.771 ms render p99. The trial records three underruns and 0.726 ms
 render p99. Keep the existing retirement path given the kernel
 regressions and the small gains in the full replay.
+
+## Longer guarded instruction groups on Apple A18 Pro
+
+The trial applies a sixteen-instruction limit uniformly to eligible runs.
+It preserves entry at known branch targets, the hardware-loop boundary
+checks, and scalar retries after the completed prefix of a memory group.
+The candidate's rehearsal learns a different grouping of twelve regions.
+For timing, both compilers use the control's plan and their own warm
+artifacts so that region placement stays fixed.
+
+All eight runs reproduce the same PCM, SPORT timestamps, guest and core
+checkpoints, final RAM and flash with zero native compilations. Times
+are means for each pair.
+
+| Order | Control wall | Trial wall | Control CPU | Trial CPU | Control render p99 | Trial render p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A/B/B/A | 2.488 s | 2.501 s | 2.486 s | 2.492 s | 0.578 ms | 0.603 ms |
+| B/A/A/B | 3.122 s | 3.072 s | 3.065 s | 3.043 s | 0.910 ms | 0.949 ms |
+
+The fastest individual run uses the production grouping, rendering six
+seconds in 2.418 seconds (2.481× real time) with a 0.540 ms render p99.
+All 34 Release tests in the consumer build pass with the trial.
+The 48-frame CoreAudio trial delivers all 1,054 MIDI packets with zero
+drops or underruns and a 0.716 ms render p99. Keep the existing group
+limits given the similar throughput and higher mean render p99.
