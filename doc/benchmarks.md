@@ -2498,3 +2498,25 @@ MIDI packets with zero drops. The control runs record zero underruns and
 0.688 ms render p99 in one run and zero underruns with 0.649 ms render
 p99 in the other. An earlier trial on the busier host records 25 underruns
 and a 1.082 ms render p99.
+
+## Keeping native data registers in SSA
+
+The trial keeps eight data registers in native SSA and publishes them at
+callbacks and native exits. It reloads them after callbacks can update
+architectural state. Instruction tests cover a read callback observing a
+prior register update and changing another register before execution
+resumes. A mapped-write notification also changes a data register.
+
+The CCEN kernels K2–K5 take 10–29 percent less time. K1 and K6 take about
+2 percent more time. The eight dense SR-18 reference runs reproduce all
+six artifacts with the same twelve linked regions and zero warm
+compilations. Times are means for each pair.
+
+| Order | Control wall | Trial wall | Control CPU | Trial CPU | Control render p99 | Trial render p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A/B/B/A | 3.469 s | 3.946 s | 3.457 s | 3.940 s | 1.042 ms | 1.118 ms |
+| B/A/A/B | 3.304 s | 3.846 s | 3.298 s | 3.828 s | 0.894 ms | 1.165 ms |
+
+At 48 kHz and 48 frames the trial delivers all 1,054 MIDI packets with
+zero drops, 11 underruns and a 0.778 ms render p99. Keep the existing
+lowering given the higher wall time in both full-score comparisons.
