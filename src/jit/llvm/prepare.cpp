@@ -379,7 +379,8 @@ private:
   void write(Register reg, llvm::Value *value);
   void latch_cycle_high(Register source);
   void flush_counter(llvm::IRBuilder<> &path);
-  void refresh_counter_anchor();
+  void publish_progress(llvm::IRBuilder<> &path);
+  llvm::Value *reload_progress();
   llvm::Value *advance_cycles(llvm::Value *elapsed);
   void
   retire_run(llvm::Value &next_pc, llvm::Value *remaining, std::size_t count, llvm::Value *elapsed);
@@ -564,7 +565,8 @@ private:
   llvm::FunctionType *dispatch_type_;
   llvm::Function *function_;
   llvm::Value *registers_;
-  llvm::Value *pc_;
+  llvm::AllocaInst *pc_;
+  llvm::Value *state_pc_;
   llvm::Value *runtime_;
   llvm::Value *dispatch_;
   llvm::AllocaInst *remaining_;
@@ -574,7 +576,8 @@ private:
   llvm::Value *cycles_high_;
   llvm::Value *cycles_low_;
   llvm::Value *counter_config_;
-  llvm::Value *elapsed_cycles_;
+  llvm::AllocaInst *elapsed_cycles_;
+  llvm::Value *state_cycles_;
   llvm::Value *timer_deadline_;
   llvm::Value *latched_interrupts_;
   llvm::Value *interrupt_mask_;
@@ -639,16 +642,17 @@ Lowering::Lowering(llvm::Module &module, std::uint32_t first_address, bool use_r
     return builder_.CreateInBoundsGEP(builder_.getInt8Ty(), state, builder_.getInt64(offset));
   };
   registers_ = state_member(offsetof(State, registers) + offsetof(Registers, values));
-  pc_ = state_member(offsetof(State, registers) + offsetof(Registers, pc));
+  state_pc_ = state_member(offsetof(State, registers) + offsetof(Registers, pc));
+  pc_ = builder_.CreateAlloca(word);
   cycles_high_ = state_member(offsetof(State, registers) + offsetof(Registers, cycles_high));
   cycles_low_ = location(Register::cycles);
   counter_config_ = location(Register::syscfg);
-  elapsed_cycles_ = state_member(offsetof(State, progress) + offsetof(Progress, cycles));
+  state_cycles_ = state_member(offsetof(State, progress) + offsetof(Progress, cycles));
+  elapsed_cycles_ = builder_.CreateAlloca(builder_.getInt64Ty());
   timer_deadline_ = state_member(offsetof(State, timer) + offsetof(CoreTimer, deadline));
   interrupt_mask_ = state_member(offsetof(State, events) + offsetof(CoreEvents, mask));
   latched_interrupts_ = state_member(offsetof(State, events) + offsetof(CoreEvents, latched));
-  entry_cycles_ = builder_.CreateLoad(builder_.getInt64Ty(), elapsed_cycles_);
-  builder_.CreateStore(entry_cycles_, counter_cycle_anchor_);
+  entry_cycles_ = reload_progress();
   auto *const entry_pc = builder_.CreateLoad(word, pc_);
   probable_branch(
       builder_.CreateICmpEQ(entry_pc, builder_.getInt32(first_address)), next_, resume_);
@@ -712,10 +716,23 @@ void Lowering::flush_counter(llvm::IRBuilder<> &path) {
   path.CreateStore(now, counter_cycle_anchor_);
 }
 
-void Lowering::refresh_counter_anchor() {
-  // The consumer may update nominal progress through its State or memory binding.
-  auto *const now = builder_.CreateLoad(builder_.getInt64Ty(), elapsed_cycles_);
+void Lowering::publish_progress(llvm::IRBuilder<> &path) {
+  auto *const pc = path.CreateLoad(path.getInt32Ty(), pc_);
+  auto *const cycles = path.CreateLoad(path.getInt64Ty(), elapsed_cycles_);
+  path.CreateStore(pc, state_pc_);
+  path.CreateStore(cycles, state_cycles_);
+  flush_counter(path);
+}
+
+llvm::Value *Lowering::reload_progress() {
+  // Interrupt delivery can change the PC. A consumer callback can also
+  // update nominal progress through its State or memory binding.
+  auto *const pc = builder_.CreateLoad(builder_.getInt32Ty(), state_pc_);
+  auto *const now = builder_.CreateLoad(builder_.getInt64Ty(), state_cycles_);
+  builder_.CreateStore(pc, pc_);
+  builder_.CreateStore(now, elapsed_cycles_);
   builder_.CreateStore(now, counter_cycle_anchor_);
+  return now;
 }
 
 llvm::Value *Lowering::advance_cycles(llvm::Value *elapsed) {
@@ -1703,7 +1720,7 @@ llvm::BasicBlock *Lowering::fault_block(llvm::Value *condition) {
 }
 
 void Lowering::return_with_progress(llvm::IRBuilder<> &path, llvm::Value *stop) {
-  flush_counter(path);
+  publish_progress(path);
   path.CreateStore(path.CreateLoad(path.getInt64Ty(), remaining_), remaining_output_);
   path.CreateRet(stop);
 }
@@ -1715,7 +1732,7 @@ void Lowering::fail_if(llvm::Value *condition, Stop stop) {
 
 llvm::Value *
 Lowering::runtime_call(RuntimeOperation operation, llvm::Value *address, llvm::Value *value) {
-  flush_counter(builder_);
+  publish_progress(builder_);
   auto *const result =
       builder_.CreateCall(dispatch_type_,
                           dispatch_,
@@ -1723,7 +1740,7 @@ Lowering::runtime_call(RuntimeOperation operation, llvm::Value *address, llvm::V
                            builder_.getInt32(static_cast<std::uint32_t>(operation)),
                            address == nullptr ? builder_.getInt32(0) : address,
                            value == nullptr ? builder_.getInt32(0) : value});
-  refresh_counter_anchor();
+  reload_progress();
   auto *const status = builder_.CreateTrunc(result, builder_.getInt32Ty());
   llvm::IRBuilder<> failure(fault_block(builder_.CreateIsNotNull(status)));
   return_with_progress(failure, status);
@@ -1943,11 +1960,11 @@ void Lowering::store_memory(llvm::Value *address,
     auto *const byte = builder_.getInt8Ty();
     auto *const signature =
         llvm::FunctionType::get(builder_.getVoidTy(), {pointer, word, byte}, false);
-    flush_counter(builder_);
+    publish_progress(builder_);
     auto *const call = builder_.CreateCall(
         signature, callback, {owner, address, builder_.getInt8(static_cast<std::uint8_t>(width))});
     call->addParamAttr(2, llvm::Attribute::ZExt);
-    refresh_counter_anchor();
+    reload_progress();
     builder_.CreateBr(done);
   } else {
     builder_.CreateBr(retry);
@@ -3306,9 +3323,9 @@ void Lowering::finish() {
   builder_.SetInsertPoint(next_);
   builder_.CreateBr(exit_);
   // The Core owns the caller's budget and observes it when the native block returns.
-  // Promote the private instruction budget and the last published counter cycle.
+  // Promote the private progress values so only observable boundaries publish them.
   llvm::DominatorTree tree(*function_);
-  llvm::PromoteMemToReg({remaining_, counter_cycle_anchor_}, tree);
+  llvm::PromoteMemToReg({remaining_, counter_cycle_anchor_, pc_, elapsed_cycles_}, tree);
 }
 
 std::unexpected<PreparationError> preparation_error(std::uint32_t address, std::string detail) {

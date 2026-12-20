@@ -106,6 +106,10 @@ cycle budget and a pointer to its bindings. The bindings carry the runtime
 callback and both memory views. Their pointers stay fixed during a native
 call. The bus and register values behind those pointers retain their normal
 runtime behavior.
+Guest PC and nominal cycle progress stay in native locals between
+observation points. The core publishes both before runtime calls,
+mapped-write callbacks and native exits. Reloading after runtime calls
+preserves changes such as interrupt redirection.
 A synchronous callback can request a yield after the current instruction.
 The core checks the flag before native entry. Instructions that can invoke
 the owner poll it after retirement and interrupt service. A guarded memory

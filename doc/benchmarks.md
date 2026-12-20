@@ -2520,3 +2520,27 @@ compilations. Times are means for each pair.
 At 48 kHz and 48 frames the trial delivers all 1,054 MIDI packets with
 zero drops, 11 underruns and a 0.778 ms render p99. Keep the existing
 lowering given the higher wall time in both full-score comparisons.
+
+## Native publication of guest PC and cycle progress
+
+The native function publishes PC and nominal cycles with the architectural
+counter before callbacks and exits. The regression checks that a mapped
+write observes the exact guest instruction PC and cycle. It also checks
+that changes to nominal progress inside that callback do not change the
+architectural counter. All 34 Release tests in the consumer build pass.
+
+In the timed CCEN kernel comparison, K1–K6 take 0.9–10.2 percent less
+time. All paired warm SR-18 reference runs reproduce the same PCM, SPORT
+timestamps, guest and core checkpoints, final RAM and flash with zero
+native compilations and the same twelve linked regions. Times are means
+for each pair.
+
+| Order | Control wall | Trial wall | Control CPU | Trial CPU | Control render p99 | Trial render p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A/B/B/A | 3.120 s | 3.176 s | 3.116 s | 3.174 s | 0.772 ms | 0.728 ms |
+| B/A/A/B | 3.688 s | 3.356 s | 3.674 s | 3.352 s | 1.239 ms | 0.943 ms |
+| A/B/B/A | 3.119 s | 3.099 s | 3.074 s | 3.097 s | 0.989 ms | 0.670 ms |
+| A/B with interactive host QoS | 3.613 s | 3.556 s | 3.611 s | 3.554 s | 1.246 ms | 1.225 ms |
+
+The candidate's 48-frame CoreAudio run delivers all 1,054 MIDI packets
+with zero drops or underruns and a 0.683 ms render p99.

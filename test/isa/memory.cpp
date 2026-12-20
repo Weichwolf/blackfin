@@ -555,6 +555,8 @@ bool observed_counter_write(bool changes_progress) {
     bool changes_progress;
     std::uint32_t count{};
     std::uint32_t counter{};
+    std::uint32_t pc{};
+    std::uint64_t cycles{};
   } observation{.state = &state, .changes_progress = changes_progress};
 
   const blackfin::Io io{
@@ -564,12 +566,15 @@ bool observed_counter_write(bool changes_progress) {
         auto &seen = *static_cast<Observation *>(owner);
         ++seen.count;
         seen.counter = reg(*seen.state, Register::cycles);
+        seen.pc = seen.state->registers.pc;
+        seen.cycles = seen.state->progress.cycles;
         if (seen.changes_progress) { seen.state->progress.cycles += 1000; }
       }};
   blackfin::MemoryBus memory(
       blackfin::Memory::window({.first = base, .bytes = storage}), &io, &state);
   return block->run(state, memory.bindings()) == Stop::completed && observation.count == 1 &&
          observation.counter == 1 && storage[0] == std::byte{0x17} &&
+         observation.pc == entry + 2U && observation.cycles == 1U &&
          reg(state, Register::cycles) == 3 &&
          state.progress.cycles == (changes_progress ? 1003U : 3U);
 }
