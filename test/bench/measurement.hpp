@@ -26,8 +26,10 @@ public:
 private:
   int instructions_{-1};
   int cycles_{-1};
+#if defined(__linux__)
   std::uint64_t enabled_before_{};
   std::uint64_t running_before_{};
+#endif
 };
 
 }
