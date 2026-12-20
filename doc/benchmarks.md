@@ -2365,3 +2365,31 @@ replay at 48 kHz and 48 frames, both builds deliver all 1,054 MIDI
 packets with zero drops or underruns. Render p99 is 0.776 ms for the
 control and 0.754 ms for the candidate. A prior candidate run on the
 busier host records eight underruns with all packets received.
+
+## Deferred architectural cycle counter on Apple A18 Pro
+
+The trial accumulates architectural cycle-counter increments in a native
+local while updating nominal progress at each retirement. It publishes
+the architectural counter before direct counter access, configuration
+changes, callbacks and native exits. RAM mappings and register views
+that alias architectural state use the scalar path. The instruction
+checks cover aliased memory and register views and the counter observed
+inside a mapped-write callback.
+
+Eight warm runs of the six-second dense SR-18 score match reference
+stereo PCM, SPORT timestamps, guest and core checkpoints, final RAM and
+flash. All use twelve linked regions and do zero native compilations.
+Times are means for each pair.
+
+| Order | Control wall | Trial wall | Control CPU | Trial CPU | Control render p99 | Trial render p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A/B/B/A | 3.471 s | 3.466 s | 3.469 s | 3.392 s | 0.957 ms | 1.190 ms |
+| B/A/A/B | 3.695 s | 3.484 s | 3.692 s | 3.479 s | 1.260 ms | 1.220 ms |
+
+Kernels K1, K2, K4 and K6 take 4–18 percent less time with counting
+enabled. K3 takes 21 percent more and K5 takes 4 percent more. In the
+paired CoreAudio replay at 48 kHz and 48 frames, both builds deliver
+all 1,054 MIDI packets with zero drops. The control records 14 underruns
+and 0.771 ms render p99. The trial records three underruns and 0.726 ms
+render p99. Keep the existing retirement path given the kernel
+regressions and the small gains in the full replay.
