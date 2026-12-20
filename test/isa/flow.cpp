@@ -178,13 +178,23 @@ bool check_counted_loop() {
       {0x82, 0xe0, 0x04, 0x00, 0x08, 0x64, 0x09, 0x64, 0x0a, 0x64, 0x0b, 0x64});
   constexpr auto top = entry + 4;
   constexpr auto bottom = entry + 8;
-  const std::array spans{
-      blackfin::CodeSpan{.address = entry, .bytes = std::as_bytes(std::span(code))}};
+  const auto bytes = std::as_bytes(std::span(code));
+  const std::array spans{blackfin::CodeSpan{.address = entry, .bytes = bytes}};
   const std::array variants{blackfin::CodeVariant{.id = 0, .spans = spans}};
   const auto image = blackfin::Core::compile({.identity = "counted-loop", .variants = variants});
-  if (!image) { return false; }
+  constexpr auto split = 6U;
+  const std::array adjacent{
+      blackfin::CodeSpan{.address = entry, .bytes = bytes.first(split)},
+      blackfin::CodeSpan{.address = entry + split, .bytes = bytes.subspan(split)}};
+  const std::array split_variants{blackfin::CodeVariant{.id = 0, .spans = adjacent}};
+  const auto linked = blackfin::Core::compile(
+      {.identity = "counted-loop-split", .variants = split_variants}, {.link_spans = true});
+  if (!image || !linked || linked->prepared_span_size({.variant = 0, .address = entry}) != split ||
+      linked->prepared_span_size({.variant = 0, .address = entry + split}) != code.size() - split) {
+    return false;
+  }
   blackfin::Core core;
-  core.install(*image, 0);
+  core.install(*linked, 0);
   core.reset(entry);
   auto state = core.state();
   reg(state, Register::lc0) = 2;
@@ -221,9 +231,24 @@ bool check_counted_loop() {
   core.set_registers(state.registers);
   const auto resumed = core.run(2);
   state = core.state();
-  return resumed.progress.instructions == 1 && state.registers.pc == memory &&
-         reg(state, Register::lc0) == 1 && reg(state, Register::r2) == 4 &&
-         reg(state, Register::r3) == 1;
+  if (resumed.progress.instructions != 1 || state.registers.pc != memory ||
+      reg(state, Register::lc0) != 1 || reg(state, Register::r2) != 4 ||
+      reg(state, Register::r3) != 1) {
+    return false;
+  }
+  State long_loop{.registers = {.pc = entry}};
+  reg(long_loop, Register::lc0) = 40;
+  for (const auto deadline : {14U, 65U, 90U, 122U}) {
+    core.reset(entry);
+    stepped.reset(entry);
+    core.set_registers(long_loop.registers);
+    stepped.set_registers(long_loop.registers);
+    if (core.run_until(deadline).progress != stepped.run_until(deadline).progress ||
+        core.state() != stepped.state()) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool check_disabled_loop() {
