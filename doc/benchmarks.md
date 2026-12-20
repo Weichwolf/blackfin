@@ -2566,3 +2566,26 @@ At 48 kHz and 48 frames the trial delivers all 1,054 MIDI packets with
 zero drops, four underruns and a 0.737 ms render p99. All 34 Release tests
 pass in the consumer build. Keep the existing
 lowering given the wall-time increase in both dense comparisons.
+
+## Keeping arithmetic status in native SSA on Apple A18 Pro
+
+The trial represents ASTAT as an LLVM SSA value and publishes it
+with the PC and cycle counter at callbacks and exits. A mapped write
+callback observes the guest condition flag and sets a new ASTAT value
+that remains visible on return. All 34 consumer Release tests pass.
+
+In the timed CCEN kernel comparison, K1–K6 take 2–36 percent less time.
+Eight warm runs of the six-second dense SR-18 replay reproduce the same
+stereo PCM, SPORT timestamps, guest and core checkpoints, final RAM and
+flash. Each uses the same twelve linked regions and compiles no code
+during timing. Times are means of the two runs per build in each order.
+
+| Order | Control wall | Trial wall | Control CPU | Trial CPU | Control render p99 | Trial render p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A/B/B/A | 4.081 s | 3.882 s | 4.032 s | 3.867 s | 1.345 ms | 1.435 ms |
+| B/A/A/B | 3.750 s | 3.774 s | 3.745 s | 3.765 s | 1.312 ms | 1.342 ms |
+
+At 48 kHz and 48 frames the trial delivers all 1,054 MIDI packets with
+zero drops or underruns, one device-clock discontinuity and a 0.855 ms
+render p99. Keep the existing lowering because render p99 rose in both
+orders and the throughput gain varied with run order.
