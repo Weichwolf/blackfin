@@ -2589,3 +2589,25 @@ At 48 kHz and 48 frames the trial delivers all 1,054 MIDI packets with
 zero drops or underruns, one device-clock discontinuity and a 0.855 ms
 render p99. Keep the existing lowering because render p99 rose in both
 orders and the throughput gain varied with run order.
+
+## Aggressive LLVM machine code generation on Apple A18 Pro
+
+Set LLVM 19's machine code optimization level to `Aggressive` while
+keeping the existing IR passes. In the timed CCEN kernel comparison,
+K1–K3 take 5–13 percent less time and K4–K6 take 2–12 percent more time.
+The compiled kernel objects are 2.8–4.6 percent larger.
+
+The eight warm dense SR-18 replays preserve all six reference artifacts
+with the same twelve linked regions and zero compilations during timing.
+All 34 consumer Release tests pass. Other workloads were active on the
+Mac. Times are means of the two runs per build in each order.
+
+| Order | Control wall | Trial wall | Control CPU | Trial CPU | Control render p99 | Trial render p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A/B/B/A | 6.308 s | 6.709 s | 6.065 s | 5.885 s | 2.443 ms | 3.896 ms |
+| B/A/A/B | 7.045 s | 8.886 s | 6.179 s | 6.636 s | 4.271 ms | 7.862 ms |
+
+At 48 kHz and 48 frames the trial delivers all 1,054 MIDI packets with
+zero drops, 28 underruns and a 1.086 ms render p99. Keep the existing
+machine code optimization level given the higher wall time and render
+p99 in both orders.
