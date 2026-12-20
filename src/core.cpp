@@ -342,7 +342,7 @@ struct NativeImage::Impl {
 };
 
 struct Core::Impl {
-  Impl(Memory mapped_memory, const Io *io) noexcept : memory(mapped_memory, io) {}
+  Impl(Memory mapped_memory, const Io *io) noexcept : memory(mapped_memory, io, &state) {}
 
   [[nodiscard]] bool
   resolve_entry(std::uint32_t address, const NativeLookup &lookup, const NativeSpan *&span) {
@@ -372,9 +372,9 @@ struct Core::Impl {
     if (const auto *pending = std::exchange(borrowed_image, nullptr)) { image = *pending; }
   }
 
+  State state{};
   MemoryBus memory;
   const Bus bus{memory.bindings()};
-  State state{};
   NativeImage image;
   const NativeImage *borrowed_image{};
   const NativeVariant *installed{};

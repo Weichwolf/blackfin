@@ -33,10 +33,13 @@ using NativeEntry = std::uint32_t (*)(
 struct NativeExecution {
   NativeExecution(State &state, const Bus &bus) noexcept
       : runtime{.state = state, .bus = bus},
-        bindings{.runtime = &runtime,
-                 .dispatch = Runtime::dispatch,
-                 .reads = bus.native_reads == nullptr ? &empty_reads : bus.native_reads,
-                 .writes = bus.native_writes == nullptr ? &empty_writes : bus.native_writes} {}
+        bindings{
+            .runtime = &runtime,
+            .dispatch = Runtime::dispatch,
+            .reads = bus.native_state == &state && bus.native_reads != nullptr ? bus.native_reads
+                                                                               : &empty_reads,
+            .writes = bus.native_state == &state && bus.native_writes != nullptr ? bus.native_writes
+                                                                                 : &empty_writes} {}
 
   NativeExecution(const NativeExecution &) = delete;
   NativeExecution &operator=(const NativeExecution &) = delete;

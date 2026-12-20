@@ -220,6 +220,11 @@ Both lookups use the same decoded instruction-start map.
 
 The guest counter advances on instruction retirement while `SYSCFG.CCEN` is
 set. A read of `CYCLES` latches the high word for the next `CYCLES2` read.
+Native code keeps nominal progress current and derives the architectural
+counter increment from the cycles since it last published the counter.
+It publishes before guest counter access, a configuration change, an
+observable callback or a native exit. RAM mappings and register views
+that alias the architectural state use the scalar bus at the access cycle.
 Guest writes to the counter leave `Progress::cycles` independent. Nominal
 cycle counts include branch prediction and modeled instruction latency.
 Cache and bus stalls, peripheral clock ratios and time spent waiting for an

@@ -378,6 +378,8 @@ private:
   llvm::Value *read(Register reg);
   void write(Register reg, llvm::Value *value);
   void latch_cycle_high(Register source);
+  void flush_counter(llvm::IRBuilder<> &path);
+  void refresh_counter_anchor();
   llvm::Value *advance_cycles(llvm::Value *elapsed);
   void
   retire_run(llvm::Value &next_pc, llvm::Value *remaining, std::size_t count, llvm::Value *elapsed);
@@ -566,9 +568,12 @@ private:
   llvm::Value *runtime_;
   llvm::Value *dispatch_;
   llvm::AllocaInst *remaining_;
+  llvm::AllocaInst *counter_cycle_anchor_;
   llvm::Value *remaining_output_;
   llvm::Value *yield_;
   llvm::Value *cycles_high_;
+  llvm::Value *cycles_low_;
+  llvm::Value *counter_config_;
   llvm::Value *elapsed_cycles_;
   llvm::Value *timer_deadline_;
   llvm::Value *latched_interrupts_;
@@ -614,6 +619,7 @@ Lowering::Lowering(llvm::Module &module, std::uint32_t first_address, bool use_r
   builder_.SetInsertPoint(entry);
   remaining_ = builder_.CreateAlloca(builder_.getInt64Ty());
   builder_.CreateStore(builder_.CreateLoad(builder_.getInt64Ty(), remaining_output_), remaining_);
+  counter_cycle_anchor_ = builder_.CreateAlloca(builder_.getInt64Ty());
   // Only the pointers are immutable. Callbacks still see the live bus and state.
   const auto binding = [this, bindings, pointer](std::size_t offset) {
     auto *const field =
@@ -635,11 +641,14 @@ Lowering::Lowering(llvm::Module &module, std::uint32_t first_address, bool use_r
   registers_ = state_member(offsetof(State, registers) + offsetof(Registers, values));
   pc_ = state_member(offsetof(State, registers) + offsetof(Registers, pc));
   cycles_high_ = state_member(offsetof(State, registers) + offsetof(Registers, cycles_high));
+  cycles_low_ = location(Register::cycles);
+  counter_config_ = location(Register::syscfg);
   elapsed_cycles_ = state_member(offsetof(State, progress) + offsetof(Progress, cycles));
   timer_deadline_ = state_member(offsetof(State, timer) + offsetof(CoreTimer, deadline));
   interrupt_mask_ = state_member(offsetof(State, events) + offsetof(CoreEvents, mask));
   latched_interrupts_ = state_member(offsetof(State, events) + offsetof(CoreEvents, latched));
   entry_cycles_ = builder_.CreateLoad(builder_.getInt64Ty(), elapsed_cycles_);
+  builder_.CreateStore(entry_cycles_, counter_cycle_anchor_);
   auto *const entry_pc = builder_.CreateLoad(word, pc_);
   probable_branch(
       builder_.CreateICmpEQ(entry_pc, builder_.getInt32(first_address)), next_, resume_);
@@ -655,6 +664,7 @@ llvm::Value *Lowering::location(Register reg) {
 }
 
 llvm::Value *Lowering::read(Register reg) {
+  if (reg == Register::cycles) { flush_counter(builder_); }
   auto *const value = builder_.CreateLoad(builder_.getInt32Ty(), location(reg));
   if (accumulator_extension(reg)) {
     return builder_.CreateSExt(builder_.CreateTrunc(value, builder_.getInt8Ty()),
@@ -664,6 +674,7 @@ llvm::Value *Lowering::read(Register reg) {
 }
 
 void Lowering::write(Register reg, llvm::Value *value) {
+  if (reg == Register::cycles || reg == Register::syscfg) { flush_counter(builder_); }
   if (accumulator_extension(reg)) { value = builder_.CreateAnd(value, byte_mask); }
   for (unsigned i = 0; i < accumulator_widths_.size(); ++i) {
     if (reg == accumulator_words[i] || reg == accumulator_extensions[i]) {
@@ -683,31 +694,36 @@ void Lowering::latch_cycle_high(Register source) {
   }
 }
 
+void Lowering::flush_counter(llvm::IRBuilder<> &path) {
+  auto *const wide = path.getInt64Ty();
+  auto *const word = path.getInt32Ty();
+  auto *const now = path.CreateLoad(wide, elapsed_cycles_);
+  auto *const anchor = path.CreateLoad(wide, counter_cycle_anchor_);
+  auto *const config = path.CreateLoad(word, counter_config_);
+  auto *const enabled = path.CreateIsNotNull(path.CreateAnd(config, cycle_counter_enable));
+  auto *const elapsed = path.CreateSub(now, anchor);
+  auto *const delta = path.CreateSelect(enabled, elapsed, path.getInt64(0));
+  auto *const low = path.CreateZExt(path.CreateLoad(word, cycles_low_), wide);
+  auto *const high = path.CreateZExt(path.CreateLoad(word, cycles_high_), wide);
+  auto *const combined = path.CreateOr(path.CreateShl(high, word_bits), low);
+  auto *const counter = path.CreateAdd(combined, delta);
+  path.CreateStore(path.CreateTrunc(counter, word), cycles_low_);
+  path.CreateStore(path.CreateTrunc(path.CreateLShr(counter, word_bits), word), cycles_high_);
+  path.CreateStore(now, counter_cycle_anchor_);
+}
+
+void Lowering::refresh_counter_anchor() {
+  // The consumer may update nominal progress through its State or memory binding.
+  auto *const now = builder_.CreateLoad(builder_.getInt64Ty(), elapsed_cycles_);
+  builder_.CreateStore(now, counter_cycle_anchor_);
+}
+
 llvm::Value *Lowering::advance_cycles(llvm::Value *elapsed) {
-  auto *const total = builder_.CreateLoad(builder_.getInt64Ty(), elapsed_cycles_);
-  auto *const elapsed_wide = builder_.CreateZExt(elapsed, builder_.getInt64Ty());
+  auto *const wide = builder_.getInt64Ty();
+  auto *const elapsed_wide = builder_.CreateZExt(elapsed, wide);
+  auto *const total = builder_.CreateLoad(wide, elapsed_cycles_);
   auto *const cycle = builder_.CreateAdd(total, elapsed_wide);
   builder_.CreateStore(cycle, elapsed_cycles_);
-
-  auto &context = builder_.getContext();
-  auto *const update_counter = llvm::BasicBlock::Create(context, "count.cycles", function_, exit_);
-  auto *const continuation = llvm::BasicBlock::Create(context, "count.done", function_, exit_);
-  auto *const config = read(Register::syscfg);
-  auto *const enabled = builder_.CreateIsNotNull(builder_.CreateAnd(config, cycle_counter_enable));
-  builder_.CreateCondBr(enabled, update_counter, continuation);
-  builder_.SetInsertPoint(update_counter);
-
-  auto *const low = read(Register::cycles);
-  auto *const next_low = builder_.CreateAdd(low, elapsed);
-  auto *const carry = builder_.CreateICmpULT(next_low, low);
-  auto *const high = builder_.CreateLoad(builder_.getInt32Ty(), cycles_high_);
-  auto *const next_high =
-      builder_.CreateAdd(high, builder_.CreateZExt(carry, builder_.getInt32Ty()));
-  write(Register::cycles, next_low);
-  builder_.CreateStore(next_high, cycles_high_);
-  builder_.CreateBr(continuation);
-
-  builder_.SetInsertPoint(continuation);
   return cycle;
 }
 
@@ -1687,6 +1703,7 @@ llvm::BasicBlock *Lowering::fault_block(llvm::Value *condition) {
 }
 
 void Lowering::return_with_progress(llvm::IRBuilder<> &path, llvm::Value *stop) {
+  flush_counter(path);
   path.CreateStore(path.CreateLoad(path.getInt64Ty(), remaining_), remaining_output_);
   path.CreateRet(stop);
 }
@@ -1698,6 +1715,7 @@ void Lowering::fail_if(llvm::Value *condition, Stop stop) {
 
 llvm::Value *
 Lowering::runtime_call(RuntimeOperation operation, llvm::Value *address, llvm::Value *value) {
+  flush_counter(builder_);
   auto *const result =
       builder_.CreateCall(dispatch_type_,
                           dispatch_,
@@ -1705,6 +1723,7 @@ Lowering::runtime_call(RuntimeOperation operation, llvm::Value *address, llvm::V
                            builder_.getInt32(static_cast<std::uint32_t>(operation)),
                            address == nullptr ? builder_.getInt32(0) : address,
                            value == nullptr ? builder_.getInt32(0) : value});
+  refresh_counter_anchor();
   auto *const status = builder_.CreateTrunc(result, builder_.getInt32Ty());
   llvm::IRBuilder<> failure(fault_block(builder_.CreateIsNotNull(status)));
   return_with_progress(failure, status);
@@ -1924,9 +1943,11 @@ void Lowering::store_memory(llvm::Value *address,
     auto *const byte = builder_.getInt8Ty();
     auto *const signature =
         llvm::FunctionType::get(builder_.getVoidTy(), {pointer, word, byte}, false);
+    flush_counter(builder_);
     auto *const call = builder_.CreateCall(
         signature, callback, {owner, address, builder_.getInt8(static_cast<std::uint8_t>(width))});
     call->addParamAttr(2, llvm::Attribute::ZExt);
+    refresh_counter_anchor();
     builder_.CreateBr(done);
   } else {
     builder_.CreateBr(retry);
@@ -2440,6 +2461,7 @@ void Lowering::write_register_move(Register destination, llvm::Value *value) {
   }
   if (destination == Register::astat) { value = builder_.CreateAnd(value, astat_mask); }
   if (destination == Register::cycles2) {
+    flush_counter(builder_);
     builder_.CreateStore(value, cycles_high_);
   } else {
     write(destination, value);
@@ -3284,9 +3306,9 @@ void Lowering::finish() {
   builder_.SetInsertPoint(next_);
   builder_.CreateBr(exit_);
   // The Core owns the caller's budget and observes it when the native block returns.
-  // Promote the private counter so guest memory effects cannot make it spill to the ABI pointer.
+  // Promote the private instruction budget and the last published counter cycle.
   llvm::DominatorTree tree(*function_);
-  llvm::PromoteMemToReg({remaining_}, tree);
+  llvm::PromoteMemToReg({remaining_, counter_cycle_anchor_}, tree);
 }
 
 std::unexpected<PreparationError> preparation_error(std::uint32_t address, std::string detail) {

@@ -49,6 +49,7 @@ struct NativeWrites {
 struct Bus {
   const NativeReads *native_reads{};
   const NativeWrites *native_writes{};
+  const State *native_state{};
   void *context{};
   bool (*access)(void *, BusOperation, std::uint32_t address, std::uint32_t value) noexcept {};
   // Provide the requested little-endian value in the low bits and return true on success.
